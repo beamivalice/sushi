@@ -33,6 +33,8 @@ pub const UnitKind = enum {
     metallib_resolve,
 };
 
+pub const gib: u64 = 1 << 30;
+
 pub const UnitSpec = struct {
     /// Canonical compilation unit name (also matches field names in `SharedUnits` / `TestSharedUnits`).
     name: []const u8,
@@ -56,6 +58,11 @@ pub const UnitSpec = struct {
     in_bento: bool = false,
     /// Top-level `src/<file>.zig` unit root that must be in `engine_digest.excluded_top_files`.
     digest_excluded_root: bool = false,
+    /// Upper-bound RSS budget (GiB) passed to Zig's build runner (`Step.max_rss`) so parallel
+    /// compilation honors `--maxrss` and leaves macOS headroom on 16–36 GB machines without
+    /// throttling >= 48 GB hosts (measured peaks: 0.55–0.85 GiB heavy -> 3 GiB, 0.30–0.45 GiB
+    /// medium -> 2 GiB, <= 0.20 GiB tiny -> 1 GiB).
+    compile_gib: u64 = 3,
 };
 
 /// Canonical registered model architectures.
@@ -120,22 +127,22 @@ pub const units = [_]UnitSpec{
     .{ .name = "host_net_tls", .root = "src/host_net_tls_unit.zig", .kind = .core, .in_sushi = true, .digest_excluded_root = true },
     .{ .name = "trunk_kld", .root = "src/trunk_kld_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .in_bento = true },
     .{ .name = "text_chat", .root = "src/text_chat_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .in_bento = true, .digest_excluded_root = true },
-    .{ .name = "mcp", .root = "src/mcp_unit.zig", .kind = .core, .in_sushi = true, .digest_excluded_root = true },
-    .{ .name = "bento", .root = "src/bento/unit.zig", .kind = .bento, .bento_host = "src/bento_unit_host_cli.zig", .in_test_units = false, .in_bento = true },
+    .{ .name = "mcp", .root = "src/mcp_unit.zig", .kind = .core, .in_sushi = true, .digest_excluded_root = true, .compile_gib = 2 },
+    .{ .name = "bento", .root = "src/bento/unit.zig", .kind = .bento, .bento_host = "src/bento_unit_host_cli.zig", .in_test_units = false, .in_bento = true, .compile_gib = 2 },
     .{ .name = "bento_tune", .root = "src/bento/tune_unit.zig", .kind = .bento, .bento_host = "src/bento_unit_host_tune.zig", .in_test_units = false, .in_bento = true },
     .{ .name = "bento_codecs", .root = "src/bento/codecs_unit.zig", .kind = .bento, .bento_host = "src/bento_unit_host_core.zig", .in_test_units = true, .in_bento = true },
     .{ .name = "bento_dsv41", .root = "src/bento/arch_dsv41_unit.zig", .kind = .bento, .arch = "dsv41", .bento_host = "src/bento_unit_host_dsv41.zig", .in_test_units = false, .in_bento = true },
     .{ .name = "bento_qwen4", .root = "src/bento/arch_qwen4_unit.zig", .kind = .bento, .arch = "qwen4", .bento_host = "src/bento_unit_host_qwen4.zig", .in_test_units = false, .in_bento = true },
-    .{ .name = "bento_mistral5", .root = "src/bento/arch_mistral5_unit.zig", .kind = .bento, .arch = "mistral5", .bento_host = "src/bento_unit_host_mistral5.zig", .in_test_units = false, .in_bento = true },
-    .{ .name = "bento_hy4", .root = "src/bento/arch_hy4_unit.zig", .kind = .bento, .arch = "hy4flash", .bento_host = "src/bento_unit_host_hy4.zig", .in_test_units = false, .in_bento = true },
+    .{ .name = "bento_mistral5", .root = "src/bento/arch_mistral5_unit.zig", .kind = .bento, .arch = "mistral5", .bento_host = "src/bento_unit_host_mistral5.zig", .in_test_units = false, .in_bento = true, .compile_gib = 2 },
+    .{ .name = "bento_hy4", .root = "src/bento/arch_hy4_unit.zig", .kind = .bento, .arch = "hy4flash", .bento_host = "src/bento_unit_host_hy4.zig", .in_test_units = false, .in_bento = true, .compile_gib = 2 },
     .{ .name = "cooler", .root = "src/cooler_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .in_bento = true },
     .{ .name = "trellis", .root = "src/trellis/unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .in_bento = true },
     .{ .name = "kv_cache_io", .root = "src/kv_cache_io_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .in_bento = true },
     .{ .name = "expert_io_tp", .root = "src/expert_io_tp_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .in_bento = true },
-    .{ .name = "engram", .root = "src/engram_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .in_bento = true },
-    .{ .name = "media", .root = "src/media_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true },
-    .{ .name = "shared_cells", .root = "src/shared_cells_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .in_bento = true },
-    .{ .name = "metallib_resolve", .root = "src/metallib_resolve_unit.zig", .kind = .metallib_resolve, .in_shared_units = false, .in_sushi = true, .in_engine_dylib = true, .in_bento = true },
+    .{ .name = "engram", .root = "src/engram_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .in_bento = true, .compile_gib = 2 },
+    .{ .name = "media", .root = "src/media_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .compile_gib = 2 },
+    .{ .name = "shared_cells", .root = "src/shared_cells_unit.zig", .kind = .core, .in_sushi = true, .in_engine_dylib = true, .in_bento = true, .compile_gib = 1 },
+    .{ .name = "metallib_resolve", .root = "src/metallib_resolve_unit.zig", .kind = .metallib_resolve, .in_shared_units = false, .in_sushi = true, .in_engine_dylib = true, .in_bento = true, .compile_gib = 2 },
 };
 
 pub fn isKnownArch(name: []const u8) bool {
@@ -151,6 +158,14 @@ pub fn findArch(name: []const u8) ?ArchSpec {
 pub fn findUnit(name: []const u8) ?UnitSpec {
     for (units) |u| if (std.mem.eql(u8, u.name, name)) return u;
     return null;
+}
+
+pub fn unitMaxRss(comptime name: []const u8) u64 {
+    return comptime blk: {
+        @setEvalBranchQuota(10000);
+        const u = findUnit(name) orelse @compileError("build/units.zig: unknown unit in unitMaxRss: " ++ name);
+        break :blk u.compile_gib * gib;
+    };
 }
 
 /// Architectures required to build `bento` (and included in `bento`'s scoped `engine_digest`).
@@ -295,6 +310,9 @@ comptime {
         } else if (u.bento_host != null) {
             @compileError("build/units.zig: non-.bento UnitSpec must not declare .bento_host: " ++ u.name);
         }
+        if (u.compile_gib == 0 or u.compile_gib > 8) {
+            @compileError("build/units.zig: UnitSpec.compile_gib must be in 1..8: " ++ u.name);
+        }
         if (u.in_shared_units) shared_count += 1;
         if (u.in_test_units) test_count += 1;
         if (u.kind == .metallib_resolve) mr_count += 1;
@@ -355,10 +373,15 @@ test "build/units manifest: archs, units, CSV builders, and cross-manifest invar
     for (units) |u| {
         try cwd.access(io, u.root, .{});
         if (u.bento_host) |bh| try cwd.access(io, bh, .{});
+        try t.expect(u.compile_gib >= 1 and u.compile_gib <= 8);
     }
     for (archs) |a| {
         var buf: [128]u8 = undefined;
         const arch_zig = try std.fmt.bufPrint(&buf, "src/{s}/arch.zig", .{a.name});
         try cwd.access(io, arch_zig, .{});
+    }
+
+    inline for (units) |u| {
+        try t.expectEqual(u.compile_gib * gib, unitMaxRss(u.name));
     }
 }

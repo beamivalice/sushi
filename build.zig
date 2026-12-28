@@ -179,7 +179,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "sushi_trellis_sources", .module = trellis_sources_mod },
             },
         });
-        break :blk b.addObject(.{ .name = "metallib_resolve", .root_module = mr_mod });
+        break :blk b.addObject(.{ .name = "metallib_resolve", .root_module = mr_mod, .max_rss = units_manifest.unitMaxRss("metallib_resolve") });
     } else null;
 
     // Production (`test_seams = false`) metallib resolver with test/ubench kernels for `sushi-ubench`.
@@ -205,7 +205,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "sushi_trellis_sources", .module = trellis_sources_mod },
             },
         });
-        break :blk b.addObject(.{ .name = "metallib_resolve_ubench", .root_module = mr_ub_mod });
+        break :blk b.addObject(.{ .name = "metallib_resolve_ubench", .root_module = mr_ub_mod, .max_rss = units_manifest.unitMaxRss("metallib_resolve") });
     } else null;
 
     const units_step = b.step("units", "Compile host_http, host_net_tls, host_cli_ops, mcp, server_api_infer, server_api_admin, scheduler, model_load_billing, trunk_kld, text_chat, engram, media, kv_cache_io, expert_io_tp, cooler, trellis, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
@@ -288,7 +288,11 @@ pub fn build(b: *std.Build) void {
         break :blk m;
     };
 
-    const exe = b.addExecutable(.{ .name = "sushi", .root_module = mod });
+    const exe = b.addExecutable(.{
+        .name = "sushi",
+        .root_module = mod,
+        .max_rss = if (units) 3 * tp.gib else monoCompileMaxRss(strip),
+    });
     exe.headerpad_max_install_names = true;
     exe.stack_size = 32 * 1024 * 1024;
 
@@ -314,7 +318,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const sushibar_mod = sushibarModule(b, target, optimize, strip, macos_sdk_frameworks);
-    b.installArtifact(b.addExecutable(.{ .name = "sushibar", .root_module = sushibar_mod }));
+    b.installArtifact(b.addExecutable(.{ .name = "sushibar", .root_module = sushibar_mod, .max_rss = 2 * tp.gib }));
 
     // `zig build check`: semantic analysis / type-check with `-fno-emit-bin` (no LLVM codegen).
     // Mirror Compile steps share the exact `root_module` without `installArtifact` or `getEmittedBin`.
@@ -322,16 +326,16 @@ pub fn build(b: *std.Build) void {
     if (shared_units) |su| {
         addSharedUnitsCheck(b, check_step, su);
         if (metallib_resolve_obj) |mr| {
-            check_step.dependOn(&b.addObject(.{ .name = "metallib_resolve", .root_module = mr.root_module }).step);
+            check_step.dependOn(&b.addObject(.{ .name = "metallib_resolve", .root_module = mr.root_module, .max_rss = units_manifest.unitMaxRss("metallib_resolve") }).step);
         }
         if (sushi_link_check_mod) |lm| {
-            check_step.dependOn(&b.addExecutable(.{ .name = "sushi-link", .root_module = lm }).step);
+            check_step.dependOn(&b.addExecutable(.{ .name = "sushi-link", .root_module = lm, .max_rss = 2 * tp.gib }).step);
         }
     } else {
-        check_step.dependOn(&b.addExecutable(.{ .name = "sushi", .root_module = mod }).step);
+        check_step.dependOn(&b.addExecutable(.{ .name = "sushi", .root_module = mod, .max_rss = 8 * tp.gib }).step);
     }
-    check_step.dependOn(&b.addExecutable(.{ .name = "sushibar", .root_module = sushibar_mod }).step);
-    check_step.dependOn(&b.addExecutable(.{ .name = "gen-metallib", .root_module = sushi_metallibs.gen_exe.root_module }).step);
+    check_step.dependOn(&b.addExecutable(.{ .name = "sushibar", .root_module = sushibar_mod, .max_rss = 2 * tp.gib }).step);
+    check_step.dependOn(&b.addExecutable(.{ .name = "gen-metallib", .root_module = sushi_metallibs.gen_exe.root_module, .max_rss = 2 * tp.gib }).step);
 
     // mlx-serve's engine table (`src/engine_dylib.zig`): the serve path of `sushi`, linking no MLX.
     const engine_step = b.step("engine-dylib", "Compile and install zig-out/lib/libsushi_engine.dylib (zero-MLX engine) and zig-out/lib/sushi.metallib");
@@ -350,7 +354,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .imports = dylib_imports,
             });
-            check_step.dependOn(&b.addObject(.{ .name = "engine-dylib-link", .root_module = dylib_check_mod }).step);
+            check_step.dependOn(&b.addObject(.{ .name = "engine-dylib-link", .root_module = dylib_check_mod, .max_rss = 2 * tp.gib }).step);
 
             const m = b.createModule(.{
                 .root_source_file = b.path("src/engine_dylib_root.zig"),
@@ -380,7 +384,12 @@ pub fn build(b: *std.Build) void {
             _ = addTrellisModule(b, m, device_mod, trellis_spec_mod, target, optimize, strip);
             break :blk m;
         };
-        const engine_lib = b.addLibrary(.{ .linkage = .dynamic, .name = "sushi_engine", .root_module = engine_mod });
+        const engine_lib = b.addLibrary(.{
+            .linkage = .dynamic,
+            .name = "sushi_engine",
+            .root_module = engine_mod,
+            .max_rss = if (shared_units != null) 3 * tp.gib else monoCompileMaxRss(strip),
+        });
         engine_lib.headerpad_max_install_names = true;
         engine_step.dependOn(&b.addInstallArtifact(engine_lib, .{}).step);
         if (!no_metallib) {
@@ -420,7 +429,11 @@ pub fn build(b: *std.Build) void {
             macos_sdk,
             macos_sdk_frameworks,
         );
-        check_step.dependOn(&b.addExecutable(.{ .name = "bento", .root_module = bento_res.check_mod }).step);
+        check_step.dependOn(&b.addExecutable(.{
+            .name = "bento",
+            .root_module = bento_res.check_mod,
+            .max_rss = (if (shared_units != null) @as(u64, 2) else @as(u64, 8)) * tp.gib,
+        }).step);
         const install_bento = b.addInstallArtifact(bento_res.exe, .{});
         bento_step.dependOn(&install_bento.step);
         bento_step.dependOn(&install_metallib.step);
@@ -542,18 +555,20 @@ pub fn build(b: *std.Build) void {
             u,
         ) else true;
         if (run_encoder_host and runs.isSelected(encoder_host_name, .{ "test-host", null, null })) {
+            const encoder_host_rss = (if (test_shared_units != null) @as(u64, 4) else @as(u64, 12)) * tp.gib;
             const encoder_host = b.addTest(.{
                 .name = encoder_host_name,
                 .root_module = enc_mod,
                 .filters = &cpu_filters,
                 .test_runner = testRunnerFor(b, test_shared_units != null),
-                .max_rss = (if (test_shared_units != null) @as(u64, 4) else @as(u64, 12)) * tp.gib,
+                .max_rss = encoder_host_rss,
             });
             check_step.dependOn(&b.addTest(.{
                 .name = encoder_host_name,
                 .root_module = enc_mod,
                 .filters = &cpu_filters,
                 .test_runner = testRunnerFor(b, test_shared_units != null),
+                .max_rss = encoder_host_rss,
             }).step);
             const run = b.addRunArtifact(encoder_host);
             run.has_side_effects = true;
@@ -653,18 +668,20 @@ pub fn build(b: *std.Build) void {
             .{ .path = b.path("scripts/test_runner_units_local_cells.zig"), .mode = .server }
         else
             testRunnerFor(b, use_host_shared);
+        const host_tests_rss = (if (use_host_shared) bucket.compile_gib else bucket.compile_gib * 2) * tp.gib;
         const host_tests = b.addTest(.{
             .name = bucket.name,
             .root_module = host_mod,
             .filters = sel.filters,
             .test_runner = host_runner,
-            .max_rss = (if (use_host_shared) bucket.compile_gib else bucket.compile_gib * 2) * tp.gib,
+            .max_rss = host_tests_rss,
         });
         check_step.dependOn(&b.addTest(.{
             .name = bucket.name,
             .root_module = host_mod,
             .filters = sel.filters,
             .test_runner = host_runner,
+            .max_rss = host_tests_rss,
         }).step);
         const host_env: []const [2][]const u8 = &.{.{ "SUSHI_TEST_SELECT", sel.select }};
         const run_host_opt = runs.add(host_tests, host_tests.name, host_env, false, bucket.run_gib, false, .cpu, .{ "test-host", null, null });
@@ -713,6 +730,7 @@ pub fn build(b: *std.Build) void {
             .root_module = policy_host_mod,
             .filters = &.{"policy.test."},
             .test_runner = testRunner(b),
+            .max_rss = 1 * tp.gib,
         }).step);
         const run_policy_host = b.addRunArtifact(policy_host_tests);
         run_policy_host.has_side_effects = true;
@@ -749,6 +767,7 @@ pub fn build(b: *std.Build) void {
             .root_module = device_test_mod,
             .filters = &.{"device.test."},
             .test_runner = testRunner(b),
+            .max_rss = 1 * tp.gib,
         }).step);
         const run_device_opt = runs.add(device_tests, device_tests.name, &.{}, false, tp.host_run_gib, false, .cpu, .{ "test-host", null, null });
         if (run_device_opt != null or runs.only.len == 0) {
@@ -813,6 +832,7 @@ pub fn build(b: *std.Build) void {
             .root_module = mxfp8_test_mod,
             .filters = &.{"mxfp8.test."},
             .test_runner = testRunner(b),
+            .max_rss = 1 * tp.gib,
         }).step);
         const run_mxfp8_opt = runs.add(mxfp8_tests, mxfp8_tests.name, &.{}, false, tp.host_run_gib, false, .cpu, .{ "test-host", null, null });
         if (run_mxfp8_opt != null or runs.only.len == 0) {
@@ -851,6 +871,7 @@ pub fn build(b: *std.Build) void {
             .root_module = manifest_test_mod,
             .filters = &.{"units.test."},
             .test_runner = testRunner(b),
+            .max_rss = 1 * tp.gib,
         }).step);
         const run_manifest_opt = runs.add(manifest_tests, manifest_tests.name, &.{}, false, tp.host_run_gib, false, .cpu, .{ "test-host", null, null });
         if (run_manifest_opt != null or runs.only.len == 0) {
@@ -1007,6 +1028,7 @@ pub fn build(b: *std.Build) void {
         });
         check_step.dependOn(&b.addTest(.{
             .test_runner = testRunner(b),
+            .max_rss = 1 * tp.gib,
             .name = "test-sushibar",
             .root_module = sushibar_mod,
             .filters = &.{"sushibar_main.test."},
@@ -1088,6 +1110,77 @@ pub fn build(b: *std.Build) void {
         .reuse_units = if (units and optimize == .debug and !strip and archs.len == 0) shared_units else null,
         .reuse_metallib_resolve = if (units and optimize == .debug and !strip and archs.len == 0) metallib_resolve_obj else null,
     });
+
+    assertBuildGraphMaxRss(b);
+}
+
+/// Monolithic (`-Dunits=false`) compile RSS bound: DWARF debug info (`!strip`, e.g. ReleaseSafe)
+/// pushes peak RSS from ~6–7 GB to ~11.5 GB.
+fn monoCompileMaxRss(strip: bool) u64 {
+    return (if (strip) @as(u64, 8) else @as(u64, 13)) * tp.gib;
+}
+
+/// Build-graph invariant: every `.compile` step and every `metal ` / `metallib ` / `generate `
+/// `.run` step reachable from any top-level step (including steps implied by `Compile` module
+/// graphs, which Zig's serializer attaches after `build()` returns) must declare a non-zero
+/// `max_rss` upper bound so Zig's build runner throttles parallel compiles under both default
+/// system RAM and `--maxrss`.
+fn assertBuildGraphMaxRss(b: *std.Build) void {
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    var stack: std.ArrayList(*std.Build.Step) = .empty;
+    for (b.top_level_steps.values()) |tls| {
+        stack.append(b.allocator, &tls.step) catch @panic("OOM");
+    }
+    const pushLazyPath = struct {
+        fn f(bld: *std.Build, st: *std.ArrayList(*std.Build.Step), lp: std.Build.LazyPath) void {
+            switch (lp) {
+                .generated => |gen| {
+                    st.append(bld.allocator, bld.graph.generated_files.items[@backingInt(gen.index)]) catch @panic("OOM");
+                },
+                else => {},
+            }
+        }
+    }.f;
+    while (stack.pop()) |step| {
+        const gop = seen.getOrPut(b.allocator, step) catch @panic("OOM");
+        if (gop.found_existing) continue;
+        const needs_rss = step.tag == .compile or
+            (step.tag == .run and (std.mem.startsWith(u8, step.name, "metal ") or
+                std.mem.startsWith(u8, step.name, "metallib ") or
+                std.mem.startsWith(u8, step.name, "generate ")));
+        if (needs_rss and step.max_rss == 0) {
+            std.debug.panic("build.zig: step '{s}' ({s}) missing max_rss bound", .{ step.name, @tagName(step.tag) });
+        }
+        for (step.dependencies.items) |dep| {
+            stack.append(b.allocator, dep) catch @panic("OOM");
+        }
+        if (step.cast(std.Build.Step.Compile)) |cs| {
+            for (cs.root_module.getGraph().modules) |mod| {
+                if (mod.root_source_file) |lp| pushLazyPath(b, &stack, lp);
+                for (mod.include_dirs.items) |inc| switch (inc) {
+                    .path, .path_system, .path_after, .framework_path, .framework_path_system, .embed_path => |lp| pushLazyPath(b, &stack, lp),
+                    .other_step => |other| stack.append(b.allocator, &other.step) catch @panic("OOM"),
+                    .config_header_step => |other| stack.append(b.allocator, &other.step) catch @panic("OOM"),
+                };
+                for (mod.lib_paths.items) |lp| pushLazyPath(b, &stack, lp);
+                for (mod.rpaths.items) |rpath| switch (rpath) {
+                    .lazy_path => |lp| pushLazyPath(b, &stack, lp),
+                    .special => {},
+                };
+                for (mod.link_objects.items) |lo| switch (lo) {
+                    .static_path, .assembly_file => |lp| pushLazyPath(b, &stack, lp),
+                    .other_step => |other| stack.append(b.allocator, &other.step) catch @panic("OOM"),
+                    .system_lib => {},
+                    .c_source_file => |src| pushLazyPath(b, &stack, src.file),
+                    .c_source_files => |srcs| pushLazyPath(b, &stack, srcs.root),
+                    .win32_resource_file => |rc| {
+                        pushLazyPath(b, &stack, rc.file);
+                        for (rc.include_paths) |lp| pushLazyPath(b, &stack, lp);
+                    },
+                };
+            }
+        }
+    }
 }
 
 fn resolveStrip(explicit: ?bool, optimize: std.builtin.OptimizeMode) bool {
@@ -1200,6 +1293,7 @@ fn addArchUnit(
     root_path: []const u8,
     unit_opts_mod: *std.Build.Module,
     cfg: SharedUnitsCfg,
+    max_rss: u64,
 ) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .root_source_file = b.path(root_path),
@@ -1216,7 +1310,7 @@ fn addArchUnit(
     });
     mod.addImport("module_root", mod);
     _ = addTrellisClientModule(b, mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    return b.addObject(.{ .name = name, .root_module = mod });
+    return b.addObject(.{ .name = name, .root_module = mod, .max_rss = max_rss });
 }
 
 /// Builds all 35 `SharedUnits` compilation units (`shared_cells`, `host_*`, `mcp`, `server_api_*`,
@@ -1239,7 +1333,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "sushi_device", .module = cfg.device_mod },
         },
     });
-    const shared_cells_obj = b.addObject(.{ .name = "shared_cells", .root_module = shared_cells_mod });
+    const shared_cells_obj = b.addObject(.{ .name = "shared_cells", .root_module = shared_cells_mod, .max_rss = units_manifest.unitMaxRss("shared_cells") });
 
     const text_chat_mod = b.createModule(.{
         .root_source_file = b.path("src/text_chat_unit.zig"),
@@ -1252,7 +1346,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         },
     });
     text_chat_mod.addImport("module_root", text_chat_mod);
-    const text_chat_obj = b.addObject(.{ .name = "text_chat", .root_module = text_chat_mod });
+    const text_chat_obj = b.addObject(.{ .name = "text_chat", .root_module = text_chat_mod, .max_rss = units_manifest.unitMaxRss("text_chat") });
 
     const cooler_mod = b.createModule(.{
         .root_source_file = b.path("src/cooler_unit.zig"),
@@ -1265,7 +1359,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "sushi_device", .module = cfg.device_mod },
         },
     });
-    const cooler_obj = b.addObject(.{ .name = "cooler", .root_module = cooler_mod });
+    const cooler_obj = b.addObject(.{ .name = "cooler", .root_module = cooler_mod, .max_rss = units_manifest.unitMaxRss("cooler") });
 
     const trellis_host_mod = b.createModule(.{
         .root_source_file = b.path("src/trellis_unit_host.zig"),
@@ -1294,7 +1388,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "build_options", .module = unit_opts_mod },
         },
     });
-    const trellis_obj = b.addObject(.{ .name = "trellis", .root_module = trellis_unit_mod });
+    const trellis_obj = b.addObject(.{ .name = "trellis", .root_module = trellis_unit_mod, .max_rss = units_manifest.unitMaxRss("trellis") });
 
     const host_http_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/host_http_unit.zig"),
@@ -1310,7 +1404,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     });
     host_http_unit_mod.addImport("module_root", host_http_unit_mod);
     _ = addTrellisClientModule(b, host_http_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const host_http_obj = b.addObject(.{ .name = "host_http", .root_module = host_http_unit_mod });
+    const host_http_obj = b.addObject(.{ .name = "host_http", .root_module = host_http_unit_mod, .max_rss = units_manifest.unitMaxRss("host_http") });
 
     const host_net_tls_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/host_net_tls_unit.zig"),
@@ -1326,7 +1420,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     });
     host_net_tls_unit_mod.addImport("module_root", host_net_tls_unit_mod);
     _ = addTrellisClientModule(b, host_net_tls_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const host_net_tls_obj = b.addObject(.{ .name = "host_net_tls", .root_module = host_net_tls_unit_mod });
+    const host_net_tls_obj = b.addObject(.{ .name = "host_net_tls", .root_module = host_net_tls_unit_mod, .max_rss = units_manifest.unitMaxRss("host_net_tls") });
 
     const host_cli_ops_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/host_cli_ops_unit.zig"),
@@ -1342,7 +1436,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     });
     host_cli_ops_unit_mod.addImport("module_root", host_cli_ops_unit_mod);
     _ = addTrellisClientModule(b, host_cli_ops_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const host_cli_ops_obj = b.addObject(.{ .name = "host_cli_ops", .root_module = host_cli_ops_unit_mod });
+    const host_cli_ops_obj = b.addObject(.{ .name = "host_cli_ops", .root_module = host_cli_ops_unit_mod, .max_rss = units_manifest.unitMaxRss("host_cli_ops") });
 
     const mcp_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/mcp_unit.zig"),
@@ -1356,7 +1450,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         },
     });
     mcp_unit_mod.addImport("module_root", mcp_unit_mod);
-    const mcp_obj = b.addObject(.{ .name = "mcp", .root_module = mcp_unit_mod });
+    const mcp_obj = b.addObject(.{ .name = "mcp", .root_module = mcp_unit_mod, .max_rss = units_manifest.unitMaxRss("mcp") });
 
     const server_api_infer_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/server_api_infer_unit.zig"),
@@ -1372,7 +1466,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     });
     server_api_infer_unit_mod.addImport("module_root", server_api_infer_unit_mod);
     _ = addTrellisClientModule(b, server_api_infer_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const server_api_infer_obj = b.addObject(.{ .name = "server_api_infer", .root_module = server_api_infer_unit_mod });
+    const server_api_infer_obj = b.addObject(.{ .name = "server_api_infer", .root_module = server_api_infer_unit_mod, .max_rss = units_manifest.unitMaxRss("server_api_infer") });
 
     const server_api_admin_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/server_api_admin_unit.zig"),
@@ -1389,7 +1483,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     });
     server_api_admin_unit_mod.addImport("module_root", server_api_admin_unit_mod);
     _ = addTrellisClientModule(b, server_api_admin_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const server_api_admin_obj = b.addObject(.{ .name = "server_api_admin", .root_module = server_api_admin_unit_mod });
+    const server_api_admin_obj = b.addObject(.{ .name = "server_api_admin", .root_module = server_api_admin_unit_mod, .max_rss = units_manifest.unitMaxRss("server_api_admin") });
 
     const scheduler_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/scheduler_unit.zig"),
@@ -1405,7 +1499,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     });
     scheduler_unit_mod.addImport("module_root", scheduler_unit_mod);
     _ = addTrellisClientModule(b, scheduler_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const scheduler_obj = b.addObject(.{ .name = "scheduler", .root_module = scheduler_unit_mod });
+    const scheduler_obj = b.addObject(.{ .name = "scheduler", .root_module = scheduler_unit_mod, .max_rss = units_manifest.unitMaxRss("scheduler") });
 
     const model_load_billing_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/model_load_billing_unit.zig"),
@@ -1421,7 +1515,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     });
     model_load_billing_unit_mod.addImport("module_root", model_load_billing_unit_mod);
     _ = addTrellisClientModule(b, model_load_billing_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const model_load_billing_obj = b.addObject(.{ .name = "model_load_billing", .root_module = model_load_billing_unit_mod });
+    const model_load_billing_obj = b.addObject(.{ .name = "model_load_billing", .root_module = model_load_billing_unit_mod, .max_rss = units_manifest.unitMaxRss("model_load_billing") });
 
     const trunk_kld_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/trunk_kld_unit.zig"),
@@ -1437,7 +1531,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     });
     trunk_kld_unit_mod.addImport("module_root", trunk_kld_unit_mod);
     _ = addTrellisClientModule(b, trunk_kld_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const trunk_kld_obj = b.addObject(.{ .name = "trunk_kld", .root_module = trunk_kld_unit_mod });
+    const trunk_kld_obj = b.addObject(.{ .name = "trunk_kld", .root_module = trunk_kld_unit_mod, .max_rss = units_manifest.unitMaxRss("trunk_kld") });
 
     const engram_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/engram_unit.zig"),
@@ -1453,7 +1547,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     });
     engram_unit_mod.addImport("module_root", engram_unit_mod);
     _ = addTrellisClientModule(b, engram_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const engram_obj = b.addObject(.{ .name = "engram", .root_module = engram_unit_mod });
+    const engram_obj = b.addObject(.{ .name = "engram", .root_module = engram_unit_mod, .max_rss = units_manifest.unitMaxRss("engram") });
 
     const media_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/media_unit.zig"),
@@ -1472,7 +1566,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     media_unit_mod.addImport("module_root", media_unit_mod);
     media_unit_mod.addIncludePath(b.path("lib"));
     _ = addTrellisClientModule(b, media_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const media_obj = b.addObject(.{ .name = "media", .root_module = media_unit_mod });
+    const media_obj = b.addObject(.{ .name = "media", .root_module = media_unit_mod, .max_rss = units_manifest.unitMaxRss("media") });
 
     const kv_cache_io_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/kv_cache_io_unit.zig"),
@@ -1487,7 +1581,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         },
     });
     kv_cache_io_unit_mod.addImport("module_root", kv_cache_io_unit_mod);
-    const kv_cache_io_obj = b.addObject(.{ .name = "kv_cache_io", .root_module = kv_cache_io_unit_mod });
+    const kv_cache_io_obj = b.addObject(.{ .name = "kv_cache_io", .root_module = kv_cache_io_unit_mod, .max_rss = units_manifest.unitMaxRss("kv_cache_io") });
 
     const expert_io_tp_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/expert_io_tp_unit.zig"),
@@ -1506,7 +1600,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     expert_io_tp_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| expert_io_tp_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
     _ = addTrellisClientModule(b, expert_io_tp_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const expert_io_tp_obj = b.addObject(.{ .name = "expert_io_tp", .root_module = expert_io_tp_unit_mod });
+    const expert_io_tp_obj = b.addObject(.{ .name = "expert_io_tp", .root_module = expert_io_tp_unit_mod, .max_rss = units_manifest.unitMaxRss("expert_io_tp") });
 
     const makeBentoObj = struct {
         fn f(
@@ -1516,6 +1610,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             host_file: []const u8,
             u_opts: *std.Build.Module,
             scfg: SharedUnitsCfg,
+            max_rss: u64,
         ) *std.Build.Step.Compile {
             const h_mod = bld.createModule(.{
                 .root_source_file = bld.path(host_file),
@@ -1547,7 +1642,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
                     .{ .name = "build_options", .module = u_opts },
                 },
             });
-            return bld.addObject(.{ .name = obj_name, .root_module = m });
+            return bld.addObject(.{ .name = obj_name, .root_module = m, .max_rss = max_rss });
         }
     }.f;
 
@@ -1593,7 +1688,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     inline for (units_manifest.arch_units) |u| {
         const arch_name = u.arch.?;
         if (hasFolder(cfg.folders, arch_name) and archSelected(cfg.archs, arch_name)) {
-            @field(res, u.name) = addArchUnit(b, u.name, u.root, unit_opts_mod, cfg);
+            @field(res, u.name) = addArchUnit(b, u.name, u.root, unit_opts_mod, cfg, units_manifest.unitMaxRss(u.name));
         }
     }
     if (cfg.build_bento and bentoArchsSelected(cfg.archs)) {
@@ -1603,7 +1698,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             else
                 true;
             if (active) {
-                @field(res, u.name) = makeBentoObj(b, u.name, u.root, u.bento_host.?, unit_opts_mod, cfg);
+                @field(res, u.name) = makeBentoObj(b, u.name, u.root, u.bento_host.?, unit_opts_mod, cfg, units_manifest.unitMaxRss(u.name));
             }
         }
     }
@@ -1677,7 +1772,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
             .{ .name = "sushi_device", .module = cfg.device_mod },
         },
     });
-    const shared_cells_obj = b.addObject(.{ .name = "shared_cells_test", .root_module = shared_cells_mod });
+    const shared_cells_obj = b.addObject(.{ .name = "shared_cells_test", .root_module = shared_cells_mod, .max_rss = units_manifest.unitMaxRss("shared_cells") });
 
     const text_chat_mod = b.createModule(.{
         .root_source_file = b.path("src/text_chat_unit.zig"),
@@ -1690,7 +1785,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         },
     });
     text_chat_mod.addImport("module_root", text_chat_mod);
-    const text_chat_obj = b.addObject(.{ .name = "text_chat_test", .root_module = text_chat_mod });
+    const text_chat_obj = b.addObject(.{ .name = "text_chat_test", .root_module = text_chat_mod, .max_rss = units_manifest.unitMaxRss("text_chat") });
 
     const cooler_mod = b.createModule(.{
         .root_source_file = b.path("src/cooler_unit.zig"),
@@ -1703,7 +1798,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
             .{ .name = "sushi_device", .module = cfg.device_mod },
         },
     });
-    const cooler_obj = b.addObject(.{ .name = "cooler_test", .root_module = cooler_mod });
+    const cooler_obj = b.addObject(.{ .name = "cooler_test", .root_module = cooler_mod, .max_rss = units_manifest.unitMaxRss("cooler") });
 
     const trellis_host_mod = b.createModule(.{
         .root_source_file = b.path("src/trellis_unit_host.zig"),
@@ -1732,7 +1827,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
             .{ .name = "build_options", .module = unit_opts_mod },
         },
     });
-    const trellis_obj = b.addObject(.{ .name = "trellis_test", .root_module = trellis_unit_mod });
+    const trellis_obj = b.addObject(.{ .name = "trellis_test", .root_module = trellis_unit_mod, .max_rss = units_manifest.unitMaxRss("trellis") });
 
     const engram_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/engram_unit.zig"),
@@ -1748,7 +1843,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     });
     engram_unit_mod.addImport("module_root", engram_unit_mod);
     _ = addTrellisClientModule(b, engram_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const engram_obj = b.addObject(.{ .name = "engram_test", .root_module = engram_unit_mod });
+    const engram_obj = b.addObject(.{ .name = "engram_test", .root_module = engram_unit_mod, .max_rss = units_manifest.unitMaxRss("engram") });
 
     const media_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/media_unit.zig"),
@@ -1767,7 +1862,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     media_unit_mod.addImport("module_root", media_unit_mod);
     media_unit_mod.addIncludePath(b.path("lib"));
     _ = addTrellisClientModule(b, media_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const media_obj = b.addObject(.{ .name = "media_test", .root_module = media_unit_mod });
+    const media_obj = b.addObject(.{ .name = "media_test", .root_module = media_unit_mod, .max_rss = units_manifest.unitMaxRss("media") });
 
     const kv_cache_io_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/kv_cache_io_unit.zig"),
@@ -1782,7 +1877,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         },
     });
     kv_cache_io_unit_mod.addImport("module_root", kv_cache_io_unit_mod);
-    const kv_cache_io_obj = b.addObject(.{ .name = "kv_cache_io_test", .root_module = kv_cache_io_unit_mod });
+    const kv_cache_io_obj = b.addObject(.{ .name = "kv_cache_io_test", .root_module = kv_cache_io_unit_mod, .max_rss = units_manifest.unitMaxRss("kv_cache_io") });
 
     const expert_io_tp_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/expert_io_tp_unit.zig"),
@@ -1801,7 +1896,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     expert_io_tp_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| expert_io_tp_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
     _ = addTrellisClientModule(b, expert_io_tp_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const expert_io_tp_obj = b.addObject(.{ .name = "expert_io_tp_test", .root_module = expert_io_tp_unit_mod });
+    const expert_io_tp_obj = b.addObject(.{ .name = "expert_io_tp_test", .root_module = expert_io_tp_unit_mod, .max_rss = units_manifest.unitMaxRss("expert_io_tp") });
 
     const scheduler_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/scheduler_unit.zig"),
@@ -1817,7 +1912,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     });
     scheduler_unit_mod.addImport("module_root", scheduler_unit_mod);
     _ = addTrellisClientModule(b, scheduler_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const scheduler_obj = b.addObject(.{ .name = "scheduler_test", .root_module = scheduler_unit_mod });
+    const scheduler_obj = b.addObject(.{ .name = "scheduler_test", .root_module = scheduler_unit_mod, .max_rss = units_manifest.unitMaxRss("scheduler") });
 
     const model_load_billing_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/model_load_billing_unit.zig"),
@@ -1833,7 +1928,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     });
     model_load_billing_unit_mod.addImport("module_root", model_load_billing_unit_mod);
     _ = addTrellisClientModule(b, model_load_billing_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const model_load_billing_obj = b.addObject(.{ .name = "model_load_billing_test", .root_module = model_load_billing_unit_mod });
+    const model_load_billing_obj = b.addObject(.{ .name = "model_load_billing_test", .root_module = model_load_billing_unit_mod, .max_rss = units_manifest.unitMaxRss("model_load_billing") });
 
     const trunk_kld_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/trunk_kld_unit.zig"),
@@ -1849,7 +1944,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     });
     trunk_kld_unit_mod.addImport("module_root", trunk_kld_unit_mod);
     _ = addTrellisClientModule(b, trunk_kld_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const trunk_kld_obj = b.addObject(.{ .name = "trunk_kld_test", .root_module = trunk_kld_unit_mod });
+    const trunk_kld_obj = b.addObject(.{ .name = "trunk_kld_test", .root_module = trunk_kld_unit_mod, .max_rss = units_manifest.unitMaxRss("trunk_kld") });
 
     const host_net_tls_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/host_net_tls_unit.zig"),
@@ -1865,7 +1960,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     });
     host_net_tls_unit_mod.addImport("module_root", host_net_tls_unit_mod);
     _ = addTrellisClientModule(b, host_net_tls_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const host_net_tls_obj = b.addObject(.{ .name = "host_net_tls_test", .root_module = host_net_tls_unit_mod });
+    const host_net_tls_obj = b.addObject(.{ .name = "host_net_tls_test", .root_module = host_net_tls_unit_mod, .max_rss = units_manifest.unitMaxRss("host_net_tls") });
 
     const host_cli_ops_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/host_cli_ops_unit.zig"),
@@ -1881,7 +1976,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     });
     host_cli_ops_unit_mod.addImport("module_root", host_cli_ops_unit_mod);
     _ = addTrellisClientModule(b, host_cli_ops_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const host_cli_ops_obj = b.addObject(.{ .name = "host_cli_ops_test", .root_module = host_cli_ops_unit_mod });
+    const host_cli_ops_obj = b.addObject(.{ .name = "host_cli_ops_test", .root_module = host_cli_ops_unit_mod, .max_rss = units_manifest.unitMaxRss("host_cli_ops") });
 
     const mcp_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/mcp_unit.zig"),
@@ -1895,7 +1990,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         },
     });
     mcp_unit_mod.addImport("module_root", mcp_unit_mod);
-    const mcp_obj = b.addObject(.{ .name = "mcp_test", .root_module = mcp_unit_mod });
+    const mcp_obj = b.addObject(.{ .name = "mcp_test", .root_module = mcp_unit_mod, .max_rss = units_manifest.unitMaxRss("mcp") });
 
     const server_api_infer_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/server_api_infer_unit.zig"),
@@ -1911,7 +2006,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     });
     server_api_infer_unit_mod.addImport("module_root", server_api_infer_unit_mod);
     _ = addTrellisClientModule(b, server_api_infer_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const server_api_infer_obj = b.addObject(.{ .name = "server_api_infer_test", .root_module = server_api_infer_unit_mod });
+    const server_api_infer_obj = b.addObject(.{ .name = "server_api_infer_test", .root_module = server_api_infer_unit_mod, .max_rss = units_manifest.unitMaxRss("server_api_infer") });
 
     const server_api_admin_unit_mod = b.createModule(.{
         .root_source_file = b.path("src/server_api_admin_unit.zig"),
@@ -1928,7 +2023,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     });
     server_api_admin_unit_mod.addImport("module_root", server_api_admin_unit_mod);
     _ = addTrellisClientModule(b, server_api_admin_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
-    const server_api_admin_obj = b.addObject(.{ .name = "server_api_admin_test", .root_module = server_api_admin_unit_mod });
+    const server_api_admin_obj = b.addObject(.{ .name = "server_api_admin_test", .root_module = server_api_admin_unit_mod, .max_rss = units_manifest.unitMaxRss("server_api_admin") });
 
     // `bento_codecs_test.o` has zero arch dependencies, so build it unconditionally even when
     // `src/qwen4/` or `src/dsv41/` is dropped (`cfg.build_bento == false`).
@@ -1963,7 +2058,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
                 .{ .name = "build_options", .module = unit_opts_mod },
             },
         });
-        break :blk b.addObject(.{ .name = "bento_codecs_test", .root_module = m });
+        break :blk b.addObject(.{ .name = "bento_codecs_test", .root_module = m, .max_rss = units_manifest.unitMaxRss("bento_codecs") });
     };
 
     const mr_test_mod = b.createModule(.{
@@ -1978,7 +2073,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
             .{ .name = "sushi_trellis_sources", .module = trellis_unit_sources },
         },
     });
-    const metallib_resolve_obj = b.addObject(.{ .name = "metallib_resolve_test", .root_module = mr_test_mod });
+    const metallib_resolve_obj = b.addObject(.{ .name = "metallib_resolve_test", .root_module = mr_test_mod, .max_rss = units_manifest.unitMaxRss("metallib_resolve") });
 
     var res: TestSharedUnits = .{
         .unit_opts_mod = unit_opts_mod,
@@ -2016,7 +2111,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     inline for (units_manifest.arch_units) |u| {
         const arch_name = u.arch.?;
         if (hasFolder(cfg.folders, arch_name) and archSelected(archs, arch_name)) {
-            @field(res, u.name) = addArchUnit(b, u.name ++ "_test", u.root, unit_opts_mod, cfg);
+            @field(res, u.name) = addArchUnit(b, u.name ++ "_test", u.root, unit_opts_mod, cfg, units_manifest.unitMaxRss(u.name));
         }
     }
 
@@ -2054,10 +2149,11 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     inline for (units_manifest.units) |u| {
         if (comptime u.in_shared_units) {
             const field = @field(su, u.name);
+            const rss = comptime units_manifest.unitMaxRss(u.name);
             if (@typeInfo(@TypeOf(field)) == .optional) {
-                if (field) |o| step.dependOn(&b.addObject(.{ .name = u.name, .root_module = o.root_module }).step);
+                if (field) |o| step.dependOn(&b.addObject(.{ .name = u.name, .root_module = o.root_module, .max_rss = rss }).step);
             } else {
-                step.dependOn(&b.addObject(.{ .name = u.name, .root_module = field.root_module }).step);
+                step.dependOn(&b.addObject(.{ .name = u.name, .root_module = field.root_module, .max_rss = rss }).step);
             }
         }
     }
@@ -2234,7 +2330,7 @@ fn addBento(
                 }
             }
         }
-        const exe = b.addExecutable(.{ .name = "bento", .root_module = bento_mod });
+        const exe = b.addExecutable(.{ .name = "bento", .root_module = bento_mod, .max_rss = 3 * tp.gib });
         exe.stack_size = 32 * 1024 * 1024;
         return .{ .exe = exe, .check_mod = check_mod };
     }
@@ -2279,7 +2375,7 @@ fn addBento(
             .{ .name = "version_options", .module = version_options_mod },
         },
     });
-    const exe = b.addExecutable(.{ .name = "bento", .root_module = bento_mod });
+    const exe = b.addExecutable(.{ .name = "bento", .root_module = bento_mod, .max_rss = monoCompileMaxRss(strip) });
     exe.stack_size = 32 * 1024 * 1024;
     return .{ .exe = exe, .check_mod = bento_mod };
 }
@@ -2362,7 +2458,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
                 .{ .name = "sushi_trellis_sources", .module = dbg_mr_trellis_sources },
             },
         });
-        break :blk b.addObject(.{ .name = "metallib_resolve", .root_module = dbg_mr_mod });
+        break :blk b.addObject(.{ .name = "metallib_resolve", .root_module = dbg_mr_mod, .max_rss = units_manifest.unitMaxRss("metallib_resolve") });
     };
 
     const globals_run = b.addSystemCommand(&.{ "python3", "scripts/unit_globals.py", "--verbose" });
@@ -2570,7 +2666,17 @@ fn addUbench(
     } else if (metallib_resolve_ubench_obj) |mr| {
         mod.addObject(mr);
     }
-    return b.addExecutable(.{ .name = "sushi-ubench", .root_module = mod });
+    // `sushi-ubench` still compiles trellis, bento, and all arch modules locally in ReleaseFast
+    // even when `use_units` links the 7 shared leaf units (~4.8 GB stripped, ~9.1 GB unstripped).
+    const ubench_rss_gib: u64 = if (ubench_strip)
+        (if (use_units) 6 else 8)
+    else
+        (if (use_units) 10 else 12);
+    return b.addExecutable(.{
+        .name = "sushi-ubench",
+        .root_module = mod,
+        .max_rss = ubench_rss_gib * tp.gib,
+    });
 }
 
 const stamp_script =
@@ -2889,6 +2995,7 @@ fn addWebpObject(
     return b.addObject(.{
         .name = "webp",
         .root_module = unit_mod,
+        .max_rss = 1 * tp.gib,
     });
 }
 
@@ -2965,7 +3072,7 @@ fn addTrellisClientModule(b: *std.Build, host: *std.Build.Module, device: *std.B
 }
 
 fn addLint(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: ?bool) *std.Build.Step {
-    const exe = b.addExecutable(.{ .name = "lint", .root_module = b.createModule(.{
+    const exe = b.addExecutable(.{ .name = "lint", .max_rss = 2 * tp.gib, .root_module = b.createModule(.{
         .root_source_file = b.path("scripts/lint/main.zig"),
         .target = target,
         .optimize = .ReleaseFast,
@@ -2981,7 +3088,7 @@ fn addLint(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: ?bool) *s
 }
 
 fn addCountGuard(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
-    return b.addExecutable(.{ .name = "test-count-guard", .root_module = b.createModule(.{
+    return b.addExecutable(.{ .name = "test-count-guard", .max_rss = 1 * tp.gib, .root_module = b.createModule(.{
         .root_source_file = b.path("scripts/test_count_guard.zig"),
         .target = target,
         .optimize = .Debug,
@@ -3038,14 +3145,15 @@ fn addLiteGpuTest(
     });
     linkApple(lite_mod, macos_sdk_frameworks);
 
-    check_step.dependOn(&b.addExecutable(.{ .name = "litegpu-test", .root_module = lite_mod }).step);
-    const lite_exe = b.addExecutable(.{ .name = "litegpu-test", .root_module = lite_mod });
+    check_step.dependOn(&b.addExecutable(.{ .name = "litegpu-test", .root_module = lite_mod, .max_rss = 2 * tp.gib }).step);
+    const lite_exe = b.addExecutable(.{ .name = "litegpu-test", .root_module = lite_mod, .max_rss = 2 * tp.gib });
     const install_lite = b.addInstallArtifact(lite_exe, .{});
     const lite_metallib = metallib.addLiteMetallib(b, gen_exe, lite_arch, built_archs);
 
     const run_lite = b.addRunArtifact(lite_exe);
     run_lite.has_side_effects = true;
     run_lite.setName(b.fmt("run litegpu-test ({s})", .{@tagName(lite_arch)}));
+    run_lite.step.max_rss = 2 * tp.gib;
     run_lite.addArg(b.fmt("--arch={s}", .{@tagName(lite_arch)}));
     if (lite_filter) |f| run_lite.addArg(b.fmt("--filter={s}", .{f}));
     run_lite.addFileArg2(lite_metallib, .{ .prefix = "--default-metallib=", .make_absolute = true });
@@ -3112,7 +3220,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .strip = strip,
         .imports = &.{.{ .name = "arch_slice", .module = folder }},
     });
-    step.dependOn(&b.addTest(.{ .name = b.fmt("arch-slice-{s}", .{arch}), .root_module = check, .emit_object = true }).step);
+    step.dependOn(&b.addTest(.{ .name = b.fmt("arch-slice-{s}", .{arch}), .root_module = check, .emit_object = true, .max_rss = 3 * tp.gib }).step);
 }
 
 fn addBentoModule(b: *std.Build, host: *std.Build.Module, trellis: *std.Build.Module, device: *std.Build.Module, mxfp8: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
@@ -3165,7 +3273,7 @@ fn addCShimLib(
         .link_libc = true,
     });
     return .{
-        .lib = b.addLibrary(.{ .linkage = .static, .name = name, .root_module = mod }),
+        .lib = b.addLibrary(.{ .linkage = .static, .name = name, .root_module = mod, .max_rss = 1 * tp.gib }),
         .mod = mod,
     };
 }
