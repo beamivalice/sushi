@@ -110,6 +110,7 @@ pub fn addWebuiModule(
 
     const gen_exe = b.addExecutable(.{
         .name = "webui-gen",
+        .max_rss = 1 << 30,
         .root_module = b.createModule(.{
             .root_source_file = b.path("build/webui_gen.zig"),
             .target = b.graph.host,
@@ -118,6 +119,7 @@ pub fn addWebuiModule(
     });
     const gen_run = b.addRunArtifact(gen_exe);
     gen_run.setName("generate webui bundle");
+    gen_run.step.max_rss = 1 << 30;
     gen_run.addDirectoryArg(b.path("src/webui"));
     const out_dir = gen_run.addOutputDirectoryArg("webui_gen");
     for (files.items) |file_rel| {

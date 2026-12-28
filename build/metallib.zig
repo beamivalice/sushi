@@ -62,6 +62,10 @@ const CachedCompile = struct {
     part: std.Build.LazyPath,
 };
 
+const gib: u64 = units_manifest.gib;
+const heavy_metal_gib: u64 = 3;
+const light_metal_gib: u64 = 2;
+
 /// Compiles one generated `.metal` unit via `gen-metallib --compile-cached`, keying the cache on
 /// compiler version, exact flags, and `.metal` content bytes (not Zig's `.zig-cache/o/<hash>/` path).
 fn addCachedMetalCompile(
@@ -71,6 +75,7 @@ fn addCachedMetalCompile(
     metal_src: std.Build.LazyPath,
     out_name: []const u8,
     warn_suppress: bool,
+    max_rss_gib: u64,
 ) CachedCompile {
     const compile = b.addRunArtifact(gen_exe);
     compile.addArg("--compile-cached");
@@ -83,6 +88,9 @@ fn addCachedMetalCompile(
         compile.addArgs(&custom_warn_suppress);
     }
     compile.setName(step_name);
+    // `gen-metallib --compile-cached` spawns `xcrun metal` -> `metal` (peaks up to ~1 GiB each);
+    // declaring `max_rss` lets Zig's build runner throttle concurrent Metal compiles on 16–36 GB Macs.
+    compile.step.max_rss = max_rss_gib * gib;
     return .{ .step = &compile.step, .part = part };
 }
 
@@ -102,6 +110,7 @@ fn addCachedMetallibStitch(
     stitch.addArgs(&.{ "--", "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking", "--inputs" });
     for (parts) |p| stitch.addFileArg2(p, .{});
     stitch.setName(step_name);
+    stitch.step.max_rss = 1 * gib;
     return out;
 }
 
@@ -228,6 +237,7 @@ pub fn addSushiMetallib(
     });
     const gen_exe = b.addExecutable(.{
         .name = "gen-metallib",
+        .max_rss = 2 * gib,
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/metallib_gen_main.zig"),
             .target = host,
@@ -244,6 +254,7 @@ pub fn addSushiMetallib(
     inline for (bucket_tags, 0..) |tag, i| {
         const run = b.addRunArtifact(gen_exe);
         run.setName(b.fmt("generate sushi.metallib sources ({s})", .{@tagName(tag)}));
+        run.step.max_rss = 1 * gib;
         gen_runs[i] = run;
     }
     // Run all 6 `gen_runs` in parallel (never serialize source generation behind heavy buckets);
@@ -265,6 +276,7 @@ pub fn addSushiMetallib(
             metal_src,
             b.fmt("sushi_gen_{s}.metallib", .{u.name}),
             !std.mem.startsWith(u8, u.name, "ops_"),
+            if (u.bucket == .light) light_metal_gib else heavy_metal_gib,
         );
         switch (u.bucket) {
             .fz_nax, .rg_simd, .fz_simd => {},
@@ -289,6 +301,11 @@ pub fn addSushiMetallib(
     for (sushi_units) |stem| {
         const compile = b.addSystemCommand(&metal_flags);
         compile.setName(b.fmt("metal {s}.metal", .{stem}));
+        const is_light = std.mem.startsWith(u8, stem, "stock_small_") or
+            std.mem.eql(u8, stem, "sdpa_vector") or
+            std.mem.eql(u8, stem, "reduce") or
+            std.mem.eql(u8, stem, "rdma_coherent");
+        compile.step.max_rss = (if (is_light) light_metal_gib else heavy_metal_gib) * gib;
         compile.step.dependOn(stock_gate);
         compile.step.dependOn(&gen_runs[@backingInt(GenBucket.nax_small)].step);
         compile.step.dependOn(&gen_runs[@backingInt(GenBucket.med_rows)].step);
@@ -306,6 +323,7 @@ pub fn addSushiMetallib(
     for (vendored_whole_files) |stem| {
         const compile = b.addSystemCommand(&metal_flags);
         compile.setName(b.fmt("metal mlx/{s}.metal", .{stem}));
+        compile.step.max_rss = light_metal_gib * gib;
         compile.step.dependOn(stock_gate);
         compile.step.dependOn(&gen_runs[@backingInt(GenBucket.nax_small)].step);
         compile.step.dependOn(&gen_runs[@backingInt(GenBucket.med_rows)].step);
@@ -324,6 +342,7 @@ pub fn addSushiMetallib(
     // `zig build test` / `zig build ubench`, never shipped in `zig-out/lib/sushi.metallib`.
     const gen_test_run = b.addRunArtifact(gen_exe);
     gen_test_run.setName("generate sushi_test_kernels.metal");
+    gen_test_run.step.max_rss = 1 * gib;
     gen_test_run.addArg("test_kernels");
     const test_metal_src = gen_test_run.addOutputFileArg2("sushi_test_kernels.metal", .{});
     const compiled_test = addCachedMetalCompile(
@@ -333,11 +352,13 @@ pub fn addSushiMetallib(
         test_metal_src,
         "sushi_gen_test_kernels.metallib",
         true,
+        light_metal_gib,
     );
     test_parts.append(b.allocator, compiled_test.part) catch @panic("OOM");
 
     const gen_manifest_run = b.addRunArtifact(gen_exe);
     gen_manifest_run.setName("generate sushi.metallib.manifest.json");
+    gen_manifest_run.step.max_rss = 1 * gib;
     gen_manifest_run.addArg("--manifest");
     const manifest_path = gen_manifest_run.addOutputFileArg2("sushi.metallib.manifest.json", .{});
 
@@ -401,11 +422,15 @@ pub fn addLiteMetallib(
 
     const gen_run = b.addRunArtifact(gen_exe);
     gen_run.setName(b.fmt("generate litegpu ({s}) metallib sources", .{@tagName(lite_arch)}));
+    gen_run.step.max_rss = 1 * gib;
     var parts: std.ArrayList(std.Build.LazyPath) = .empty;
 
     for (units.items) |unit| {
         gen_run.addArg(unit);
         const metal_src = gen_run.addOutputFileArg2(b.fmt("sushi_{s}.metal", .{unit}), .{});
+        const is_light = std.mem.eql(u8, unit, "ops_all") or
+            std.mem.eql(u8, unit, "trellis_simd") or
+            std.mem.endsWith(u8, unit, "_simd");
         const compiled = addCachedMetalCompile(
             b,
             gen_exe,
@@ -413,6 +438,7 @@ pub fn addLiteMetallib(
             metal_src,
             b.fmt("sushi_gen_{s}.metallib", .{unit}),
             !std.mem.startsWith(u8, unit, "ops_"),
+            if (is_light) light_metal_gib else heavy_metal_gib,
         );
         parts.append(b.allocator, compiled.part) catch @panic("OOM");
     }
