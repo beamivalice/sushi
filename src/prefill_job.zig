@@ -875,7 +875,7 @@ pub const PrefillJob = struct {
         // The macro chunk reads the splice offset the chunk starts at, and only a chunked vision prefill tracks it.
         if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
         const macro_captures = arch_cooler.macroPrefillCaptures(xfm);
-        const step_chunk = if (pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and (!self.mtp_active or (macro_captures and self.mtp_start_pos <= self.pos)))
+        const step_chunk = if (options.grouped_prefill and pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and (!self.mtp_active or (macro_captures and self.mtp_start_pos <= self.pos)))
             arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;

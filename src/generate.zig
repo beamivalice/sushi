@@ -707,6 +707,9 @@ pub const Generator = struct {
         /// object the admission guard bills against, so bill and forward cannot
         /// disagree. (Live 2026-08-14: pinned 4096, prefilled at 8192.)
         pinned_prefill_chunk: usize = 0,
+        /// Whether an arch may widen a prefill step into a group of chunks. The warm turns it off: its request is
+        /// checked against the bill, and a group's buffers come from free headroom instead.
+        grouped_prefill: bool = true,
         /// Number of tokens per draft round. Default 4 (3 drafter steps +
         /// 1 t1 prepend → length-4 verify forward).
         drafter_block_size: u32 = 4,

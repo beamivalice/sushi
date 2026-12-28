@@ -1206,6 +1206,7 @@ fn request(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, spec
         .skip_lazy_preforward = spec.drafter == null and !spec.drafter_on,
         .ssm_checkpoint_stride = stride,
         .pinned_prefill_chunk = spec.chunk,
+        .grouped_prefill = false,
         // The load's acceptance rule and tail, as the scheduler hands every request: each is its own graph.
     });
     defer gen.deinit(a);

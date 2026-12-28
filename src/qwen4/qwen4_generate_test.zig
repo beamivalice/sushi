@@ -2264,3 +2264,40 @@ test "qwen4 macro: a grouped prefill leaves the hidden, state and restore points
     }
     try support.expectSlotStateEqual(a, xfm.s, solo, grouped, 0);
 }
+
+test "qwen4 macro: a streamed load whose warm prompt spans several chunks passes its bill check (QWEN4_TEST_MODEL)" {
+    const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
+    try mlx.requireGpu();
+    const contract = @import("../cooler_contract_test.zig");
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const cooler_warm = @import("../cooler_warm.zig");
+    const was_enabled = mlx.engine.setEnabled(true);
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const a = testing.allocator;
+    // A fresh manifest, so the load runs its served warm.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    cooler_pipelines.shared().root_hook = tmp.dir;
+    defer cooler_pipelines.shared().root_hook = null;
+    defer cooler_pipelines.forget();
+    cooler_warm.longestForTestPtr().* = null;
+
+    var ld: contract.Load = undefined;
+    try ld.prepare(@import("qwen4_contract.zig"), dir, true);
+    ld.config.stream_mtp_head = true;
+    {
+        errdefer ld.config.deinit(a);
+        var budget: u64 = 1 << 30;
+        const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
+            break @import("../model_load/streaming.zig").planExpertStreamingWith(testing.io, a, &ld.config, dir, budget, false, 0) catch continue;
+        } else return error.TestUnexpectedResult;
+        @import("../billing/budget.zig").applyStreamingPlan(&ld.config, plan, budget);
+        ld.config.expert_cache_bytes = 20 * ld.config.expertLayerCount() * plan.cache.expert_bytes;
+        ld.config.expert_resident = false;
+        if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);
+    }
+    ld.config.overrides.prefill_chunk_max = 1024;
+    try ld.loadServed(dir);
+    defer ld.close();
+    try testing.expect(cooler_warm.longestForTestPtr().* != null);
+}
