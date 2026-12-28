@@ -2646,7 +2646,7 @@ test "prefill_driver: interleaveCap enforces single lock, adaptive toggle, decod
         }
     }.call;
     const slot = PrefillSlot.forTest(.{
-        .raw = @ptrCast(&dummy_slot),
+        .raw = @as(*SlotOpaque, @ptrCast(&dummy_slot)),
         .allocator = testing.allocator,
         .model = &model,
         .cache = &cache,

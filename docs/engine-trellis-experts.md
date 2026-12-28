@@ -311,6 +311,7 @@ Key policy constants and rules:
 
 ## Parity bars
 
+- `scripts/air_equiv_gate.sh` uses `GEN_METALLIB` when set. It resolves relative `gen_metallib` paths from the candidate manifest directory before falling back to the Zig cache.
 - **Quality bar:** KLD against the lossless teacher (`sushi kld capture|compare`), never byte-identity against an
   affine pack (Trellis kernels round once). MTP uses the chip's generic depth row ([engine-mtp](engine-mtp.md#round-cost-table)).
 - **Summand-relative GEMM/GEMV bar (`TrellisGemmParity`):** error is normalized by summand magnitude `sum |w · x|`, never

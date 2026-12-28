@@ -47,11 +47,14 @@ fi
 
 if [[ -z "$GEN_METALLIB" && -f "$CAND_MANIFEST" ]]; then
   GEN_METALLIB="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("gen_metallib",""))' "$CAND_MANIFEST" 2>/dev/null || true)"
+  if [[ -n "$GEN_METALLIB" && "$GEN_METALLIB" != /* ]]; then
+    GEN_METALLIB="$(dirname "$CAND_MANIFEST")/$GEN_METALLIB"
+  fi
 fi
-if [[ -z "$GEN_METALLIB" || ! -x "$GEN_METALLIB" ]]; then
-  GEN_METALLIB="$(ls -t "$ROOT_DIR"/.zig-cache/o/*/gen-metallib 2>/dev/null | head -n 1 || true)"
+if [[ ! -f "$GEN_METALLIB" || ! -x "$GEN_METALLIB" ]]; then
+  GEN_METALLIB="$(ls -t "$ROOT_DIR"/.zig-cache/o/*/gen-metallib 2>/dev/null | sed -n '1p' || true)"
 fi
-if [[ -z "$GEN_METALLIB" || ! -x "$GEN_METALLIB" ]]; then
+if [[ ! -f "$GEN_METALLIB" || ! -x "$GEN_METALLIB" ]]; then
   echo "error: could not locate gen-metallib binary (set GEN_METALLIB=... or run zig build -Doptimize=ReleaseFast)" >&2
   exit 2
 fi

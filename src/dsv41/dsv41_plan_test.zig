@@ -1522,6 +1522,8 @@ test "dsv41 plan: verifyMax covers solo copy-round verify widths inside the narr
 }
 
 test "dsv41 plan: GroupTicks.covering collapses 3D Cartesian product to 1D orthogonal axes covering every specialization" {
+    const nax = exl3.device.forceMatrix(true);
+    defer nax.end();
     const dsv41_cfg = @import("dsv41_config.zig");
     const dsv41_mla = @import("dsv41_mla.zig");
     const own = try dsv41_cfg.parseText(dsv41_cfg.release_config);

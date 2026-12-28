@@ -2110,11 +2110,7 @@ test "sdpaForceFusedFor: only shapes MLX has a fused kernel for (hd 256, > 8 row
 }
 
 test "sdpa force_fused: hd-256 causal blocks the gate admits match the unforced call (plumbing + shape gate)" {
-    // The shapes sdpaForceFusedFor admits (hd 256, > 8 rows, q <= k): the
-    // forced kernel (steel on M1-M4, the NAX variant on M5) must agree with
-    // the unforced dispatch (unfused at hd 256 on non-NAX) and never throw.
-    // <= 8 rows is NOT covered on purpose: that is the vector kernel, and
-    // force_fused on a gqa-8 block there throws (the gate's whole point).
+    const nax = @import("../nax_gate.zig").verifyQmmNaxAvailable();
     const s = mlx.engine.stream();
     var prng = std.Random.DefaultPrng.init(7);
     const rnd = prng.random();
@@ -2133,11 +2129,20 @@ test "sdpa force_fused: hd-256 causal blocks the gate admits match the unforced 
         defer _ = mlx.mlx_array_free(v);
         var plain = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(plain);
-        var forced = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(forced);
+        var candidate = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(candidate);
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&plain, q, k, v, 0.0625, "causal", none, .{ .ctx = null }, false, s));
-        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&forced, q, k, v, 0.0625, "causal", none, .{ .ctx = null }, true, s));
-        const diff = try attn256MaxDiff(plain, forced, s);
+        try testing.expectEqual(nax, qwen4_attn_kernels.sdpaForceFused(q, k));
+        if (nax) {
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&candidate, q, k, v, 0.0625, "causal", none, .{ .ctx = null }, true, s));
+        } else {
+            // Cooler has no full SIMD tile for head dimension 256.
+            candidate = (if (c[0] < trunk_mod.FUSED256_MIN_Q_LEN)
+                try splitCausalSdpa(s, q, k, v, 0.0625)
+            else
+                try trunk_mod.fusedSdpaPrefillImpl(s, q, k, v, 0.0625, 0, null, null, none)) orelse return error.AttentionDeclined;
+        }
+        const diff = try attn256FiniteMaxDiff(plain, candidate, s);
         try std.testing.expect(diff < 5e-3);
     }
 }
