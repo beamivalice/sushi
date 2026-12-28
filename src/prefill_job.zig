@@ -875,7 +875,17 @@ pub const PrefillJob = struct {
         // The macro chunk reads the splice offset the chunk starts at, and only a chunked vision prefill tracks it.
         if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
         const macro_captures = arch_cooler.macroPrefillCaptures(xfm);
-        const step_chunk = if (pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and (!self.mtp_active or (macro_captures and self.mtp_start_pos <= self.pos)))
+        const step_chunk = if (groupedPrefillAllowed(
+            options.grouped_prefill,
+            pack_end != null,
+            cap,
+            self.has_vision,
+            self.vision_chunked,
+            self.mtp_active,
+            macro_captures,
+            self.mtp_start_pos,
+            self.pos,
+        ))
             arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;
@@ -2017,6 +2027,42 @@ test "prefill_job: SUSHI_VISION_CHUNKED=0 respects static_prefill_chunk and keep
     try testing.expect(!text_vc.vision_chunked);
     try testing.expectEqual(@as(usize, 4096), text_vc.default_chunk);
     try testing.expect(text_vc.adapt_chunked);
+}
+
+/// Whether `forwardChunk` may ask the architecture to widen `base_step` into a grouped macro prefill step.
+fn groupedPrefillAllowed(
+    grouped_prefill: bool,
+    has_pack_end: bool,
+    cap: usize,
+    has_vision: bool,
+    vision_chunked: bool,
+    mtp_active: bool,
+    macro_captures: bool,
+    mtp_start_pos: usize,
+    pos: usize,
+) bool {
+    return grouped_prefill and !has_pack_end and cap == 0 and (!has_vision or vision_chunked) and (!mtp_active or (macro_captures and mtp_start_pos <= pos));
+}
+
+test "prefill_job: grouped_prefill defaults on for served requests and disables macro widening when false" {
+    const default_opts: Generator.InitOptions = .{};
+    try testing.expect(default_opts.grouped_prefill);
+
+    // Served text / chunked-vision / capturing-MTP requests allow grouped macro prefill.
+    try testing.expect(groupedPrefillAllowed(default_opts.grouped_prefill, false, 0, false, false, false, false, 0, 0));
+    try testing.expect(groupedPrefillAllowed(default_opts.grouped_prefill, false, 0, true, true, false, false, 0, 0));
+    try testing.expect(groupedPrefillAllowed(default_opts.grouped_prefill, false, 0, false, false, true, true, 128, 128));
+
+    // Bill-checked warm requests (`grouped_prefill = false`) always stay on plain chunks.
+    try testing.expect(!groupedPrefillAllowed(false, false, 0, false, false, false, false, 0, 0));
+    try testing.expect(!groupedPrefillAllowed(false, false, 0, false, false, true, true, 0, 0));
+
+    // Existing guards still decline grouped macro prefill cleanly.
+    try testing.expect(!groupedPrefillAllowed(true, true, 0, false, false, false, false, 0, 0));
+    try testing.expect(!groupedPrefillAllowed(true, false, 1024, false, false, false, false, 0, 0));
+    try testing.expect(!groupedPrefillAllowed(true, false, 0, true, false, false, false, 0, 0));
+    try testing.expect(!groupedPrefillAllowed(true, false, 0, false, false, true, false, 0, 0));
+    try testing.expect(!groupedPrefillAllowed(true, false, 0, false, false, true, true, 128, 64));
 }
 
 /// Whether a capturing macro prefill group may run past interior checkpoint boundaries (capturing them itself).
