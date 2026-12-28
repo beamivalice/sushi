@@ -144,6 +144,7 @@ const Spec = struct {
     pub const Draft = hy4_dfly.Drafter.Draft;
     pub const Verify = hy4_state.State.Verify;
     pub const max_rows: usize = 16;
+    pub const burst_max_rows: usize = hy4_config.burst_verify_rows_max;
     pub const max_batch_slots: usize = hy4_dfly.Drafter.max_batch_slots;
     pub const max_verdict_rows: usize = 16;
     pub const diag_env = "SUSHI_HY4_DFLY2_ROWS";
@@ -190,10 +191,37 @@ const Spec = struct {
         return if (hy4_state.ofConst(xfm).model) |m| m.config.vocab else 0;
     }
 
+    pub fn verifyRowsCap(m: *const hy4_model.Model) usize {
+        return @max(@as(usize, @intCast(hy4_forward.verify_rows_max)), @as(usize, m.verify_rows_cap));
+    }
+
     pub fn copyArm(xfm: *Trunk, exact: bool) ?drafter_round.CopyArm {
         const m = hy4_state.ofConst(xfm).model orelse return null;
         if (!exact) return null;
         return .{ .exact_rows = @intCast(hy4_forward.verify_rows_max), .block = m.config.dfly.draft };
+    }
+
+    /// Standardized BurstEdit arm for Hy4.1-Flash:
+    /// - Hy4.1 has `widthExact == false`, so greedy (`T=0`), seeded, and greedy-equivalent requests
+    ///   ALWAYS return `null` and stay strictly locked to their fixed narrow width (`<= 8`).
+    /// - Unseeded genuinely stochastic requests on resident single-node NAX GPU loads widen up to
+    ///   `m.verify_rows_cap` (`64`), while streamed / TP / non-NAX loads stay capped at `verify_rows_max` (`8`)
+    ///   with zero extra memory overhead.
+    pub fn burstArm(xfm: *Trunk, sampling: @import("../sampler.zig").SamplingParams) ?drafter_round.BurstArm {
+        const st = hy4_state.ofConst(xfm);
+        const m = st.model orelse return null;
+        if (st.drafter == null) return null;
+        const resident_local = !tp.on() and m.tp_shard == null and
+            (if (m.experts) |eng| eng.allResident() else !m.streamed);
+        const wide_cap: usize = if (resident_local) @as(usize, m.verify_rows_cap) else @intCast(hy4_forward.verify_rows_max);
+        return drafter_round.resolveBurstArm(
+            sampling,
+            false,
+            resident_local,
+            @intCast(hy4_forward.verify_rows_max),
+            wide_cap,
+            m.config.dfly.draft,
+        );
     }
 
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
@@ -211,6 +239,7 @@ pub const Head = Kit.Head;
 pub const headOf = Kit.headOf;
 pub const groupEligible = Kit.groupEligible;
 pub const copyArm = Kit.Hooks.copyArm;
+pub const burstArm = Kit.Hooks.burstArm;
 pub const copy_narrow = Kit.Hooks.copy_narrow;
 pub const widthExact = Spec.widthExact;
 pub const fastKeepRowsFor = Spec.fastKeepRowsFor;
@@ -488,4 +517,77 @@ test "hy4_drafter: widthExact is false and copyArm is null while fastKeepRows st
     m.quant = .{};
     m.config = try hy4_config.parseText(hy4_config.release_config);
     try t.expect(!fastKeepRowsModel(&m));
+}
+
+test "hy4_drafter: burstArm unlocks 64-row wide verify only on unseeded sampled resident single-node loads and rejects T=0/seeded" {
+    const t = std.testing;
+    const sampler_mod = @import("../sampler.zig");
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+
+    var m: hy4_model.Model = undefined;
+    m.config = try hy4_config.parseText(hy4_config.release_config);
+    m.streamed = false;
+    m.experts = null;
+    m.tp_shard = null;
+    m.verify_rows_cap = hy4_config.burst_verify_rows_max;
+
+    var trunk = @import("../test_support.zig").testTrunk("hy_v4_flash");
+    const st = hy4_state.of(&trunk);
+    st.model = &m;
+
+    const sampled: sampler_mod.SamplingParams = .{ .temperature = 0.8 };
+    const greedy: sampler_mod.SamplingParams = .{ .temperature = 0.0 };
+    const seeded: sampler_mod.SamplingParams = .{ .temperature = 0.8, .seed = 7 };
+    const topk1: sampler_mod.SamplingParams = .{ .temperature = 0.8, .top_k = 1 };
+
+    // Without drafter loaded, burstArm returns null.
+    try t.expectEqual(@as(?drafter_round.BurstArm, null), burstArm(&trunk, sampled));
+
+    // With drafter present, copyArm stays null (widthExact == false) while burstArm engages ONLY on unseeded sampled requests.
+    st.drafter = @as(hy4_dfly.Drafter, undefined);
+    defer st.drafter = null;
+    try t.expectEqual(@as(?drafter_round.CopyArm, null), copyArm(&trunk));
+    try t.expectEqual(@as(?drafter_round.BurstArm, null), burstArm(&trunk, greedy));
+    try t.expectEqual(@as(?drafter_round.BurstArm, null), burstArm(&trunk, seeded));
+    try t.expectEqual(@as(?drafter_round.BurstArm, null), burstArm(&trunk, topk1));
+
+    const res_arm = burstArm(&trunk, sampled) orelse return error.TestUnexpectedResult;
+    try t.expect(res_arm.resident);
+    try t.expectEqual(@as(usize, hy4_config.burst_verify_rows_max), res_arm.max_rows);
+    try t.expectEqual(@as(usize, hy4_config.verify_rows_max), res_arm.exact_rows);
+    try t.expectEqual(@as(usize, m.config.dfly.draft), res_arm.block);
+
+    // Streamed load stays capped at verify_rows_max (8) with resident=false.
+    m.streamed = true;
+    m.verify_rows_cap = hy4_config.verify_rows_max;
+    const stream_arm = burstArm(&trunk, sampled) orelse return error.TestUnexpectedResult;
+    try t.expect(!stream_arm.resident);
+    try t.expectEqual(@as(usize, hy4_config.verify_rows_max), stream_arm.max_rows);
+    try t.expectEqual(@as(?drafter_round.BurstArm, null), burstArm(&trunk, greedy));
+
+    // TP load stays capped at verify_rows_max (8) with resident=false even when resident.
+    m.streamed = false;
+    m.verify_rows_cap = hy4_config.burst_verify_rows_max;
+    const prev_mode = plan_api.current().mode;
+    const prev_planned = tp.shared().planned_size;
+    defer {
+        plan_api.current().mode = prev_mode;
+        tp.shared().planned_size = prev_planned;
+    }
+    plan_api.current().mode = .dry;
+    tp.shared().planned_size = 2;
+    const tp_arm = burstArm(&trunk, sampled) orelse return error.TestUnexpectedResult;
+    try t.expect(!tp_arm.resident);
+    try t.expectEqual(@as(usize, hy4_config.verify_rows_max), tp_arm.max_rows);
+
+    // Hosted narrow / suspension verify cap stays strictly at verify_rows_max (8) even when verify_rows_cap=64.
+    var plans: hy4_plan.Plans = .{
+        .gpa = t.allocator,
+        .reach = 4096,
+        .kv = .dense,
+        .drafter = &st.drafter.?,
+    };
+    m.plans = &plans;
+    defer m.plans = null;
+    try t.expectEqual(@as(?usize, hy4_config.verify_rows_max), Spec.narrowVerifyMax(&trunk));
 }

@@ -948,7 +948,7 @@ pub const CopyBackoff = struct {
     }
 };
 
-/// AIMD burst width controller for BurstEdit (`SUSHI_DSV41_BURST_EDIT=1`):
+/// AIMD burst width controller for BurstEdit:
 /// ramps rapidly (`15 -> 31 -> 63` drafts = `16 -> 32 -> 64` verify rows) on resident hardware when a warm cursor,
 /// OpenAI prediction buffer, or long n-gram lands cleanly, trims gently at hunk boundaries, and backs off on cold misses.
 pub const BurstController = struct {

@@ -327,11 +327,12 @@ test "DeepSeek: a request's decode state is billed as growth after admission onl
     // A fully resident load joins rows: the request makes its own state at its first forward, all of it after admission.
     config.expert_resident = true;
     const c = dsv41_config.ofPtr(&config).?;
-    const state = c.stateReservedBytes(true, 4096 + 512) + c.stateFixedBytes(config.drafterOn());
-    try std.testing.expectEqual(state, bills_ledger.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
+    const res_state = c.stateReservedBytes(true, 4096 + 512) + c.stateFixedBytesWithSlack(config.drafterOn(), config.drafterOn(), dsv41_bill.verifySlackForConfig(&config));
+    try std.testing.expectEqual(res_state, bills_ledger.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
     // A streamed Cooler load joins rows only when multi-request (`max_concurrent > 1`) AND the cache holds
     // multi-row working-set headroom (`streamedRowsCap > 1`); single-request streamed loads stay 1-row (`commit == 0`).
     config.expert_resident = false;
+    const state = c.stateReservedBytes(true, 4096 + 512) + c.stateFixedBytes(config.drafterOn());
     config.max_concurrent = 1;
     config.expert_cache_slots = 113;
     try std.testing.expectEqual(@as(u64, 0), bills_ledger.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
@@ -3638,58 +3639,64 @@ test "dsv41 cross-unit seam: Tap, TapSink, fixSpec, Experts.Hook, and Stream.dei
     try std.testing.expect(st.pinned == null);
 }
 
-test "dsv41 tpConfigDigest distinguishes SUSHI_DSV41_BURST_EDIT and SUSHI_DSV41_BURST_MAX_ROWS" {
+test "dsv41 bill: BurstEdit wide slack bills 64 rows only on resident single-node NAX GPU and adds zero bytes on streamed/TP/non-NAX" {
     const t = std.testing;
-    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
-    cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
-
-    const ov = model_mod.ModelConfig.tpDigestEnvForTestPtr();
-    const saved = ov.*;
-    defer ov.* = saved;
-
-    ov.* = .{ .burst_edit = "0", .burst_max_rows = "64" };
-    const d_off = cfg.tpConfigDigest();
-
-    ov.* = .{ .burst_edit = "1", .burst_max_rows = "64" };
-    const d_64 = cfg.tpConfigDigest();
-    try t.expect(!std.mem.eql(u8, &d_off, &d_64));
-
-    ov.* = .{ .burst_edit = "1", .burst_max_rows = "32" };
-    const d_32 = cfg.tpConfigDigest();
-    try t.expect(!std.mem.eql(u8, &d_64, &d_32));
-    try t.expect(!std.mem.eql(u8, &d_off, &d_32));
-}
-
-test "dsv41 bill: BurstEdit MAX_ROWS=16 never under-bills below verify_rows=17" {
-    const t = std.testing;
-    var cfg: model_mod.ModelConfig = .{
+    const device = @import("sushi_device");
+    var streamed_cfg: model_mod.ModelConfig = .{
         .model_type = "deepseek_v41",
-        .expert_resident = true,
+        .expert_streaming = true,
+        .expert_resident = false,
         .stream_mtp_head = true,
         .max_concurrent = 1,
     };
-    cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
+    streamed_cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
 
-    const seam = &@import("../test_seam_cells.zig").state().burst_edit_override;
-    const saved = seam.*;
-    defer seam.* = saved;
+    var resident_cfg = streamed_cfg;
+    resident_cfg.expert_resident = true;
 
-    seam.* = .{ .enabled = false, .max_rows = 16, .exact_t0 = true };
-    const req_off = dsv41_bill.requestBill(&cfg, 4096, 1024, 0, 2048, .{}).?;
-    const abl_off = dsv41_bill.ablationWorkspace(&cfg, 4096, 1024);
+    var tp_cfg = resident_cfg;
+    tp_cfg.tp = .{ .rank = 0, .size = 2 };
 
-    seam.* = .{ .enabled = true, .max_rows = 16, .exact_t0 = true };
-    const req_16 = dsv41_bill.requestBill(&cfg, 4096, 1024, 0, 2048, .{}).?;
-    const abl_16 = dsv41_bill.ablationWorkspace(&cfg, 4096, 1024);
+    // Non-NAX (SIMD): resident, streamed, and TP all stay at ring_slack = 16 (zero extra bytes).
+    {
+        const simd = device.withProfile(device.simdOnly());
+        defer simd.end();
+        try t.expectEqual(dsv41_config.ring_slack, dsv41_bill.verifySlackForConfig(&resident_cfg));
+        try t.expectEqual(dsv41_config.ring_slack, dsv41_bill.verifySlackForConfig(&streamed_cfg));
+        try t.expectEqual(dsv41_config.ring_slack, dsv41_bill.verifySlackForConfig(&tp_cfg));
+    }
 
-    try t.expect(req_16 >= req_off);
-    try t.expect(abl_16 >= abl_off);
+    // NAX (G17): resident single-node widens to 64 rows and bills >= non-NAX; streamed and TP stay at 16 with zero overhead.
+    {
+        const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax.end();
+        try t.expectEqual(dsv41_config.max_verify_slack, dsv41_bill.verifySlackForConfig(&resident_cfg));
+        try t.expectEqual(dsv41_config.ring_slack, dsv41_bill.verifySlackForConfig(&streamed_cfg));
+        try t.expectEqual(dsv41_config.ring_slack, dsv41_bill.verifySlackForConfig(&tp_cfg));
 
-    seam.* = .{ .enabled = true, .max_rows = 64, .exact_t0 = true };
-    const req_64 = dsv41_bill.requestBill(&cfg, 4096, 1024, 0, 2048, .{}).?;
-    const abl_64 = dsv41_bill.ablationWorkspace(&cfg, 4096, 1024);
-    try t.expect(req_64 >= req_16);
-    try t.expect(abl_64 >= abl_16);
+        const res_req = dsv41_bill.requestBill(&resident_cfg, 4096, 1024, 0, 2048, .{}).?;
+        const tp_req = dsv41_bill.requestBill(&tp_cfg, 4096, 1024, 0, 2048, .{}).?;
+        const res_abl = dsv41_bill.ablationWorkspace(&resident_cfg, 4096, 1024);
+        const tp_abl = dsv41_bill.ablationWorkspace(&tp_cfg, 4096, 1024);
+        const res_terms = dsv41_bill.ledgerTerms(&resident_cfg, 8, 2048).?;
+        const tp_terms = dsv41_bill.ledgerTerms(&tp_cfg, 8, 2048).?;
+        try t.expect(res_req > tp_req);
+        try t.expect(res_abl >= tp_abl);
+        try t.expect(res_terms.fixed > tp_terms.fixed);
+        try t.expect(res_terms.points > tp_terms.points);
+
+        // With verify slack off (`--no-mtp` on a non-width-exact config where lookup_spec is off),
+        // resident single-node NAX does NOT over-bill 64-row BurstEdit verify peak.
+        var no_slack_res = resident_cfg;
+        no_slack_res.stream_mtp_head = false;
+        no_slack_res.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
+        var no_slack_tp = no_slack_res;
+        no_slack_tp.tp = .{ .rank = 0, .size = 2 };
+        try t.expectEqual(
+            dsv41_bill.requestBill(&no_slack_tp, 4096, 1024, 0, 2048, .{}).?,
+            dsv41_bill.requestBill(&no_slack_res, 4096, 1024, 0, 2048, .{}).?,
+        );
+    }
 }
 
 test "dsv41 wide bytes: Class.s routed INT8 gate follows rows and tile order in fusedChain and combinedChain" {

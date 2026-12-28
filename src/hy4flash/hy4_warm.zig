@@ -208,15 +208,37 @@ noinline fn warmDrafterBody(self: *Model, drafter: ?*const hy4_dfly.Drafter, kv:
         var d_full = try d.draft(self, 0);
         d_full.deinit();
     };
-    var zeros: [fwd.verify_rows_max]u32 = @splat(0);
-    const start_w: usize = @min(@as(usize, self.config.dfly.draft) + 2, @as(usize, @intCast(fwd.verify_rows_max)) + 1);
-    for (start_w..@as(usize, @intCast(fwd.verify_rows_max)) + 1) |w| {
+    var zeros: [@import("hy4_config.zig").burst_verify_rows_max]u32 = @splat(0);
+    const verify_max: usize = @intCast(fwd.verify_rows_max);
+    const start_w: usize = @min(@as(usize, self.config.dfly.draft) + 2, verify_max + 1);
+    for (start_w..verify_max + 1) |w| {
         const bias_guard = WarmBiasGuard.begin(self.experts);
         defer bias_guard.end();
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(w);
         const logits = try self.forwardReadout(zeros[0..w], ro);
         if (logits.ctx != null) api.free(logits);
+    }
+    if (self.verify_rows_cap > verify_max) {
+        const cap: usize = @min(@as(usize, self.verify_rows_cap), zeros.len);
+        const cliffs = [_]usize{ 16, 32, 64, cap };
+        for (cliffs, 0..) |w, ci| {
+            if (w <= verify_max or w > cap) continue;
+            var dup = false;
+            for (cliffs[0..ci]) |prev| if (prev == w) {
+                dup = true;
+                break;
+            };
+            if (dup) continue;
+            const scope = try trellis.linear.GemmScope.begin();
+            defer scope.end();
+            const bias_guard = WarmBiasGuard.begin(self.experts);
+            defer bias_guard.end();
+            if (self.experts) |e| e.beginForward();
+            defer if (self.experts) |e| e.finishForward(w);
+            const logits = try self.forwardReadout(zeros[0..w], ro);
+            if (logits.ctx != null) api.free(logits);
+        }
     }
 }
 
@@ -241,8 +263,9 @@ noinline fn warmDrafterDraftsBody(self: *Model, drafter: *const hy4_dfly.Drafter
 
 noinline fn warmDrafterVerifyBody(self: *Model, kv: kv_quant.KVQuantConfig) !void {
     const verify_max: usize = @intCast(fwd.verify_rows_max);
+    const solo_max: usize = @min(@max(verify_max, @as(usize, self.verify_rows_cap)), @import("hy4_config.zig").burst_verify_rows_max);
     const start_w: usize = @min(@as(usize, self.config.dfly.draft) + 2, verify_max + 1);
-    if (start_w > verify_max) return;
+    if (start_w > verify_max and solo_max <= verify_max) return;
     const dry = core.dryOn();
     var req_ = try Request.init(self.gpa, 0);
     defer req_.deinit();
@@ -253,7 +276,7 @@ noinline fn warmDrafterVerifyBody(self: *Model, kv: kv_quant.KVQuantConfig) !voi
     try seedWarmReq(self, &req_, false);
     const lent = self.lend(&req_);
     defer lent.end();
-    var zeros: [fwd.verify_rows_max]u32 = @splat(0);
+    var zeros: [@import("hy4_config.zig").burst_verify_rows_max]u32 = @splat(0);
     for (start_w..verify_max + 1) |w| {
         const bias_guard = WarmBiasGuard.begin(if (!dry) self.experts else null);
         defer bias_guard.end();
@@ -261,6 +284,26 @@ noinline fn warmDrafterVerifyBody(self: *Model, kv: kv_quant.KVQuantConfig) !voi
         defer if (!dry) if (self.experts) |e| e.finishForward(w);
         const logits = try self.forwardReadout(zeros[0..w], .all);
         api.free(logits);
+    }
+    if (solo_max > verify_max) {
+        const cliffs = [_]usize{ 16, 32, 64, solo_max };
+        for (cliffs, 0..) |w, ci| {
+            if (w <= verify_max or w > solo_max) continue;
+            var dup = false;
+            for (cliffs[0..ci]) |prev| if (prev == w) {
+                dup = true;
+                break;
+            };
+            if (dup) continue;
+            const scope = try trellis.linear.GemmScope.begin();
+            defer scope.end();
+            const bias_guard = WarmBiasGuard.begin(if (!dry) self.experts else null);
+            defer bias_guard.end();
+            if (!dry) if (self.experts) |e| e.beginForward();
+            defer if (!dry) if (self.experts) |e| e.finishForward(w);
+            const logits = try self.forwardReadout(zeros[0..w], .all);
+            api.free(logits);
+        }
     }
 }
 

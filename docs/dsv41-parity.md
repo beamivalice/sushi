@@ -18,7 +18,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Status words: **works** (proven by 
 | Hot / SSD prefix cache | works | Full-state restore points, 8,192-token segments, live RAM rollback, RAM & SSD tiers, bit-identical to cold ([dsv41-arch](dsv41-arch.md#prefix-cache)) |
 | SSD KV offload | works | Host-predictive exact (`dsv41_offload.zig`, `dsv41_bill.kv_offload`, 16 KiB compressed-KV slabs, Direct LUT -> Split-CB SSD) |
 | Prefill chunk sizing | fixed at load | `bills.fixStaticPrefillChunk` fixes one chunk at load (`default = 2,048`, auto up to `8,192`, hard max `16,384`; `perRequestPrefillChunk = false`) |
-| Prompt-lookup / copy rounds | works | `dsv41_dspark.copyArm` + `mtp_lookup` verify verbatim context copies (`16` rows NAX, `8` without) |
+| Prompt-lookup / copy rounds | works | `dsv41_dspark.copyArm` + `burstArm` + `mtp_lookup` verify verbatim context copies (`16` rows NAX / `8` off-NAX exact; up to `64` rows unseeded sampled BurstEdit on resident single-node NAX) |
 | `--mtp-min-depth` / `--mtp-max-depth` | works | Bounds DSpark verify width to `depth + 1` rows (`[spec] DSpark verifies a..b rows a round`) |
 | `--kv-quant 8` | opt-in | Default stays stock NVFP4 (`288 B/row`); `--kv-quant 8` stores compressed KV as `sym_i8_gs16` (`576 B/row`, f16 scales, skipping FP4 QAT on `comp` KV unless `SUSHI_DSV41_I8_KEEP_FP4_QAT=1`, zero hoist, incompatible with SSD KV offload); `--kv-quant 4/6/16/off`, `--qwen-gdn`, and `--mtp-head-kv-quant` are refused before weight load |
 | Image input | works | Release processor + affine-8 requantized tower on by default (`--no-vision` skips; [dsv41-arch](dsv41-arch.md#image-input)) |

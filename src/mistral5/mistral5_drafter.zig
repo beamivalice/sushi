@@ -41,6 +41,27 @@ pub const Hooks = struct {
         if (exact_rows < 2) return null;
         return .{ .exact_rows = exact_rows, .block = @min(@as(usize, mtp.depth), exact_rows -| 1) };
     }
+
+    /// Standardized BurstEdit arm for Mistral 5:
+    /// Capped at Mistral 5's billed/structural verify envelope (`mtp.max_rows = 8`; GDP trace caps at
+    /// `16` rows and `mistral5_bill` bills `gdpVerifyBytes` per request at `max_verify_rows = 8`, adding
+    /// ~8.5 MiB/row for 32 GDP blocks' replay history). Unlocks dual-order BurstEdit lookup & OpenAI
+    /// `prediction` cursor with zero extra memory: up to `8` rows for unseeded sampled resident single-node
+    /// loads (even on Flash G17 PAIR1 where `exact_rows = 4`), and strictly `exact_rows` on greedy `T=0`,
+    /// seeded, greedy-equivalent, streamed, or TP loads.
+    pub fn burstArm(xfm: *Trunk, sampling: sampler.SamplingParams) ?dr.BurstArm {
+        const exact_rows = exactVerifyRows(xfm);
+        const resident_local = !types.isStreamingActive(&xfm.config) and !tp.on() and
+            (if (xfm.config.tp.size) |sz| sz <= 1 else true) and xfm.config.tp.ibv_devices == null;
+        return dr.resolveBurstArm(
+            sampling,
+            exact_rows >= 2,
+            resident_local,
+            exact_rows,
+            mtp.max_rows,
+            if (exact_rows >= 2) @min(@as(usize, mtp.depth), exact_rows -| 1) else @as(usize, mtp.depth),
+        );
+    }
     pub fn drafterWindow(xfm: *Trunk) usize {
         return if (fwd_call.of(xfm)) |m| fwd_call.modelConfig(m).max_pos else |_| dr.default_drafter_window;
     }
@@ -287,4 +308,48 @@ test "mistral5 copy arm and stage meter follow the verify contract" {
     const cfg = rounds.meterConfig();
     try std.testing.expectEqualStrings("SUSHI_MISTRAL5_MTP_STAGE_TIMES", cfg.stage_env.?);
     try std.testing.expectEqualStrings("[m5-mtp-stage]", cfg.stage_tag);
+}
+
+test "mistral5 burstArm caps at billed mtp.max_rows=8 on resident sampled and stays strictly exact on T=0/seeded/streamed/TP" {
+    const device = @import("sushi_device");
+    const M5Config = @import("mistral5_config.zig").Config;
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .expert_streaming = true, .expert_resident = true };
+    xfm.arch_state = .{};
+    var m5_cfg = std.mem.zeroes(M5Config);
+    m5_cfg.pack = .{ .expert_format = .pair1 };
+    m5_cfg.moe.expert_hidden_dim = 7168; // Flash G17 PAIR1: exact_rows = 4, billed mtp.max_rows = 8
+    M5Config.set(&xfm.config, m5_cfg);
+
+    const sampled: sampler.SamplingParams = .{ .temperature = 0.8 };
+    const greedy: sampler.SamplingParams = .{ .temperature = 0.0 };
+    const seeded: sampler.SamplingParams = .{ .temperature = 0.8, .seed = 123 };
+
+    const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax_scope.end();
+
+    const flash_exact: usize = @min(@as(usize, mtp.max_rows), @as(usize, @intCast(types.pair1DecodeTokensG17(7168))));
+    // Resident single-node sampled Flash unlocks full billed mtp.max_rows (8) with zero extra RAM.
+    const res_sampled = Hooks.burstArm(&xfm, sampled) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(res_sampled.resident);
+    try std.testing.expectEqual(@as(usize, mtp.max_rows), res_sampled.max_rows);
+    try std.testing.expectEqual(flash_exact, res_sampled.exact_rows);
+
+    // Greedy T=0 and seeded stay strictly at flash_exact (4).
+    const res_greedy = Hooks.burstArm(&xfm, greedy) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(flash_exact, res_greedy.max_rows);
+    const res_seeded = Hooks.burstArm(&xfm, seeded) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(flash_exact, res_seeded.max_rows);
+
+    // Streamed and TP stay capped at flash_exact with resident=false.
+    xfm.config.expert_resident = false;
+    const stream_sampled = Hooks.burstArm(&xfm, sampled) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!stream_sampled.resident);
+    try std.testing.expectEqual(flash_exact, stream_sampled.max_rows);
+
+    xfm.config.expert_resident = true;
+    xfm.config.tp = .{ .rank = 0, .size = 2 };
+    const tp_sampled = Hooks.burstArm(&xfm, sampled) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!tp_sampled.resident);
+    try std.testing.expectEqual(flash_exact, tp_sampled.max_rows);
 }

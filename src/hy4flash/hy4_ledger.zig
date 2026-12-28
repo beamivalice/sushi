@@ -99,18 +99,31 @@ fn rowArrays(s: *Sum, c: *const hy4_config.Config, kv_bits: u64, layers: u64, he
     s.add(layers, held * c.rope_dim * bf16b);
 }
 
-/// What a model that drafts keeps of its last forward beside the state (picks + DFly2.1 `query_width=7` / `verify_width=8`).
-pub fn pickBytes(c: *const hy4_config.Config) u64 {
+/// Active Hy4.1-Flash solo verify & journal row capacity for `config` (`64` on resident single-node NAX GPU
+/// with DFly2.1 active; `8` on streamed / TP / non-NAX / no-drafter loads so constrained hosts pay 0 extra bytes).
+pub fn burstVerifyRowsForConfig(config: *const model_mod.ModelConfig, drafter_on: bool) u64 {
+    const tp_active = @import("../tp_types.zig").on() or @import("hy4_tp.zig").resolvedRankSizeOrSingle(config).size > 1;
+    const nax = @import("sushi_trellis").kernels.gemmNaxOn();
+    return hy4_config.burstVerifyRowsFor(hy4_config.isResidentConfig(config), tp_active, drafter_on, nax);
+}
+
+/// What a model that drafts keeps of its last forward beside the state (picks + journal rings sized to `journal_rows`).
+pub fn pickBytesFor(c: *const hy4_config.Config, journal_rows: u64) u64 {
     const width: u64 = @as(u64, c.indexer.group_topk) * c.indexer.group;
     var s: Sum = .{};
     s.add(c.sparseCount(), width * 4);
     s.add(c.sparseCount(), width);
-    const rows: u64 = @intCast(@import("hy4_forward_call.zig").fwd.verify_rows_max);
+    const rows: u64 = @max(journal_rows, @as(u64, @intCast(@import("hy4_forward_call.zig").fwd.verify_rows_max)));
     s.add(c.sparseCount(), rows * width * 4);
     s.add(c.sparseCount(), rows * width);
     s.add(c.sparseCount(), rows * c.indexer.head_dim * f32b);
     s.add(1, rows * c.hc_mult * c.dim * f32b);
     return s.total;
+}
+
+/// What a model that drafts keeps of its last forward beside the state (picks + DFly2.1 `query_width=7` / `verify_width=8`).
+pub fn pickBytes(c: *const hy4_config.Config) u64 {
+    return pickBytesFor(c, hy4_config.verify_rows_max);
 }
 
 /// DFly2.1 `logit_correction` working buffers per drafting request (`query_width=7`, rank-128 low-rank correction +
@@ -135,11 +148,16 @@ pub fn hiddenBytes(c: *const hy4_config.Config) u64 {
     return s.total;
 }
 
-pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
-    const rows: u64 = @max(@as(u64, @intCast(@import("hy4_forward_call.zig").fwd.verify_rows_max)), @min(joined, @as(u64, hy4_config.max_concurrent_slots)));
+pub fn logitsBytesFor(c: *const hy4_config.Config, joined: u64, verify_rows: u64) u64 {
+    const base_v: u64 = @intCast(@import("hy4_forward_call.zig").fwd.verify_rows_max);
+    const rows: u64 = @max(@max(base_v, verify_rows), @min(joined, @as(u64, hy4_config.max_concurrent_slots)));
     var s: Sum = .{};
     s.add(2, rows * @as(u64, c.vocab) * f32b);
     return s.total;
+}
+
+pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
+    return logitsBytesFor(c, joined, hy4_config.verify_rows_max);
 }
 
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
@@ -178,12 +196,13 @@ fn ledgerTermsImpl(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const sparse: u64 = c.sparseCount();
     const floor_rows: u64 = 65 * @as(u64, c.indexer.group);
     const floors = heldRate(floor_rows *| stateBytesPerToken(c, kv_bits)) +| sparse * 4 * pool_class.page_bytes;
-    const spec_rows: u64 = if (drafts) @import("../sampler_draw.zig").max_rows - 1 else 0;
     const holds = @import("arch.zig").drafterOn(config);
-    const handover = if (holds) pickBytes(c) +| hiddenBytes(c) +| markBytes(c, kv_bits) +| dflyLogitCorrectionBytes(c) else 0;
+    const verify_rows = burstVerifyRowsForConfig(config, holds);
+    const spec_rows: u64 = if (drafts) @max(@as(u64, @import("../sampler_draw.zig").max_rows) - 1, verify_rows - 1) else 0;
+    const handover = if (holds) pickBytesFor(c, verify_rows) +| hiddenBytes(c) +| markBytes(c, kv_bits) +| dflyLogitCorrectionBytes(c) else 0;
     return .{
         .per_token = rate,
-        .fixed = stateBytes(c, kv_bits, 0) +| (if (thw) @as(u64, pool_class.page_bytes) else 0) +| floors +| rate *| spec_rows +| handover +| logitsBytes(c, @intCast(@import("hy4_plan.zig").joinedRows(config))),
+        .fixed = stateBytes(c, kv_bits, 0) +| (if (thw) @as(u64, pool_class.page_bytes) else 0) +| floors +| rate *| spec_rows +| handover +| logitsBytesFor(c, @intCast(@import("hy4_plan.zig").joinedRows(config)), verify_rows),
         .points = pointsBytes(c, kv_bits, holds),
         .copy_cap = checkpointCap(config, chunk),
     };

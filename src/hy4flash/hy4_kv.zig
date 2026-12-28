@@ -171,6 +171,12 @@ pub const KvEnv = struct {
     head_mix: fwd.Mix,
     keep_hidden: bool,
     token_map: []const u32,
+    /// Per-model journal ring row capacity (`64` on resident single-node NAX GPU with DFly2.1; `8` otherwise).
+    journal_rows_cap: c_int = fwd.verify_rows_max,
+
+    pub fn journalRowsCap(self: KvEnv) usize {
+        return @intCast(@max(self.journal_rows_cap, fwd.verify_rows_max));
+    }
 
     pub fn engramId(self: KvEnv, id: u32) u32 {
         const image = self.config.image_id;
@@ -186,7 +192,7 @@ pub const KvEnv = struct {
     }
 
     pub fn journals(self: KvEnv, t: c_int) bool {
-        return self.keep_hidden and t >= 2 and t <= fwd.verify_rows_max;
+        return self.keep_hidden and t >= 2 and t <= @max(self.journal_rows_cap, fwd.verify_rows_max);
     }
 };
 
@@ -338,7 +344,7 @@ pub fn appendRows(store: *?row_store.Store, rows: []const Arr, s: api.Stream) !v
 /// Pools the groups the new token keys `keys` [T, d] close, after the open group's: their pooled keys join
 /// `sp.pooled`, and the rows of the group still open stay in `sp.open`. Pooling is per group, so this equals pooling
 /// every token key so far.
-pub fn poolClosed(o: *Ops, st: *LayerState, keys: Arr, w: fwd.Indexer, g: fwd.IndexerGeometry, journal: ?*?Arr) !void {
+pub fn poolClosed(o: *Ops, st: *LayerState, keys: Arr, w: fwd.Indexer, g: fwd.IndexerGeometry, journal: ?*?Arr, journal_cap: c_int) !void {
     const sp = st.ensureSparse();
     const prior = if (sp.open) |open| api.getShape(open)[0] else 0;
     // Before a closure only the incoming rows need writing. Drop the prefix
@@ -370,7 +376,7 @@ pub fn poolClosed(o: *Ops, st: *LayerState, keys: Arr, w: fwd.Indexer, g: fwd.In
         // keepSparse reads the journal only when acceptance rolls back across a group boundary.
         if (journal) |buf| {
             if (needsKeyJournal(@intCast(prior), @intCast(n - prior), @intCast(g.ratio)))
-                try fixed_ring.writeFixed(buf, keys, &.{ fwd.verify_rows_max, api.getShape(keys)[1] }, o.s);
+                try fixed_ring.writeFixed(buf, keys, &.{ @max(journal_cap, fwd.verify_rows_max), api.getShape(keys)[1] }, o.s);
         }
         try appendRows(&sp.pooled, &.{try fwd.pool(o, try o.slice(all, 0, 0, closed), w, g)}, o.s);
     }
@@ -616,19 +622,50 @@ pub fn latentAt(kv: kv_quant.KVQuantConfig, o: *Ops, ring: *const SlidingRing, i
     return o.cast(c, .float32);
 }
 
-/// Keeps the last of `rows` [T, width] and `keep` [T, width] as layer `l`'s `last_picks`.
-pub fn keepPicks(s: api.Stream, req_: ReqMut, o: *Ops, l: usize, rows: Arr, keep: Arr, cut: c_int, journal: bool) !void {
+fn writeFixedRowsAt(block: *?Arr, src: Arr, dst_start: c_int, cap_rows: c_int, cols: c_int, s: api.Stream) !void {
+    if (dst_start == 0) {
+        return fixed_ring.writeFixed(block, src, &.{ cap_rows, cols }, s);
+    }
+    const rows_n = api.getShape(src)[0];
+    if (rows_n <= 0) return;
+    if (dst_start < 0 or dst_start + rows_n > cap_rows) return error.TensorShape;
+    try fixed_ring.ensureShape(block, &.{ cap_rows, cols }, api.dtype(src), s);
+    const cur = block.*.?;
+    if (api.isStream(s) and api.engine.arenaActive() and !try api.engine.sole(cur)) return error.FixedBlocksHeld;
+    const next = blk: {
+        var up = api.empty();
+        errdefer api.free(up);
+        break :blk try tensor_pages.InPlace.adopt(cur, .ring).write(&up, src, &.{ dst_start, 0 }, &.{ dst_start + rows_n, cols }, s);
+    };
+    api.free(cur);
+    block.* = next.array;
+    try next.landed(s);
+}
+
+/// Journals one attention span's sparse picks (`rows` / `keep` starting at verify row `r0 + cut`) into
+/// `req_.picks_rows[l]` (`[journal_cap, width]`), and on the final span (`is_last`) updates `last_picks`.
+pub fn keepPicksSpan(env: KvEnv, req_: ReqMut, o: *Ops, l: usize, rows: Arr, keep: Arr, r0: c_int, cut: c_int, is_last: bool, journal: bool) !void {
     const t = api.getShape(rows)[0];
     const width = api.getShape(rows)[1];
-    if (journal) {
-        try fixed_ring.writeFixed(&req_.picks_rows[l][0], rows, &.{ fwd.verify_rows_max, width }, s);
-        try fixed_ring.writeFixed(&req_.picks_rows[l][1], keep, &.{ fwd.verify_rows_max, width }, s);
-        req_.picks_cut[l] = @intCast(cut);
-        req_.picks_held[l] = @intCast(t);
+    if (journal and t > 0) {
+        const dst_start = r0 + cut;
+        const cap = @max(env.journal_rows_cap, fwd.verify_rows_max);
+        try writeFixedRowsAt(&req_.picks_rows[l][0], rows, dst_start, cap, width, env.s);
+        try writeFixedRowsAt(&req_.picks_rows[l][1], keep, dst_start, cap, width, env.s);
+        if (req_.picks_held[l] == 0) req_.picks_cut[l] = @intCast(dst_start);
+        req_.picks_held[l] = @intCast(dst_start + t);
     }
-    const r = try o.contiguous(try o.reshape(try o.slice(rows, 0, t - 1, t), &.{width}));
-    const k = try o.contiguous(try o.slice(keep, 0, t - 1, t));
-    try setPicks(s, req_, l, r, k);
+    if (is_last) {
+        const r = try o.contiguous(try o.reshape(try o.slice(rows, 0, t - 1, t), &.{width}));
+        const k = try o.contiguous(try o.slice(keep, 0, t - 1, t));
+        try setPicks(env.s, req_, l, r, k);
+    }
+}
+
+/// Keeps the last of `rows` [T, width] and `keep` [T, width] as layer `l`'s `last_picks` (single-span).
+pub fn keepPicks(env: KvEnv, req_: ReqMut, o: *Ops, l: usize, rows: Arr, keep: Arr, cut: c_int, journal: bool) !void {
+    if (journal) req_.picks_held[l] = 0;
+    try keepPicksSpan(env, req_, o, l, rows, keep, 0, cut, true, journal);
 }
 
 /// Layer `l`'s `last_picks` replaced by `r` and `k`.
@@ -656,7 +693,8 @@ pub fn keepHidden(env: KvEnv, req_: ReqMut, hs: Arr) !void {
     defer o.deinit();
     const t = api.getShape(hs)[0];
     if (env.journals(t)) {
-        try fixed_ring.writeFixed(req_.rows_streams, hs, &.{ fwd.verify_rows_max, @intCast(c.hc_mult), @intCast(c.dim) }, env.s);
+        const cap = @max(env.journal_rows_cap, fwd.verify_rows_max);
+        try fixed_ring.writeFixed(req_.rows_streams, hs, &.{ cap, @intCast(c.hc_mult), @intCast(c.dim) }, env.s);
         req_.journal_pos.* = req_.pos.*;
         req_.journal_rows.* = @intCast(t);
     }
@@ -790,12 +828,13 @@ pub fn reserveStoresAndBlocks(env: KvEnv, req_: ReqMut, reach: usize) !void {
         pf[0] = (try tensor_pages.ringBuffer(&.{width}, .uint32, env.s)).array;
         pf[1] = (try tensor_pages.ringBuffer(&.{ 1, width }, .bool_, env.s)).array;
     };
-    if (req_.rows_streams.* == null) req_.rows_streams.* = (try tensor_pages.ringBuffer(&.{ fwd.verify_rows_max, @intCast(c.hc_mult), @intCast(c.dim) }, .float32, env.s)).array;
+    const jcap = @max(env.journal_rows_cap, fwd.verify_rows_max);
+    if (req_.rows_streams.* == null) req_.rows_streams.* = (try tensor_pages.ringBuffer(&.{ jcap, @intCast(c.hc_mult), @intCast(c.dim) }, .float32, env.s)).array;
     for (0..c.layers) |l| if (env.layers[l].indexer != null) {
-        if (req_.key_journal[l] == null) req_.key_journal[l] = (try tensor_pages.ringBuffer(&.{ fwd.verify_rows_max, @intCast(c.indexer.head_dim) }, .float32, env.s)).array;
+        if (req_.key_journal[l] == null) req_.key_journal[l] = (try tensor_pages.ringBuffer(&.{ jcap, @intCast(c.indexer.head_dim) }, .float32, env.s)).array;
         if (req_.picks_rows[l][0] == null) {
-            req_.picks_rows[l][0] = (try tensor_pages.ringBuffer(&.{ fwd.verify_rows_max, width }, .uint32, env.s)).array;
-            req_.picks_rows[l][1] = (try tensor_pages.ringBuffer(&.{ fwd.verify_rows_max, width }, .bool_, env.s)).array;
+            req_.picks_rows[l][0] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .uint32, env.s)).array;
+            req_.picks_rows[l][1] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .bool_, env.s)).array;
         }
     };
     // A drafting request's round marks the state before its verify (`mark`).
@@ -1266,7 +1305,7 @@ pub fn keepRowsApplies(env: KvEnv, req_: ReqConst, mk: *const Mark, keep: usize)
     const g: usize = env.config.indexer.group;
     if (!req_.marked or mk.epoch != req_.epoch or !env.keep_hidden or req_.rows_streams == null) return false;
     if (mk.span > 0 and (req_.pos < mk.pos or t > mk.span)) return false;
-    if (keep < 1 or keep >= t or t > @as(usize, @intCast(fwd.verify_rows_max)) or t - keep >= env.config.window) return false;
+    if (keep < 1 or keep >= t or t > env.journalRowsCap() or t - keep >= env.config.window) return false;
     if (req_.journal_rows != t or req_.journal_pos != mk.pos or req_.history.len != req_.pos) return false;
     for (req_.state[0..env.config.layers], 0..) |*st, l| if (env.layers[l].indexer != null) {
         const sp = st.asSparseConst() orelse return false;
@@ -1416,8 +1455,8 @@ fn keepHandover(env: KvEnv, req_: ReqMut, keep: usize) !void {
         }
         req_.last_picks[l] = null;
         const cut: usize = req_.picks_cut[l];
-        if (req_.picks_held[l] == 0 or keep - 1 < cut) continue;
-        const j: c_int = @intCast(keep - 1 - cut);
+        if (req_.picks_held[l] == 0 or keep - 1 < cut or keep - 1 >= req_.picks_held[l]) continue;
+        const j: c_int = @intCast(keep - 1);
         const width = api.getShape(req_.picks_rows[l][0].?)[1];
         const last = try o.scalar(@floatFromInt(req_.pos.* - 1), .float32);
         const r = try o.contiguous(try o.cast(try o.binary(.min, try o.cast(try o.reshape(try o.slice(req_.picks_rows[l][0].?, 0, j, j + 1), &.{width}), .float32), last), .uint32));
@@ -1529,4 +1568,383 @@ test "hy4_kv: LayerState tagged union separates sliding and sparse state and pre
     try testing.expect(st.asSparseConst() != null);
     freeLayer(&st);
     try testing.expect(st == .empty);
+}
+
+test "hy4_kv: 17..64-row multi-span keepPicksSpan, poolClosed, markSpan, and keepRows rollback across span, straddle, and group boundaries" {
+    const testing = std.testing;
+    const s = api.stream();
+    if (!api.isStream(s) or !api.streamIsGpu(s)) return error.SkipZigTest;
+    const wide = api.engine.widePhase();
+    defer wide.end();
+
+    const hc: usize = 2;
+    const dim: usize = 4;
+    const lat: usize = 16;
+    const rope: usize = 4;
+    const g: usize = 4;
+    const group_topk: usize = 2;
+    const width: usize = group_topk * g; // 8
+    const win: usize = 128;
+    const idx_d: usize = 4;
+
+    var cfg: hy4_config.Config = .{};
+    cfg.layers = 2; // layer 0 = sparse, layer 1 = sliding
+    cfg.kinds[0] = .sparse;
+    cfg.kinds[1] = .sliding;
+    cfg.dim = dim;
+    cfg.hc_mult = hc;
+    cfg.hc_eps = 1e-6;
+    cfg.eps = 1e-6;
+    cfg.kv_lora = lat;
+    cfg.rope_dim = rope;
+    cfg.window = win;
+    cfg.indexer = .{ .heads = 1, .head_dim = idx_d, .group = g, .group_topk = group_topk };
+
+    // Identity pooling & head-mix weights so pooled keys and head collapse stay deterministic and finite.
+    var eye_idx: [idx_d * idx_d]f32 = @splat(0);
+    for (0..idx_d) |i| eye_idx[i * idx_d + i] = 1.0;
+    const ones_idx: [idx_d]f32 = @splat(1.0);
+    const zeros_ape: [g * idx_d]f32 = @splat(0.0);
+    const w_kv = try api.newData(&eye_idx, &.{ idx_d, idx_d }, .float32);
+    defer api.free(w_kv);
+    const w_kg = try api.newData(&eye_idx, &.{ idx_d, idx_d }, .float32);
+    defer api.free(w_kg);
+    const w_ape = try api.newData(&zeros_ape, &.{ g, idx_d }, .float32);
+    defer api.free(w_ape);
+    const w_kn = try api.newData(&ones_idx, &.{idx_d}, .float32);
+    defer api.free(w_kn);
+
+    var layers: [max_layers]Layer = undefined;
+    layers[0].indexer = .{
+        .query = api.none,
+        .head_weight = api.none,
+        .token_key = api.none,
+        .token_key_norm = api.none,
+        .key_value = w_kv,
+        .key_gate = w_kg,
+        .ape = w_ape,
+        .key_norm = w_kn,
+    };
+    layers[1].indexer = null;
+
+    const zeros_fn: [hc * hc * dim]f32 = @splat(0.0);
+    const zeros_base: [hc]f32 = @splat(0.0);
+    const ones_scale: [hc]f32 = @splat(1.0);
+    const mix_fn = try api.newData(&zeros_fn, &.{ hc, hc * dim }, .float32);
+    defer api.free(mix_fn);
+    const mix_base = try api.newData(&zeros_base, &.{hc}, .float32);
+    defer api.free(mix_base);
+    const mix_scale = try api.newData(&ones_scale, &.{hc}, .float32);
+    defer api.free(mix_scale);
+
+    const env: KvEnv = .{
+        .gpa = testing.allocator,
+        .config = cfg,
+        .s = s,
+        .layers = &layers,
+        .head_mix = .{ .fn_ = mix_fn, .base = mix_base, .scale = mix_scale },
+        .keep_hidden = true,
+        .token_map = &.{},
+        .journal_rows_cap = hy4_config.burst_verify_rows_max,
+    };
+    const ig: fwd.IndexerGeometry = .{ .heads = 1, .dim = idx_d, .rope = 2, .ratio = g, .group_topk = group_topk, .theta = 10000.0, .eps = 1e-6 };
+
+    const Harness = struct {
+        state: [max_layers]LayerState = @splat(.empty),
+        history: std.ArrayList(u32) = .empty,
+        pos: usize = 0,
+        kv: kv_quant.KVQuantConfig = .dense,
+        last_hidden: ?Arr = null,
+        hidden_fixed: ?Arr = null,
+        last_picks: [max_layers]?Picks = @splat(null),
+        picks_fixed: [max_layers][2]?Arr = @splat(.{ null, null }),
+        rows_streams: ?Arr = null,
+        key_journal: [max_layers]?Arr = @splat(null),
+        picks_rows: [max_layers][2]?Arr = @splat(.{ null, null }),
+        picks_cut: [max_layers]u8 = @splat(0),
+        picks_held: [max_layers]u8 = @splat(0),
+        journal_pos: usize = 0,
+        journal_rows: usize = 0,
+        live_points: std.ArrayList(Point) = .empty,
+        reach: usize = 0,
+        version: u64 = 0,
+        epoch: u64 = 1,
+        mark_fixed: [max_layers][point_arrays]?Arr = @splat(@splat(null)),
+        mark_hidden: ?Arr = null,
+        marked: bool = false,
+        point_fixed: [point_slots][max_layers][point_arrays]?Arr = @splat(@splat(@splat(null))),
+        point_hidden: [point_slots]?Arr = @splat(null),
+        point_take: [point_slots]u32 = @splat(0),
+        point_takes: u32 = 0,
+
+        fn reqMut(self: *@This()) ReqMut {
+            return .{
+                .gpa = testing.allocator,
+                .state = &self.state,
+                .history = &self.history,
+                .pos = &self.pos,
+                .kv = &self.kv,
+                .last_hidden = &self.last_hidden,
+                .hidden_fixed = &self.hidden_fixed,
+                .last_picks = &self.last_picks,
+                .picks_fixed = &self.picks_fixed,
+                .rows_streams = &self.rows_streams,
+                .key_journal = &self.key_journal,
+                .picks_rows = &self.picks_rows,
+                .picks_cut = &self.picks_cut,
+                .picks_held = &self.picks_held,
+                .journal_pos = &self.journal_pos,
+                .journal_rows = &self.journal_rows,
+                .live_points = &self.live_points,
+                .reach = &self.reach,
+                .version = &self.version,
+                .epoch = &self.epoch,
+                .mark_fixed = &self.mark_fixed,
+                .mark_hidden = &self.mark_hidden,
+                .marked = &self.marked,
+                .point_fixed = &self.point_fixed,
+                .point_hidden = &self.point_hidden,
+                .point_take = &self.point_take,
+                .point_takes = &self.point_takes,
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            for (&self.state) |*st| freeLayer(st);
+            self.history.deinit(testing.allocator);
+            self.live_points.deinit(testing.allocator);
+            fixed_ring.freeOne(&self.last_hidden);
+            fixed_ring.freeOne(&self.hidden_fixed);
+            for (&self.last_picks) |*pk| if (pk.*) |p| {
+                api.free(p.rows);
+                api.free(p.keep);
+                pk.* = null;
+            };
+            for (&self.picks_fixed) |*pf| fixed_ring.freeSlice(pf);
+            fixed_ring.freeOne(&self.rows_streams);
+            fixed_ring.freeSlice(&self.key_journal);
+            for (&self.picks_rows) |*pr| fixed_ring.freeSlice(pr);
+            freeArrays(&self.mark_fixed);
+            fixed_ring.freeOne(&self.mark_hidden);
+            for (&self.point_fixed) |*slot| freeArrays(slot);
+            fixed_ring.freeSlice(&self.point_hidden);
+        }
+    };
+
+    const runCase = struct {
+        fn exec(
+            env_in: KvEnv,
+            ig_in: fwd.IndexerGeometry,
+            w_idx: fwd.Indexer,
+            p0: usize,
+            verify_t: usize,
+            span1_cut: usize,
+            keep: usize,
+        ) !void {
+            var h: Harness = .{};
+            defer h.deinit();
+            const rm = h.reqMut();
+            try reserveStoresAndBlocks(env_in, rm, p0 + verify_t + 8);
+
+            // Seed pre-verify state `0..p0` with distinct row tags in sparse keys, sliding ring, and history.
+            {
+                var o: Ops = .{ .s = env_in.s };
+                defer o.deinit();
+                const c0 = try o.zeros(&.{ @intCast(p0), lat }, .bfloat16);
+                const k0 = try o.zeros(&.{ @intCast(p0), rope }, .bfloat16);
+                try appendLatent(h.kv, &o, &h.state[0], c0, k0);
+                var pre_keys = try testing.allocator.alloc(f32, p0 * idx_d);
+                defer testing.allocator.free(pre_keys);
+                for (0..p0) |r| for (0..idx_d) |d| {
+                    pre_keys[r * idx_d + d] = @floatFromInt(100 + r * 10 + d);
+                };
+                const pk_arr = try o.own(try api.newData(pre_keys.ptr, &.{ @intCast(p0), idx_d }, .float32));
+                try poolClosed(&o, &h.state[0], pk_arr, w_idx, ig_in, null, env_in.journal_rows_cap);
+
+                // Sliding layer 1: write distinct BF16 sentinel (`1.0`..`p0`) into ring slots `0..p0`.
+                var sl_kpe = try testing.allocator.alloc(f32, p0 * rope);
+                defer testing.allocator.free(sl_kpe);
+                for (0..p0) |r| for (0..rope) |d| {
+                    sl_kpe[r * rope + d] = @floatFromInt(r + 1);
+                };
+                const sl_kpe_bf = try o.cast(try o.own(try api.newData(sl_kpe.ptr, &.{ @intCast(p0), rope }, .float32)), .bfloat16);
+                var fr0: SlidingRing = .{ .c = c0, .k_pe = sl_kpe_bf };
+                try writeRing(env_in.s, win, &h.state[1], &fr0, 0, @intCast(p0));
+
+                const pre_ids = try testing.allocator.alloc(u32, p0);
+                defer testing.allocator.free(pre_ids);
+                @memset(pre_ids, 1);
+                try appendHistory(env_in, rm, pre_ids);
+                h.pos = p0;
+                const h_init = try o.zeros(&.{ 1, hc, dim }, .float32);
+                try keepHidden(env_in, rm, h_init);
+            }
+
+            // Mark bounded span `verify_t` (up to 64 rows), then simulate a multi-span verify forward.
+            var mk = try markSpan(env_in, rm, verify_t);
+            defer dropMark(rm, &mk);
+
+            h.picks_held = @splat(0);
+            h.picks_cut = @splat(0);
+            {
+                var o: Ops = .{ .s = env_in.s };
+                defer o.deinit();
+                const cv = try o.zeros(&.{ @intCast(verify_t), lat }, .bfloat16);
+                const kv_r = try o.zeros(&.{ @intCast(verify_t), rope }, .bfloat16);
+                try appendLatent(h.kv, &o, &h.state[0], cv, kv_r);
+
+                var ver_keys = try testing.allocator.alloc(f32, verify_t * idx_d);
+                defer testing.allocator.free(ver_keys);
+                for (0..verify_t) |r| for (0..idx_d) |d| {
+                    ver_keys[r * idx_d + d] = @floatFromInt(100 + (p0 + r) * 10 + d);
+                };
+                const vk_arr = try o.own(try api.newData(ver_keys.ptr, &.{ @intCast(verify_t), idx_d }, .float32));
+                try poolClosed(&o, &h.state[0], vk_arr, w_idx, ig_in, &h.key_journal[0], env_in.journal_rows_cap);
+
+                // Sliding layer 1: overwrite ring slots `[p0 .. p0 + verify_t)` with distinct exact-BF16 verify markers (`100 + r`).
+                var sl_v = try testing.allocator.alloc(f32, verify_t * rope);
+                defer testing.allocator.free(sl_v);
+                for (0..verify_t) |r| for (0..rope) |d| {
+                    sl_v[r * rope + d] = @floatFromInt(100 + r);
+                };
+                const sl_v_bf = try o.cast(try o.own(try api.newData(sl_v.ptr, &.{ @intCast(verify_t), rope }, .float32)), .bfloat16);
+                var frv: SlidingRing = .{ .c = cv, .k_pe = sl_v_bf };
+                try writeRing(env_in.s, win, &h.state[1], &frv, @intCast(p0), @intCast(verify_t));
+
+                // Multi-span sparse picks (`gathered_span = 32`): Span 1 = [span1_cut..32), Span 2 = [32..verify_t).
+                const span1_end: usize = @min(32, verify_t);
+                const span1_rows = span1_end - span1_cut;
+                var p1_ids = try testing.allocator.alloc(u32, span1_rows * width);
+                defer testing.allocator.free(p1_ids);
+                var p1_keep = try testing.allocator.alloc(bool, span1_rows * width);
+                defer testing.allocator.free(p1_keep);
+                for (0..span1_rows) |ri| for (0..width) |wi| {
+                    const row_idx = span1_cut + ri;
+                    p1_ids[ri * width + wi] = @intCast(row_idx);
+                    p1_keep[ri * width + wi] = ((row_idx + wi) % 2 == 0);
+                };
+                const r1_arr = try o.own(try api.newData(p1_ids.ptr, &.{ @intCast(span1_rows), width }, .uint32));
+                const k1_arr = try o.own(try api.newData(p1_keep.ptr, &.{ @intCast(span1_rows), width }, .bool_));
+                try keepPicksSpan(env_in, rm, &o, 0, r1_arr, k1_arr, 0, @intCast(span1_cut), verify_t <= 32, true);
+
+                if (verify_t > 32) {
+                    const span2_rows = verify_t - 32;
+                    var p2_ids = try testing.allocator.alloc(u32, span2_rows * width);
+                    defer testing.allocator.free(p2_ids);
+                    var p2_keep = try testing.allocator.alloc(bool, span2_rows * width);
+                    defer testing.allocator.free(p2_keep);
+                    for (0..span2_rows) |ri| for (0..width) |wi| {
+                        const row_idx = 32 + ri;
+                        p2_ids[ri * width + wi] = @intCast(row_idx);
+                        p2_keep[ri * width + wi] = ((row_idx + wi) % 2 == 0);
+                    };
+                    const r2_arr = try o.own(try api.newData(p2_ids.ptr, &.{ @intCast(span2_rows), width }, .uint32));
+                    const k2_arr = try o.own(try api.newData(p2_keep.ptr, &.{ @intCast(span2_rows), width }, .bool_));
+                    try keepPicksSpan(env_in, rm, &o, 0, r2_arr, k2_arr, 32, 0, true, true);
+                }
+
+                // Hidden streams: row `r` filled with `(r + 1)` so `keepHandover` collapses to exact row `keep - 1`.
+                var hs_data = try testing.allocator.alloc(f32, verify_t * hc * dim);
+                defer testing.allocator.free(hs_data);
+                for (0..verify_t) |r| for (0..hc * dim) |c_i| {
+                    hs_data[r * hc * dim + c_i] = @floatFromInt(r + 1);
+                };
+                const hs_arr = try o.own(try api.newData(hs_data.ptr, &.{ @intCast(verify_t), hc, dim }, .float32));
+                try keepHidden(env_in, rm, hs_arr);
+
+                const ver_ids = try testing.allocator.alloc(u32, verify_t);
+                defer testing.allocator.free(ver_ids);
+                @memset(ver_ids, 2);
+                try appendHistory(env_in, rm, ver_ids);
+                h.pos = p0 + verify_t;
+            }
+
+            try testing.expectEqual(@as(u8, @intCast(span1_cut)), h.picks_cut[0]);
+            try testing.expectEqual(@as(u8, @intCast(verify_t)), h.picks_held[0]);
+            try testing.expect(keepRowsApplies(env_in, rm.asConst(), &mk, keep));
+            try testing.expect(!keepRowsApplies(env_in, rm.asConst(), &mk, 0));
+            try testing.expect(!keepRowsApplies(env_in, rm.asConst(), &mk, verify_t));
+
+            // Execute O(1) rollback to `keep`.
+            try keepRows(env_in, rm, &mk, keep);
+
+            const pk = p0 + keep;
+            try testing.expectEqual(pk, h.pos);
+            try testing.expectEqual(pk, h.history.items.len);
+            try testing.expectEqual(pk, h.state[0].sparse.rows.?.used);
+            try testing.expectEqual(pk / g, h.state[0].sparse.pooled.?.used);
+
+            // Verify reconstructed open group rows match exact logical positions `[pk - pk%g .. pk)`.
+            const open_rem = pk % g;
+            if (open_rem == 0) {
+                try testing.expect(h.state[0].sparse.open == null);
+            } else {
+                const open_arr = h.state[0].sparse.open orelse return error.TestUnexpectedResult;
+                try api.eval(open_arr);
+                const got_open = try api.hostResult(f32, open_arr, null);
+                try testing.expectEqual(open_rem * idx_d, got_open.len);
+                const grp_start = pk - open_rem;
+                for (0..open_rem) |r| for (0..idx_d) |d| {
+                    const want: f32 = @floatFromInt(100 + (grp_start + r) * 10 + d);
+                    try testing.expectApproxEqAbs(want, got_open[r * idx_d + d], 1e-4);
+                };
+            }
+
+            // Verify handover picks for row `keep - 1` across span & straddle boundaries.
+            if (keep - 1 < span1_cut) {
+                try testing.expect(h.last_picks[0] == null);
+            } else {
+                const lp = h.last_picks[0] orelse return error.TestUnexpectedResult;
+                try api.evalAll(&.{ lp.rows, lp.keep });
+                const got_r = try api.hostResult(u32, lp.rows, null);
+                const got_k = try api.hostResult(bool, lp.keep, null);
+                try testing.expectEqual(width, got_r.len);
+                try testing.expectEqual(width, got_k.len);
+                const expect_id: u32 = @intCast(@min(keep - 1, pk - 1));
+                for (0..width) |wi| {
+                    try testing.expectEqual(expect_id, got_r[wi]);
+                    try testing.expectEqual(((keep - 1 + wi) % 2 == 0), got_k[wi]);
+                }
+            }
+
+            // Verify sliding ring slots `[p0 .. pk)` retain verify values (`100 + r`) and `[pk .. p0 + verify_t)`
+            // restored cleanly to pre-verify values (0 for unwritten slots past p0, `slot+1` if wrapped).
+            try testing.expectEqual(@as(c_int, @intCast(pk)), h.state[1].sliding.ring);
+            {
+                var o: Ops = .{ .s = env_in.s };
+                defer o.deinit();
+                const kpe_f32 = try o.cast(h.state[1].sliding.k_pe.?, .float32);
+                try api.eval(kpe_f32);
+                const got_sl = try api.hostResult(f32, kpe_f32, null);
+                // Check first accepted verify row (`p0`) and last accepted verify row (`pk - 1`).
+                const acc_first_slot = p0 % win;
+                const acc_last_slot = (pk - 1) % win;
+                try testing.expectApproxEqAbs(@as(f32, 100.0), got_sl[acc_first_slot * rope], 1e-4);
+                try testing.expectApproxEqAbs(@as(f32, @floatFromInt(100 + keep - 1)), got_sl[acc_last_slot * rope], 1e-4);
+                // Check rejected verify rows `[pk .. p0 + verify_t)` were restored to pre-verify value (0.0 for p0+verify_t < win).
+                const rej_slot = pk % win;
+                try testing.expectApproxEqAbs(@as(f32, 0.0), got_sl[rej_slot * rope], 1e-4);
+            }
+        }
+    }.exec;
+
+    // Case A: 64-row multi-span (32 + 32) from p0=17 (open0=1): test keep=1 (first<open0 prefix+suffix),
+    // keep=3 (exact group closure), keep=32 (span-1 end), keep=33 (span-2 start!), keep=63 (same_group=true).
+    for ([_]usize{ 1, 3, 32, 33, 63 }) |keep| {
+        try runCase(env, ig, layers[0].indexer.?, 17, 64, 0, keep);
+    }
+    // Case B: 40-row straddled multi-span (Span 1 cut=10 -> [10..32], Span 2 -> [32..40]):
+    // keep=10 (< cut -> null last_picks), keep=11 (== cut -> Span 1 row 0), keep=33 (Span 2 row 0).
+    for ([_]usize{ 10, 11, 33 }) |keep| {
+        try runCase(env, ig, layers[0].indexer.?, 18, 40, 10, keep);
+    }
+
+    // Case C: writeFixedRowsAt rejects OOB dst_start + rows_n > cap_rows.
+    {
+        var blk: ?Arr = null;
+        defer fixed_ring.freeOne(&blk);
+        const src = try api.zeros(&.{ 10, width }, .uint32);
+        defer api.free(src);
+        try @import("../test_expect.zig").expectError(error.TensorShape, writeFixedRowsAt(&blk, src, 60, 64, width, s));
+    }
 }

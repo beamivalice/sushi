@@ -123,7 +123,7 @@ noinline fn attendLatentSingleRow(
         try hy4_kv.appendLatent(kv, &row, st, c_i, kpe_i);
         const ig = self.indexerGeometry();
         const keys_i = try row.slice(keys_joined.?, 0, ri, ri + 1);
-        try hy4_kv.poolClosed(&row, st, keys_i, iw, ig, null);
+        try hy4_kv.poolClosed(&row, st, keys_i, iw, ig, null, fwd.verify_rows_max);
         const keys = hy4_kv.sparseKeys(kv, st);
         const sp = &st.sparse;
         const n_pos = p0_i + 1;
@@ -135,7 +135,7 @@ noinline fn attendLatentSingleRow(
         const idx_q_i = try row.slice(idx_q_joined.?, 0, ri, ri + 1);
         const idx_hw_i = try row.slice(idx_hw_joined.?, 0, ri, ri + 1);
         const sel = try fwd.recalledFromProjected(&row, idx_q_i, idx_hw_i, all, ig, p0_i, n_pos);
-        if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req_.kvMut(), &row, l, sel.rows, sel.keep, 0, false);
+        if (self.keep_hidden) try hy4_kv.keepPicks(self.kvEnv(), req_.kvMut(), &row, l, sel.rows, sel.keep, 0, false);
         const flat = try row.reshape(sel.rows, &.{fwd.selectedWidth(sel.rows)});
         break :blk try fwd.rowsLatent(&row, ql_i, qp_i, try hy4_kv.latentAt(kv, &row, &keys, flat), try row.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry);
     } else blk: {
@@ -457,7 +457,7 @@ noinline fn attendLatentGroup(
         try hy4_kv.appendLatent(kv, &row, st, c_g, kpe_g);
         const ig = self.indexerGeometry();
         const keys_g = try row.slice(keys_joined.?, 0, r0, r1);
-        try hy4_kv.poolClosed(&row, st, keys_g, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null);
+        try hy4_kv.poolClosed(&row, st, keys_g, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null, env.journal_rows_cap);
         const keys = hy4_kv.sparseKeys(kv, st);
         const sp = &st.sparse;
         const thr = ig.group_topk * ig.ratio;
@@ -470,7 +470,7 @@ noinline fn attendLatentGroup(
             const idx_q_s = try row.slice(idx_q_joined.?, 0, r0 + cut, r1);
             const idx_hw_s = try row.slice(idx_hw_joined.?, 0, r0 + cut, r1);
             const sel = try fwd.recalledFromProjected(&row, idx_q_s, idx_hw_s, all, ig, thr, n_pos);
-            if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req_.kvMut(), &row, l, sel.rows, sel.keep, cut, env.journals(t));
+            if (self.keep_hidden) try hy4_kv.keepPicks(env, req_.kvMut(), &row, l, sel.rows, sel.keep, cut, env.journals(t));
             const flat = try row.reshape(sel.rows, &.{(t - cut) * fwd.selectedWidth(sel.rows)});
             const u_dense = try fwd.causalLatent(&row, try row.slice(ql_g, 1, 0, cut), try row.slice(qp_g, 1, 0, cut), try hy4_kv.latentRange(kv, &row, &keys, 0, thr), try row.slice(keys.k_pe.?, 0, 0, thr), L.attn, L.geometry, .{ .causal = .{ .p0 = p0_i, .window = 0 } });
             const u_sparse = try fwd.rowsLatent(&row, try row.slice(ql_g, 1, cut, t), try row.slice(qp_g, 1, cut, t), try hy4_kv.latentAt(kv, &row, &keys, flat), try row.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry);
@@ -479,7 +479,7 @@ noinline fn attendLatentGroup(
         const idx_q_g = try row.slice(idx_q_joined.?, 0, r0, r1);
         const idx_hw_g = try row.slice(idx_hw_joined.?, 0, r0, r1);
         const sel = try fwd.recalledFromProjected(&row, idx_q_g, idx_hw_g, all, ig, p0_i, n_pos);
-        if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req_.kvMut(), &row, l, sel.rows, sel.keep, 0, env.journals(t));
+        if (self.keep_hidden) try hy4_kv.keepPicks(env, req_.kvMut(), &row, l, sel.rows, sel.keep, 0, env.journals(t));
         const flat = try row.reshape(sel.rows, &.{t * fwd.selectedWidth(sel.rows)});
         break :blk try fwd.rowsLatent(&row, ql_g, qp_g, try hy4_kv.latentAt(kv, &row, &keys, flat), try row.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry);
     } else blk: {
@@ -823,9 +823,10 @@ const Wave = struct {
         ig.rotary = req.rotary();
         const end = slot.start + slot.t;
         const n = slot.p0 + slot.t;
-        const journal = self.kvEnv().journals(slot.t);
+        const env = self.kvEnv();
+        const journal = env.journals(slot.t);
         try hy4_kv.appendLatent(req.kv, &o, st, try o.slice(proj.c, 0, slot.start, end), try o.slice(proj.k_pe, 0, slot.start, end));
-        try hy4_kv.poolClosed(&o, st, try o.slice(keys, 0, slot.start, end), self.layers[l].indexer.?, ig, if (journal) &req.key_journal[l] else null);
+        try hy4_kv.poolClosed(&o, st, try o.slice(keys, 0, slot.start, end), self.layers[l].indexer.?, ig, if (journal) &req.key_journal[l] else null, env.journal_rows_cap);
         w.caches[i] = Planes.from(&hy4_kv.sparseKeys(req.kv, st));
         const sp = &st.sparse;
         const thr = ig.group_topk * ig.ratio;
@@ -834,7 +835,7 @@ const Wave = struct {
         if (cut < slot.t) {
             const pool = try o.slice(sp.pooled.?.buf(0), 0, 0, @intCast(sp.pooled.?.used));
             const sel = try fwd.recalledFromProjected(&o, try o.slice(iq, 0, slot.start + cut, end), try o.slice(hw, 0, slot.start + cut, end), pool, ig, slot.p0 + cut, n);
-            if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req.kvMut(), &o, l, sel.rows, sel.keep, cut, journal);
+            if (self.keep_hidden) try hy4_kv.keepPicks(env, req.kvMut(), &o, l, sel.rows, sel.keep, cut, journal);
             width = fwd.selectedWidth(sel.rows);
             const shape = [_]c_int{(slot.t - cut) * width};
             w.picks[w.selected] = try hold.own(try o.result(try o.reshape(sel.rows, &shape)));

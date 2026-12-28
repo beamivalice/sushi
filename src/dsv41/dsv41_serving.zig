@@ -298,13 +298,12 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     }
     if (diagEnvOn("SUSHI_DSV41_NO_DECODE_ENGRAM_AHEAD")) mdl.decode_engram_ahead = false;
     dsv41_model.setDsparkExact(mdl, if (std.c.getenv("SUSHI_DSV41_DSPARK_EXACT")) |v| diagEnvValueOn(v) else true);
-    const burst_cfg = dsv41_config.burstEditConfig();
-    if (burst_cfg.enabled and mdl.hasVerifySlack()) {
-        mdl.logits_rows = @intCast(burst_cfg.max_rows);
-        log.info("[dsv41] burst-edit enabled (SUSHI_DSV41_BURST_EDIT): max_verify_rows={d}, exact_t0={}\n", .{
-            burst_cfg.max_rows,
-            burst_cfg.exact_t0,
-        });
+    mdl.verify_slack = if (mdl.hasVerifySlack())
+        dsv41_config.verifySlackFor(engine.plan.resident, tp_plan != null or tp.on(), expert_trellis_kernels.gemmNaxOn())
+    else
+        dsv41_config.ring_slack;
+    if (mdl.hasVerifySlack() and mdl.verify_slack > dsv41_config.ring_slack) {
+        mdl.logits_rows = @intCast(mdl.verify_slack);
     }
     if (mdl.lookup_spec and mdl.dspark == null) {
         const lp = @import("../lookup_spec.zig").params();
@@ -382,7 +381,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
                     .max_slots = admitted_c,
                     .max_pages = max_pages,
                     .dir = dir,
-                    .max_window_rows = @intCast(@max(mdl.servedJoinedRows(), @as(usize, dsv41_config.verifySlack()))),
+                    .max_window_rows = @intCast(@max(mdl.servedJoinedRows(), @as(usize, mdl.verifySlack()))),
                     .gov = governor_mod.global(),
                 }) catch |err| return @import("../disk_placement_client.zig").kvOffloadInitError(dir, err);
                 mdl.kv_offload = rt;
@@ -588,7 +587,7 @@ fn planFits(plan: []const usize, width: usize) bool {
 pub fn sampledDraws(sampling: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
     const host = mlx.engine.enter(s);
     defer host.end();
-    if (rows == 0 or rows > dsv41_config.verifySlack()) return error.SpecDecodeUnsupported;
+    if (rows == 0 or rows > dsv41_config.max_verify_slack) return error.SpecDecodeUnsupported;
     if (host.own) {
         var masked = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(masked);
@@ -666,8 +665,8 @@ pub fn warmSampledVerdict(mdl: *dsv41_model.Model) !void {
             try mlx.check(mlx.mlx_array_eval(rej));
         }
     }
-    if (dsv41_config.burstEditConfig().enabled and dsv41_config.verifySlack() > dsv41_config.ring_slack) {
-        const rows: usize = dsv41_config.verifySlack();
+    if (mdl.verifySlack() > dsv41_config.ring_slack) {
+        const rows: usize = mdl.verifySlack();
         var logits = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(logits);
         try mlx.check(mlx.mlx_zeros(&logits, &[_]c_int{ 1, @intCast(rows), vocab }, 3, .float32, s));
@@ -726,8 +725,8 @@ pub fn warmSerialSampler(mdl: *dsv41_model.Model) !void {
     try sampler.applyGrammarMask(a, &masked_logits, logits, grammar, s);
     try mlx.check(mlx.mlx_array_eval(masked_logits));
     for (1..dsv41_config.ring_slack + 1) |rows| try warmShiftRows(mdl, rows);
-    if (dsv41_config.burstEditConfig().enabled and dsv41_config.verifySlack() > dsv41_config.ring_slack) {
-        try warmShiftRows(mdl, dsv41_config.verifySlack());
+    if (mdl.verifySlack() > dsv41_config.ring_slack) {
+        try warmShiftRows(mdl, mdl.verifySlack());
     }
 }
 

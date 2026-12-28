@@ -633,8 +633,10 @@ pub const State = struct {
     hist: std.ArrayList(u32) = .empty,
     /// Per DSpark stage: the window of the main stream's keys for the committed positions.
     ds: []Ring = &.{},
-    /// Backbone window rings carry `ring_slack` verify rollback rows (true for both DSpark and head-less lookup verify).
+    /// Backbone window rings carry verify rollback rows (true for both DSpark and head-less lookup verify).
     verify_slack: bool = false,
+    /// Active verify rollback slack width (`16` default, `64` on resident single-node NAX GPU).
+    verify_slack_rows: u32 = cfg_mod.ring_slack,
     /// The stage rings hold a commit no pass has submitted yet (`commitMain` lazy); `flushMain` submits it.
     main_lazy: bool = false,
     verify: ?Verify = null,
@@ -898,6 +900,10 @@ pub const State = struct {
                 }
             }
         }
+    }
+
+    pub fn verifySlackRows(self: *const State) u32 {
+        return @max(self.verify_slack_rows, cfg_mod.ring_slack);
     }
 
     pub fn deinit(self: *State) void {
@@ -1256,19 +1262,18 @@ pub fn ensureFixedOwnersWith(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_
     st.verify_slack = slack_on;
     const owned = mlx.engine.widePhase();
     defer owned.end();
+    const vslack = st.verifySlackRows();
     for (st.layers, 0..) |*ls, li| {
         const r = c.ratios[li];
         if (c.isKvSource(li) and r > 1) {
             if (ls.pend_kv_buf == null) ls.pend_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
             if (ls.pend_gate_buf == null) ls.pend_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
-            const vslack = cfg_mod.verifySlack();
             if (slack_on) {
                 if (st.verify_pend_kv[li] == null) st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ ci(r - 1 + vslack), ci(c.head_dim) }, .float32, s)).array;
                 if (st.verify_pend_gate[li] == null) st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ ci(r - 1 + vslack), ci(c.head_dim) }, .float32, s)).array;
             }
         }
     }
-    const vslack = cfg_mod.verifySlack();
     if (has_dspark and st.verify_mh == null) {
         st.verify_mh = (try mlx_pages.ringBuffer(&.{ ci(vslack), ci(c.dspark.n_targets * c.dim) }, act, s)).array;
     }
@@ -1397,6 +1402,7 @@ pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slo
         const dst_a = &out[2 * li];
         if (!present(src_a[0])) return error.Dsv41CheckpointMismatch;
         const w = st.layers[li].win.cap;
+        if (dim(src_a[0], 0) != w) return error.Dsv41CheckpointMismatch;
         try writeFixed(&slot.layers[li][0], src_a[0], &.{ ci(w), ci(c.head_dim) }, s);
         try shareInto(&dst_a[0], slot.layers[li][0].?);
         const r = c.ratios[li];
@@ -1421,7 +1427,7 @@ pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slo
     }
     for (st.extra_rings, 0..) |*ls, ei| {
         const src_e = src_slots[base + ei][0];
-        if (!present(src_e)) return error.Dsv41CheckpointMismatch;
+        if (!present(src_e) or dim(src_e, 0) != ls.win.cap) return error.Dsv41CheckpointMismatch;
         try writeFixed(&slot.extra_rings[ei][0], src_e, &.{ ci(ls.win.cap), ci(ls.win.width) }, s);
         try shareInto(&out[base + ei][0], slot.extra_rings[ei][0].?);
     }

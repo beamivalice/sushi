@@ -538,7 +538,7 @@ const GroupTraits = struct {
         for (batch, reqs, 0..) |slot, req, i| {
             if (!wants_draft[i]) continue;
             const gen = slot.decodeState().?;
-            const verify_rows_max: usize = if (planned) dsv41_plan.groupVerifyMax(m) else dsv41_config.verifySlack();
+            const verify_rows_max: usize = if (planned) dsv41_plan.groupVerifyMax(m) else m.verifySlack();
             const max_d = group_sched.slotMaxDraftsForGroup(gen, m.cfg.dspark.block, verify_rows_max, cap, n, &gs.cost);
             var min_d: usize = 1;
             switch (gen.drafter_diag) {
@@ -793,7 +793,7 @@ const GroupTraits = struct {
             const ids = scope.idsFor(d);
             var cut = Rounds.roundRows(gen, ids, ids.len);
             cut = @import("../mtp_plan.zig").rowsThroughId(ids[0..cut], gen.drafter_round_ends_at);
-            const max_verify: usize = if (scope.planned) dsv41_plan.groupVerifyMax(m) else @as(usize, dsv41_config.verifySlack());
+            const max_verify: usize = if (scope.planned) dsv41_plan.groupVerifyMax(m) else @as(usize, m.verifySlack());
             cut = @min(cut, max_verify);
             max_rows_slot[i] = cut;
             min_rows_slot[i] = group_sched.minRowsForDiag(gen, cut, fair_budget);

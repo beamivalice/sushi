@@ -108,7 +108,7 @@ pub const gathered_span: c_int = 32;
 /// The widest chunk a forward takes, in spans at the gathered span.
 const max_spans = hy4_config.widest_chunk / gathered_span;
 
-pub const Verify = struct { mark: ?Mark = null, ids: [16]u32, n: usize };
+pub const Verify = struct { mark: ?Mark = null, ids: [hy4_config.burst_verify_rows_max]u32, n: usize };
 
 pub const Request = struct {
     gpa: ?std.mem.Allocator = null,
@@ -462,6 +462,8 @@ pub const Model = struct {
     logits_fixed: [2]?Arr = .{ null, null },
     /// The rows the logits blocks hold: a verify block's, or a joined tick's where the load joins wider ones.
     logits_rows: c_int = fwd.verify_rows_max,
+    /// Active solo verify / journal row capacity (`64` on resident single-node NAX GPU with DFly2.1; `8` otherwise).
+    verify_rows_cap: u32 = hy4_config.verify_rows_max,
     /// A planned load's forward input (`idsInput`): [1, `ids_rows`] u32, written in place by the host. Made with the
     /// plans.
     ids_fixed: ?Arr = null,
@@ -519,6 +521,10 @@ pub const Model = struct {
         };
     }
 
+    pub fn journalRowsCap(self: *const Model) c_int {
+        return @intCast(@max(self.verify_rows_cap, hy4_config.verify_rows_max));
+    }
+
     pub fn kvEnv(self: *const Model) hy4_kv.KvEnv {
         return .{
             .gpa = self.gpa,
@@ -528,6 +534,7 @@ pub const Model = struct {
             .head_mix = self.head_mix,
             .keep_hidden = self.keep_hidden,
             .token_map = self.token_map,
+            .journal_rows_cap = self.journalRowsCap(),
         };
     }
 
@@ -1038,6 +1045,10 @@ pub const Model = struct {
         const req_ = self.req();
         const t: c_int = @intCast(ids.len);
         const p0: c_int = @intCast(req_.pos);
+        if (self.kvEnv().journals(t)) {
+            req_.picks_held = @splat(0);
+            req_.picks_cut = @splat(0);
+        }
         // A layer's rows are appended as it runs, so a forward that fails leaves no dangling ahead prefetch.
         errdefer self.dropAhead();
         // Short passes need one compressed id, one live flag and two hash layouts per row.
@@ -1817,7 +1828,7 @@ pub const Model = struct {
                     const q_rows = try fwd.linearF32(o, try o.slice(p.q_resid, 0, cut, rows), L.indexer.?.query);
                     break :blk_hw try fwd.recalledFromProjected(o, q_rows, try o.slice(hw_all, 0, cut, rows), all, ig, p0 + cut, n);
                 } else try fwd.recalledAt(o, try o.slice(x, 0, cut, rows), try o.slice(p.q_resid, 0, cut, rows), all, L.indexer.?, ig, p0 + cut, n);
-                if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, cut, env.journals(rows));
+                if (self.keep_hidden) try hy4_kv.keepPicks(env, req_.kvMut(), o, l, sel.rows, sel.keep, cut, env.journals(rows));
                 keys.rows = sel.rows;
                 mask = sel.keep;
             }
@@ -1841,7 +1852,8 @@ pub const Model = struct {
                     const q_rows = try fwd.linearF32(o, try o.slice(p.q_resid, 0, r0 + cut, r1), iw.query);
                     break :blk_hw try fwd.recalledFromProjected(o, q_rows, try o.slice(hw_all, 0, r0 + cut, r1), all, ig, thr, n);
                 } else try fwd.recalledAt(o, try o.slice(x, 0, r0 + cut, r1), try o.slice(p.q_resid, 0, r0 + cut, r1), all, iw, ig, thr, n);
-                if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, cut, env.journals(n - p0));
+                const do_journal = env.journals(n - p0);
+                if (self.keep_hidden and (last == n or do_journal)) try hy4_kv.keepPicksSpan(env, req_.kvMut(), o, l, sel.rows, sel.keep, r0, cut, last == n, do_journal);
                 const flat = try o.reshape(sel.rows, &.{(rows - cut) * fwd.selectedWidth(sel.rows)});
                 return fwd.attendStraddleGated(o, sin, qs, cut, try hy4_kv.latentRange(kv, o, &keys, 0, thr), try o.slice(keys.k_pe.?, 0, 0, thr), at, try hy4_kv.latentAt(kv, o, &keys, flat), try o.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry, tap);
             }
@@ -1851,7 +1863,8 @@ pub const Model = struct {
                 const q_rows = try fwd.linearF32(o, try o.slice(p.q_resid, 0, r0, r1), iw.query);
                 break :blk_hw try fwd.recalledFromProjected(o, q_rows, try o.slice(hw_all, 0, r0, r1), all, ig, at, n);
             } else try fwd.recalledAt(o, try o.slice(x, 0, r0, r1), try o.slice(p.q_resid, 0, r0, r1), all, iw, ig, at, n);
-            if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, 0, env.journals(n - p0));
+            const do_journal = env.journals(n - p0);
+            if (self.keep_hidden and (last == n or do_journal)) try hy4_kv.keepPicksSpan(env, req_.kvMut(), o, l, sel.rows, sel.keep, r0, 0, last == n, do_journal);
             if (direct_layer) {
                 const dk: hy4_chain.DirectKeys = .{
                     .c = keys.c.?,
@@ -1937,17 +1950,19 @@ pub const Model = struct {
             const thr = ig.group_topk * ig.ratio;
             const all = pooled orelse return fwd.attendCoreGated(o, sin, qs, .{ .range = .{ .keys = try hy4_kv.keysTo(o, ck, 0, last), .p0 = at, .window = 0 } }, L.attn, L.geometry, tap);
             if (last <= thr) return fwd.attendCoreGated(o, sin, qs, .{ .range = .{ .keys = try hy4_kv.keysTo(o, ck, 0, last), .p0 = at, .window = 0 } }, L.attn, L.geometry, tap);
+            const env = self.kvEnv();
+            const do_journal = env.journals(n - p0);
             if (at < thr) {
                 const cut = thr - at;
                 const sel = try fwd.recalledAt(o, try o.slice(x, 0, r0 + cut, r1), try o.slice(p.q_resid, 0, r0 + cut, r1), all, iw, ig, thr, n);
-                if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, cut, false);
+                if (self.keep_hidden and (last == n or do_journal)) try hy4_kv.keepPicksSpan(env, req_.kvMut(), o, l, sel.rows, sel.keep, r0, cut, last == n, do_journal);
                 return fwd.attendCoreGated(o, sin, qs, .{ .straddle = .{ .cut = cut, .range = .{ .keys = try hy4_kv.keysTo(o, ck, 0, thr), .p0 = at, .window = 0 }, .picks = .{ .keys = ck, .rows = sel.rows, .keep = sel.keep } } }, L.attn, L.geometry, tap);
             }
             const sel = if (sin.index != null and r0 >= sin.index.?.r0)
                 try fwd.recalledPrepared(o, sin.index.?, r0, r1, api.getShape(all)[0], ig, at, n)
             else
                 try fwd.recalledAt(o, try o.slice(x, 0, r0, r1), try o.slice(p.q_resid, 0, r0, r1), all, iw, ig, at, n);
-            if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, 0, false);
+            if (self.keep_hidden and (last == n or do_journal)) try hy4_kv.keepPicksSpan(env, req_.kvMut(), o, l, sel.rows, sel.keep, r0, 0, last == n, do_journal);
             return fwd.attendCoreGated(o, sin, qs, .{ .picks = .{ .keys = ck, .rows = sel.rows, .keep = sel.keep } }, L.attn, L.geometry, tap);
         }
         const w: c_int = @intCast(self.config.window);
@@ -2530,7 +2545,7 @@ pub const Model = struct {
                     hw_pre = try attn_held.own(try o.result(th.hw));
                     break :blk_th th.keys;
                 } else try fwd.tokenKeys(&o, xx, iw, ig);
-                try hy4_kv.poolClosed(&o, st, keys, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null);
+                try hy4_kv.poolClosed(&o, st, keys, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null, env.journal_rows_cap);
                 if (need_recall) pooled = try attn_held.slice(st.sparse.pooled.?.buf(0), 0, 0, @intCast(st.sparse.pooled.?.used));
             }
             if (joined) |j| {

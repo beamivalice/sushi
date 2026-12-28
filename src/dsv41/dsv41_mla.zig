@@ -192,7 +192,7 @@ pub fn compress(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, p0: usize
             if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
             v.pend_kv[li] = none;
             v.pend_gate[li] = none;
-            const vslack = cfg_mod.verifySlack();
+            const vslack = st.verifySlackRows();
             try store_mod.writeFixed(&st.verify_pend_kv[li], kv, &.{ ci(r - 1 + vslack), ci(hd) }, sc.s);
             try store_mod.writeFixed(&st.verify_pend_gate[li], gate, &.{ ci(r - 1 + vslack), ci(hd) }, sc.s);
             v.pend_kv[li] = try store_mod.headRows(st.verify_pend_kv[li].?, total, sc.s);

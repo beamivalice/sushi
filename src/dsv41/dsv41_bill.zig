@@ -185,16 +185,32 @@ pub fn engramHostPlanForConfig(config: *const model_mod.ModelConfig) engram.Host
     return engramPolicy(config).forLoad(c.engram, 0);
 }
 
+/// Active DSv4.1 verify rollback slack for `config` (`64` on resident single-node NAX GPU; `16` otherwise).
+pub fn verifySlackForConfig(config: *const model_mod.ModelConfig) u32 {
+    const tp_active = @import("../tp_types.zig").on() or
+        (if (config.tp.size) |sz| sz > 1 else false) or
+        config.tp.ibv_devices != null;
+    return dsv41_config.verifySlackFor(config.expert_resident, tp_active, @import("sushi_trellis").kernels.gemmNaxOn());
+}
+
+/// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`
+/// looped core passes with opt-in `ring_window` (`0` = full `c.window`), sized at Cooler's pool
+/// class (`pool_class.poolBytes`) including explicit verify rollback slack when `dspark` is true.
+/// Returns 0 when loop is OFF (`extra_layers == 0`).
+pub fn loopExtraRingBytesWithWindowSlack(c: *const dsv41_config.Config, extra_layers: usize, dspark: bool, ring_window: u32, vslack: u32) u64 {
+    if (extra_layers == 0) return 0;
+    const slack: u64 = if (dspark) @max(vslack, dsv41_config.ring_slack) else 0;
+    const win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, ring_window);
+    const one_ring = pooledBufferBytes(win +| slack, c.head_dim, dsv41_config.act_bytes);
+    return @as(u64, extra_layers) *| one_ring;
+}
+
 /// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`
 /// looped core passes with opt-in `ring_window` (`0` = full `c.window`), sized at Cooler's pool
 /// class (`pool_class.poolBytes`) including DSpark verify slack when `dspark` is true.
 /// Returns 0 when loop is OFF (`extra_layers == 0`).
 pub fn loopExtraRingBytesWithWindow(c: *const dsv41_config.Config, extra_layers: usize, dspark: bool, ring_window: u32) u64 {
-    if (extra_layers == 0) return 0;
-    const slack: u64 = if (dspark) dsv41_config.verifySlack() else 0;
-    const win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, ring_window);
-    const one_ring = pooledBufferBytes(win +| slack, c.head_dim, dsv41_config.act_bytes);
-    return @as(u64, extra_layers) *| one_ring;
+    return loopExtraRingBytesWithWindowSlack(c, extra_layers, dspark, ring_window, dsv41_config.ring_slack);
 }
 
 /// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`
@@ -266,7 +282,9 @@ fn activeExtraLayers(config: *const model_mod.ModelConfig, c: *const dsv41_confi
 fn fixedWithLoop(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) u64 {
     const has_dspark = config.drafterOn();
     const has_slack = has_dspark or c.lookupSpecOn(has_dspark);
-    return c.stateFixedBytesWith(has_dspark, has_slack) +| loopExtraRingBytesWith(c, activeExtraLayers(config, c), has_slack);
+    const vslack = verifySlackForConfig(config);
+    return c.stateFixedBytesWithSlack(has_dspark, has_slack, vslack) +|
+        loopExtraRingBytesWithWindowSlack(c, activeExtraLayers(config, c), has_slack, @import("dsv41_loop.zig").ringWindow(), vslack);
 }
 
 /// The restore points a DeepSeek prefill holds in RAM while it runs: with a RAM tier the capped list plus the copy
@@ -310,7 +328,9 @@ pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_token
     // may release or already holds lent (`bills_policy.lendableBytes`, `dsv41_borrow`); a decode forward's never does, and the
     // last runs at the reply's end, its verify block past it. On a Cooler load the engine's pool is the cap itself (its free
     // buffers are inside it).
-    const verify_peak: u64 = if (dsv41_config.burstEditConfig().enabled) @max(@as(u64, dsv41_config.verify_rows), dsv41_config.verifySlack()) else dsv41_config.verify_rows;
+    const has_slack = config.drafterOn() or c.lookupSpecOn(config.drafterOn());
+    const vslack = if (has_slack) verifySlackForConfig(config) else dsv41_config.ring_slack;
+    const verify_peak: u64 = @max(@as(u64, dsv41_config.verify_rows), vslack);
     const decode_end = seq +| max_tokens +| verify_peak;
     const capped = @max(forwardCapWith(c, verify_peak, decode_end, ablated), requestForwardCapWith(c, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
     // A Cooler cap carries the bill's one margin, which `bills_policy.billMargin` adds to the bill: the bill takes the cost.
@@ -324,7 +344,9 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     const c = dsv41_config.ofPtr(config) orelse return std.math.maxInt(u64);
     const chunk = bills_ledger.widestServedRung(config);
     const rows = bills_ledger.requestForwardRows(config, prompt_len, chunk, 0);
-    const verify: u64 = if (dsv41_config.burstEditConfig().enabled) @max(@as(u64, dsv41_config.verify_rows), dsv41_config.verifySlack()) else dsv41_config.verify_rows;
+    const has_slack = config.drafterOn() or c.lookupSpecOn(config.drafterOn());
+    const vslack = if (has_slack) verifySlackForConfig(config) else dsv41_config.ring_slack;
+    const verify: u64 = @max(@as(u64, dsv41_config.verify_rows), vslack);
     const end = @as(u64, prompt_len) +| max_tokens +| verify;
     const prefill = requestForwardCapWith(c, rows, prompt_len, true);
     var peak = @max(prefill, forwardCapWith(c, verify, end, true));
@@ -346,8 +368,8 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     // When the drafter is on, grouped prompt-lookup copy-draft / copy-extend (`dsv41_sched.slotCopyVerifyMax`)
     // can verify up to `ring_slack` (16) rows per slot even on stock `dspark.block = 5`.
     const copy_per_slot: u64 = if (config.drafterOn())
-        (if (dsv41_config.burstEditConfig().enabled)
-            @as(u64, dsv41_config.verifySlack())
+        (if (vslack > dsv41_config.ring_slack)
+            @as(u64, vslack)
         else
             @min(@as(u64, dsv41_config.ring_slack), @as(u64, dsv41_config.max_block) + 1))
     else
@@ -476,12 +498,16 @@ pub fn neutralChunkWidthEnv(config: *const model_mod.ModelConfig, chunk_max: ?u3
 }
 
 /// `diskBytesPerTokenWithExtra` splitting DSpark stage rings (`has_dspark`) from verify rollback slack (`has_verify_slack`).
-pub fn diskBytesPerTokenWithExtraSlack(c: *const dsv41_config.Config, has_dspark: bool, has_verify_slack: bool, extra_layers: usize) u64 {
-    const slack: u64 = if (has_dspark or has_verify_slack) dsv41_config.verifySlack() else 0;
+pub fn diskBytesPerTokenWithExtraSlackCap(c: *const dsv41_config.Config, has_dspark: bool, has_verify_slack: bool, extra_layers: usize, vslack: u32) u64 {
+    const slack: u64 = if (has_dspark or has_verify_slack) @max(vslack, dsv41_config.ring_slack) else 0;
     const extra_win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, @import("dsv41_loop.zig").ringWindow());
     const extra_fixed: u64 = @as(u64, extra_layers) *| (extra_win +| slack) *| @as(u64, c.head_dim) *| 2;
     const row_span: u32 = prefix_controller.default_row_span;
-    return c.stateBytesPerToken() +| (c.stateFixedBytesWith(has_dspark, has_verify_slack) +| extra_fixed +| row_span - 1) / row_span;
+    return c.stateBytesPerToken() +| (c.stateFixedBytesWithSlack(has_dspark, has_verify_slack, vslack) +| extra_fixed +| row_span - 1) / row_span;
+}
+
+pub fn diskBytesPerTokenWithExtraSlack(c: *const dsv41_config.Config, has_dspark: bool, has_verify_slack: bool, extra_layers: usize) u64 {
+    return diskBytesPerTokenWithExtraSlackCap(c, has_dspark, has_verify_slack, extra_layers, dsv41_config.ring_slack);
 }
 
 pub fn coolerRows(config: *const model_mod.ModelConfig) sched.CoolerRows {
@@ -512,7 +538,7 @@ pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     const c = dsv41_config.ofPtr(config) orelse return null;
     const has_dspark = config.drafterOn();
     const has_slack = has_dspark or c.lookupSpecOn(has_dspark);
-    return diskBytesPerTokenWithExtraSlack(c, has_dspark, has_slack, activeExtraLayers(config, c));
+    return diskBytesPerTokenWithExtraSlackCap(c, has_dspark, has_slack, activeExtraLayers(config, c), verifySlackForConfig(config));
 }
 
 /// DeepSeek's request bill grows with the prompt (the indexer's scores), so off-ledger auto-context searches its
@@ -622,12 +648,15 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const floors = store_bufs * pool_class.page_bytes +| rate *| dsv41_config.verify_rows;
     const has_dspark = config.drafterOn();
     const has_slack = has_dspark or c.lookupSpecOn(has_dspark);
-    const vslack: u64 = dsv41_config.verifySlack();
+    const vslack_u32 = verifySlackForConfig(config);
+    const vslack: u64 = vslack_u32;
     const slack: u64 = if (has_slack) vslack else 0;
     const win_ring_bytes = pooledBufferBytes(@as(u64, c.window) +| slack, c.head_dim, dsv41_config.act_bytes);
     const ds_ring_bytes = pooledBufferBytes(c.window, c.head_dim, dsv41_config.act_bytes);
+    const ring_win = @import("dsv41_loop.zig").ringWindow();
+    const extra_layers_n = activeExtraLayers(config, c);
     const live_rings = @as(u64, c.layers) *| win_ring_bytes +| (if (has_dspark) @as(u64, c.n_mtp) *| ds_ring_bytes else 0) +|
-        loopExtraRingBytesWith(c, activeExtraLayers(config, c), has_slack);
+        loopExtraRingBytesWithWindowSlack(c, extra_layers_n, has_slack, ring_win, vslack_u32);
     var pend_slot_bytes: u64 = 0;
     var owners_fixed: u64 = 0;
     var max_r: u64 = 1;
@@ -646,22 +675,20 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         owners_fixed +|= pooledBufferBytes(vslack *| c.dspark.n_targets, c.dim, dsv41_config.act_bytes);
     }
     if (has_slack) {
-        owners_fixed +|= loopExtraRingBytesWith(c, activeExtraLayers(config, c), true);
+        owners_fixed +|= loopExtraRingBytesWithWindowSlack(c, extra_layers_n, true, ring_win, vslack_u32);
     }
     owners_fixed +|= win_ring_bytes;
-    const extra_layers_n = activeExtraLayers(config, c);
-    const ring_win = @import("dsv41_loop.zig").ringWindow();
     if (extra_layers_n > 0 and @import("dsv41_loop.zig").extraRingWindow(c.window, ring_win) < c.window) {
-        owners_fixed +|= loopExtraRingBytesWithWindow(c, 1, has_slack, ring_win);
+        owners_fixed +|= loopExtraRingBytesWithWindowSlack(c, 1, has_slack, ring_win, vslack_u32);
     }
     if (max_r > 1) {
         owners_fixed +|= 2 *| pooledBufferBytes(max_r - 1, c.head_dim, 4);
         if (has_slack) owners_fixed +|= 2 *| pooledBufferBytes(max_r - 1 +| vslack, c.head_dim, 4);
     }
     const joined = coolerJoinedMax(config);
-    // Per-request `logits_fixed` stays capped at `ring_slack` (`m.logits_rows = 16`) by default, or `verifySlack()`
-    // (up to 64) when `has_slack` and `SUSHI_DSV41_BURST_EDIT=1` (matching `dsv41_serving.zig`).
-    const logits_rows: u64 = if (has_slack and dsv41_config.burstEditConfig().enabled)
+    // Per-request `logits_fixed` stays at `ring_slack` (`16`) on streamed/TP/non-NAX loads, or widens to
+    // `vslack` (`64`) when `has_slack` on resident single-node NAX GPU loads (matching `dsv41_serving.zig`).
+    const logits_rows: u64 = if (has_slack and vslack > dsv41_config.ring_slack)
         @max(@as(u64, dsv41_config.verify_rows), vslack)
     else
         @max(@as(u64, dsv41_config.verify_rows), @min(joined, dsv41_config.ring_slack));

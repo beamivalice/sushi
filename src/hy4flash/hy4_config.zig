@@ -23,6 +23,23 @@ pub fn flushBeforeWindow(rows: usize, window_rows: usize) bool {
 pub const default_chunk: u32 = 8192;
 /// Widest speculative verify block whose rows match one-row decode (`dfly_block_size = 8`: 1 bonus + 7 drafts).
 pub const verify_rows_max: u32 = 8;
+/// Wide BurstEdit solo verify row ceiling on resident single-node NAX GPU loads (matches `NAX_ROWS_MAX`).
+pub const burst_verify_rows_max: u32 = 64;
+
+/// Active solo verify & journal row capacity for Hy4.1-Flash:
+/// - Resident single-node NAX GPU loads with DFly2.1 active: `burst_verify_rows_max` (`64`),
+///   enabling wide BurstEdit verify on unseeded sampled requests.
+/// - Streamed (e.g. 32 GB M1 Max), TP, non-NAX, or no-drafter loads: `verify_rows_max` (`8`),
+///   adding zero static or per-request memory overhead.
+pub fn burstVerifyRowsFor(resident: bool, tp_active: bool, drafter_on: bool, nax: bool) u32 {
+    return if (resident and !tp_active and drafter_on and nax) burst_verify_rows_max else verify_rows_max;
+}
+
+/// Config-level residency matching `arch.init` and `hy4_drafter.burstArm`: true for non-streamed packs
+/// (`!expert_streaming`) and fully resident streamed packs (`expert_resident`).
+pub fn isResidentConfig(config: *const @import("../model.zig").ModelConfig) bool {
+    return config.expert_resident or !config.expert_streaming;
+}
 /// Maximum concurrent request slots joined in one tick.
 pub const max_concurrent_slots: usize = 16;
 /// Image pixel bounds from the release's processor_config.json and attention/MLP chunk widths.

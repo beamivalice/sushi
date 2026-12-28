@@ -914,7 +914,7 @@ pub const Undo = struct {
             if (v) |vv| {
                 v_kv_rows = store_mod.rowsOf(vv.pend_kv[li]);
                 v_gate_rows = store_mod.rowsOf(vv.pend_gate[li]);
-                const vslack = cfg_mod.verifySlack();
+                const vslack = st.verifySlackRows();
                 if (v_kv_rows > 0 and su.verify_kv_buf != null) try store_mod.writeFixed(&su.verify_kv_buf, vv.pend_kv[li], &.{ ci(su.max_ratio - 1 + vslack), ci(hd) }, s);
                 if (v_gate_rows > 0 and su.verify_gate_buf != null) try store_mod.writeFixed(&su.verify_gate_buf, vv.pend_gate[li], &.{ ci(su.max_ratio - 1 + vslack), ci(hd) }, s);
             }
@@ -1029,7 +1029,7 @@ pub const Undo = struct {
                 if (su.pend_kv_buf) |pkv| try restoreFixedView(&ls.pend_kv, &ls.pend_kv_buf, pkv, self.pend_kv_rows, self.ratio - 1, self.head_dim, self.s);
                 if (su.pend_gate_buf) |pg| try restoreFixedView(&ls.pend_gate, &ls.pend_gate_buf, pg, self.pend_gate_rows, self.ratio - 1, self.head_dim, self.s);
                 if (self.st.verify) |*v| {
-                    const vslack = cfg_mod.verifySlack();
+                    const vslack = self.st.verifySlackRows();
                     if (su.verify_kv_buf) |vkv| try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], vkv, self.verify_kv_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
                     if (su.verify_gate_buf) |vg| try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], vg, self.verify_gate_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
                 }
@@ -1052,7 +1052,7 @@ pub const Undo = struct {
                     give(&ls.pend_gate, &self.pend_gate);
                 }
                 if (self.st.verify) |*v| {
-                    const vslack = cfg_mod.verifySlack();
+                    const vslack = self.st.verifySlackRows();
                     if (self.st.verify_pend_kv[self.li] != null) {
                         try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], self.verify_kv, self.verify_kv_rows, self.ratio - 1 + vslack, self.head_dim, self.s);
                     } else {
@@ -2163,6 +2163,8 @@ pub const Model = struct {
     pick_fixed: [2]?A = .{ null, null },
     pick_turn: u1 = 0,
     logits_rows: c_int = cfg_mod.ring_slack,
+    /// Active verify rollback slack rows (`64` on resident single-node NAX GPU with verify slack; `16` otherwise).
+    verify_slack: u32 = cfg_mod.ring_slack,
     ids_fixed: ?A = null,
     placeholder: ?A = null,
     pass_fixed: ?*store_mod.PassFixed = null,
@@ -2190,6 +2192,10 @@ pub const Model = struct {
 
     pub fn hasVerifySlack(self: *const Model) bool {
         return self.dspark != null or self.lookup_spec;
+    }
+
+    pub fn verifySlack(self: *const Model) u32 {
+        return @max(self.verify_slack, cfg_mod.ring_slack);
     }
 
     /// Ensures `engram_prefetch_ids` holds at least `len` elements and returns the prefix slice.

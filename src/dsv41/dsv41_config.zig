@@ -210,59 +210,15 @@ pub const max_block = 16;
 /// Default rows a backbone window ring keeps past the window while DSpark is on, so a verify chunk writes its rows
 /// and still rolls back to any accepted prefix.
 pub const ring_slack: u32 = 16;
-/// Maximum runtime verify slack when `SUSHI_DSV41_BURST_EDIT=1` widens verify passes (matches `NAX_ROWS_MAX`).
+/// Wide BurstEdit verify rollback slack on resident single-node NAX GPU loads (matches `NAX_ROWS_MAX`).
 pub const max_verify_slack: u32 = 64;
 
-/// Runtime BurstEdit & wide-verify configuration (`SUSHI_DSV41_BURST_EDIT=1`, optional `SUSHI_DSV41_BURST_MAX_ROWS`,
-/// optional `SUSHI_DSV41_BURST_EXACT_T0`). Off by default so baseline control runs stay bit-identical.
-pub const BurstEditConfig = struct {
-    enabled: bool = false,
-    max_rows: u32 = ring_slack,
-    exact_t0: bool = true,
-};
-
-fn parseEnvToggle(raw_opt: ?[]const u8, default: bool) bool {
-    const raw = raw_opt orelse return default;
-    const s = std.mem.trim(u8, raw, " \t\r\n");
-    if (s.len == 0) return default;
-    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return true;
-    if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return false;
-    return default;
-}
-
-pub fn parseBurstEditConfig(raw_on: ?[]const u8, raw_max_rows: ?[]const u8, raw_exact_t0: ?[]const u8) BurstEditConfig {
-    const enabled = parseEnvToggle(raw_on, false);
-    if (!enabled) return .{};
-    const requested_rows: u32 = if (raw_max_rows) |r| blk: {
-        const s = std.mem.trim(u8, r, " \t\r\n");
-        break :blk std.fmt.parseInt(u32, s, 10) catch max_verify_slack;
-    } else max_verify_slack;
-    return .{
-        .enabled = true,
-        .max_rows = std.math.clamp(requested_rows, ring_slack, max_verify_slack),
-        .exact_t0 = parseEnvToggle(raw_exact_t0, true),
-    };
-}
-
-pub fn burstEditConfig() BurstEditConfig {
-    if (comptime @import("build_options").test_seams) {
-        if (@import("../test_seam_cells.zig").state().burst_edit_override) |ov| {
-            return .{
-                .enabled = ov.enabled,
-                .max_rows = if (ov.enabled) std.math.clamp(ov.max_rows, ring_slack, max_verify_slack) else ring_slack,
-                .exact_t0 = ov.exact_t0,
-            };
-        }
-    }
-    const raw_on: ?[]const u8 = if (std.c.getenv("SUSHI_DSV41_BURST_EDIT")) |p| std.mem.span(p) else null;
-    const raw_max: ?[]const u8 = if (std.c.getenv("SUSHI_DSV41_BURST_MAX_ROWS")) |p| std.mem.span(p) else null;
-    const raw_exact: ?[]const u8 = if (std.c.getenv("SUSHI_DSV41_BURST_EXACT_T0")) |p| std.mem.span(p) else null;
-    return parseBurstEditConfig(raw_on, raw_max, raw_exact);
-}
-
-/// Active verify ring slack (`16` when BurstEdit is off; up to `64` when `SUSHI_DSV41_BURST_EDIT=1`).
-pub fn verifySlack() u32 {
-    return burstEditConfig().max_rows;
+/// Active verify rollback slack for a DSv4.1 load:
+/// - Resident single-node NAX GPU loads (`resident and !tp_active and nax`): `max_verify_slack` (`64`),
+///   enabling BurstEdit wide verify up to 64 rows on unseeded sampled requests.
+/// - Streamed, TP, or non-NAX loads: `ring_slack` (`16`), adding zero static or per-request memory overhead.
+pub fn verifySlackFor(resident: bool, tp_active: bool, nax: bool) u32 {
+    return if (resident and !tp_active and nax) max_verify_slack else ring_slack;
 }
 
 /// True when `slack` is a valid verify rollback slack: `0` (no verify slack) or `ring_slack..=max_verify_slack`.
@@ -640,6 +596,11 @@ pub const Config = struct {
 
     /// `stateFixedBytes` splitting DSpark stage rings (`has_dspark`) from backbone verify rollback slack (`has_verify_slack`).
     pub fn stateFixedBytesWith(self: *const Config, has_dspark: bool, has_verify_slack: bool) u64 {
+        return self.stateFixedBytesWithSlack(has_dspark, has_verify_slack, ring_slack);
+    }
+
+    /// `stateFixedBytesWith` parameterized by explicit verify rollback slack (`ring_slack..=max_verify_slack`).
+    pub fn stateFixedBytesWithSlack(self: *const Config, has_dspark: bool, has_verify_slack: bool, vslack: u32) u64 {
         var pending: u64 = 0;
         for (0..self.layers) |l| {
             // An open pooling group: up to ratio - 1 rows of kv and of gate, f32.
@@ -649,7 +610,7 @@ pub const Config = struct {
         const slack_on = has_dspark or has_verify_slack;
         if (!slack_on) return base;
         const ds_rows: u64 = if (has_dspark) @as(u64, self.n_mtp) *| self.window else 0;
-        const slack_rows: u64 = @as(u64, self.layers) *| verifySlack();
+        const slack_rows: u64 = @as(u64, self.layers) *| @max(vslack, ring_slack);
         return base +| (ds_rows +| slack_rows) *| self.head_dim *| act_bytes;
     }
 
@@ -2009,41 +1970,12 @@ test "dsv41 config: layer 20 cannot borrow ratio-2 picks for ratio-1 rows" {
     try expectError(error.UnsupportedDsv41Config, parse(text, root));
 }
 
-test "dsv41 config: BurstEdit env parsing defaults off, clamps max_rows to [16..64], and respects test_seam_cells override" {
-    // Off by default: ring_slack=16, exact_t0=true.
-    const off = parseBurstEditConfig(null, "64", "0");
-    try testing.expect(!off.enabled);
-    try testing.expectEqual(ring_slack, off.max_rows);
-    try testing.expect(off.exact_t0);
-
-    // Enabled default: max_rows=64, exact_t0=true.
-    const on = parseBurstEditConfig("1", null, null);
-    try testing.expect(on.enabled);
-    try testing.expectEqual(max_verify_slack, on.max_rows);
-    try testing.expect(on.exact_t0);
-
-    // Clamping and exact_t0=0.
-    const lo = parseBurstEditConfig("true", "8", "false");
-    try testing.expect(lo.enabled);
-    try testing.expectEqual(ring_slack, lo.max_rows);
-    try testing.expect(!lo.exact_t0);
-
-    const hi = parseBurstEditConfig("on", "128", "1");
-    try testing.expect(hi.enabled);
-    try testing.expectEqual(max_verify_slack, hi.max_rows);
-    try testing.expect(hi.exact_t0);
-
-    const mid = parseBurstEditConfig("1", "32", null);
-    try testing.expectEqual(@as(u32, 32), mid.max_rows);
-
-    // Test seam override controls verifySlack() cleanly.
-    const seam = &@import("../test_seam_cells.zig").state().burst_edit_override;
-    const saved = seam.*;
-    defer seam.* = saved;
-    seam.* = .{ .enabled = true, .max_rows = 48, .exact_t0 = true };
-    try testing.expectEqual(@as(u32, 48), verifySlack());
-    seam.* = .{ .enabled = false, .max_rows = 64, .exact_t0 = true };
-    try testing.expectEqual(ring_slack, verifySlack());
+test "dsv41 config: verifySlackFor enables 64 only on resident single-node NAX GPU loads" {
+    try testing.expectEqual(max_verify_slack, verifySlackFor(true, false, true));
+    try testing.expectEqual(ring_slack, verifySlackFor(false, false, true));
+    try testing.expectEqual(ring_slack, verifySlackFor(true, true, true));
+    try testing.expectEqual(ring_slack, verifySlackFor(true, false, false));
+    try testing.expectEqual(ring_slack, verifySlackFor(false, true, false));
 }
 
 test "dsv41 config: parseCutoffTau and survCutoff/verifyMaskTau test overrides" {

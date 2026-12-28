@@ -135,7 +135,14 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
     d.addInt("m5u wo pair", @intFromBool(m5uWoPairOn()));
     d.addInt("m5u markov cap", @intFromBool(m5uMarkovCapOn()));
     if (dsv41_config.verifyMaskTau() > 0.0) d.addInt("verify mask", 1);
-    if (dsv41_config.burstEditConfig().enabled) d.addInt("burst edit slack", dsv41_config.verifySlack());
+    const has_slack = config.drafterOn() or c.lookupSpecOn(config.drafterOn());
+    if (has_slack) {
+        const tp_active = @import("../tp_types.zig").on() or
+            (if (config.tp.size) |sz| sz > 1 else false) or
+            config.tp.ibv_devices != null;
+        const vslack = dsv41_config.verifySlackFor(config.expert_resident, tp_active, @import("sushi_trellis").kernels.gemmNaxOn());
+        if (vslack > dsv41_config.ring_slack) d.addInt("burst edit slack", vslack);
+    }
     if (c.lookupSpecOn(config.drafterOn())) {
         d.addInt("lookup spec", 1);
         d.addInt("lookup width", @import("../lookup_spec.zig").params().width_cap);

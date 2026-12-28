@@ -55,32 +55,29 @@ pub const Hooks = struct {
         return .{ .exact_rows = m.exactVerifyRows(), .block = m.cfg.dspark.block };
     }
 
-    /// BurstEdit & wide-verify arm (`SUSHI_DSV41_BURST_EDIT=1`): returns null when disabled so baseline runs stay untouched.
-    /// On resident M5 Ultra NAX loads, allows up to `min(verifySlack(), NAX_ROWS_MAX)` (64) verify rows for unseeded
-    /// sampled requests (exact point-mass rejection sampling) while keeping `T=0`/seeded requests (unless
-    /// `SUSHI_DSV41_BURST_EXACT_T0=0`) and streamed loads (`!resident`, avoiding wide-arena tail-alias slab thrash)
-    /// capped at `exactVerifyRows()` (`<= 16`, inside the narrow arena).
+    /// Standardized BurstEdit & wide-verify arm:
+    /// - Resident single-node NAX GPU loads allow up to `min(m.verifySlack(), hw_rows)` (`64`) verify rows for
+    ///   unseeded stochastic requests (exact point-mass rejection sampling).
+    /// - Deterministic (`T=0`, seeded, greedy-equivalent) requests ALWAYS stay strictly at `exactVerifyRows()` (`<= 16`).
+    /// - Streamed or TP loads (`!resident_local`) stay capped at `exactVerifyRows()` (`<= 16`, narrow arena) with zero extra memory.
     pub fn burstArm(xfm: *Trunk, sampling: @import("../sampler.zig").SamplingParams) ?drafter_round.BurstArm {
-        const cfg = dsv41_config.burstEditConfig();
-        if (!cfg.enabled) return null;
         const m = dsv41_state.modelOf(xfm) orelse return null;
         if (!m.widthExact() or !m.hasVerifySlack()) return null;
         const exl3 = @import("sushi_trellis");
-        const resident = switch (m.experts) {
+        const resident_local = !@import("../tp_types.zig").on() and m.head_plan == null and switch (m.experts) {
             .resident => true,
             .hook => |hk| if (hk.all_resident) |f| f(hk.ctx) else false,
         };
         const hw_rows: usize = @intCast(exl3.project_rows.rowsMax(m.rowsOf(.verify)));
-        const exact_rows = m.exactVerifyRows();
-        const strict_exact = cfg.exact_t0 and (@import("../sampler.zig").isGreedyTemperature(sampling.temperature) or sampling.seed != null);
-        const max_rows = @min(@as(usize, cfg.max_rows), if (strict_exact or !resident) exact_rows else hw_rows);
-        if (max_rows <= 1) return null;
-        return .{
-            .max_rows = max_rows,
-            .exact_rows = exact_rows,
-            .block = m.cfg.dspark.block,
-            .resident = resident,
-        };
+        const wide_cap = @min(@as(usize, m.verifySlack()), hw_rows);
+        return drafter_round.resolveBurstArm(
+            sampling,
+            true,
+            resident_local,
+            m.exactVerifyRows(),
+            wide_cap,
+            m.cfg.dspark.block,
+        );
     }
 
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
@@ -309,17 +306,45 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
     mock.penalty = false;
     try t.expect(m.widthExact());
 
-    // 5. BurstArm caps streamed loads (`!resident`) at exact_rows (`<= 16`, inside narrow arena)
-    //    even for unseeded sampled requests with `max_rows = 64`.
-    const burst_seam = &@import("../test_seam_cells.zig").state().burst_edit_override;
-    const saved_burst = burst_seam.*;
-    defer burst_seam.* = saved_burst;
-    burst_seam.* = .{ .enabled = true, .max_rows = 64, .exact_t0 = true };
+    // 5. BurstArm: resident single-node NAX GPU unlocks up to 64 rows for unseeded sampled requests,
+    //    while greedy T=0, seeded, greedy-equivalent, streamed, and TP stay strictly capped at exact_rows (<= 16).
     m.lookup_spec = true;
+    m.head_plan = null;
+    m.verify_slack = dsv41_config.max_verify_slack;
     const sampled: @import("../sampler.zig").SamplingParams = .{ .temperature = 0.8 };
+    const greedy: @import("../sampler.zig").SamplingParams = .{ .temperature = 0.0 };
+    const seeded: @import("../sampler.zig").SamplingParams = .{ .temperature = 0.8, .seed = 42 };
+    const topk1: @import("../sampler.zig").SamplingParams = .{ .temperature = 0.8, .top_k = 1 };
+
     mock.resident = false;
     const streamed_arm = Hooks.burstArm(&xfm, sampled) orelse return error.TestUnexpectedResult;
     try t.expect(!streamed_arm.resident);
     try t.expectEqual(streamed_arm.exact_rows, streamed_arm.max_rows);
     try t.expect(streamed_arm.max_rows <= dsv41_config.ring_slack);
+
+    mock.resident = true;
+    const res_greedy = Hooks.burstArm(&xfm, greedy) orelse return error.TestUnexpectedResult;
+    try t.expect(res_greedy.resident);
+    try t.expectEqual(res_greedy.exact_rows, res_greedy.max_rows);
+    const res_seeded = Hooks.burstArm(&xfm, seeded) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(res_seeded.exact_rows, res_seeded.max_rows);
+    const res_topk1 = Hooks.burstArm(&xfm, topk1) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(res_topk1.exact_rows, res_topk1.max_rows);
+
+    const device = @import("sushi_device");
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        const res_sampled = Hooks.burstArm(&xfm, sampled) orelse return error.TestUnexpectedResult;
+        try t.expect(res_sampled.resident);
+        try t.expectEqual(@as(usize, dsv41_config.max_verify_slack), res_sampled.max_rows);
+    }
+    // Under TP (`tp.on()`), resident BurstArm drops back to non-resident exact cap (<= 16).
+    plan_api.current().mode = .dry;
+    tp.shared().planned_size = 2;
+    const tp_sampled = Hooks.burstArm(&xfm, sampled) orelse return error.TestUnexpectedResult;
+    try t.expect(!tp_sampled.resident);
+    try t.expectEqual(tp_sampled.exact_rows, tp_sampled.max_rows);
+    plan_api.current().mode = prev_mode;
+    tp.shared().planned_size = prev_planned;
 }

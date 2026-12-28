@@ -262,26 +262,14 @@ test "dsv41 config host: parse rejects oversized c_int dimensions and u16 routed
     }
 }
 
-test "dsv41 config host: BurstEdit env parsing and isValidWindowCap cover [0, 16..64]" {
+test "dsv41 config host: verifySlackFor and isValidWindowCap cover [0, 16..64]" {
     const cfg = @import("dsv41_config.zig");
     const t = std.testing;
 
-    const off = cfg.parseBurstEditConfig(null, "64", "0");
-    try t.expect(!off.enabled);
-    try t.expectEqual(cfg.ring_slack, off.max_rows);
-    try t.expect(off.exact_t0);
-
-    const on = cfg.parseBurstEditConfig("1", null, null);
-    try t.expect(on.enabled);
-    try t.expectEqual(cfg.max_verify_slack, on.max_rows);
-    try t.expect(on.exact_t0);
-
-    const clamped_lo = cfg.parseBurstEditConfig("true", "8", "false");
-    try t.expectEqual(cfg.ring_slack, clamped_lo.max_rows);
-    try t.expect(!clamped_lo.exact_t0);
-
-    const clamped_hi = cfg.parseBurstEditConfig("on", "128", "1");
-    try t.expectEqual(cfg.max_verify_slack, clamped_hi.max_rows);
+    try t.expectEqual(cfg.max_verify_slack, cfg.verifySlackFor(true, false, true));
+    try t.expectEqual(cfg.ring_slack, cfg.verifySlackFor(false, false, true));
+    try t.expectEqual(cfg.ring_slack, cfg.verifySlackFor(true, true, true));
+    try t.expectEqual(cfg.ring_slack, cfg.verifySlackFor(true, false, false));
 
     try t.expect(cfg.isValidWindowCap(128, 128));
     try t.expect(!cfg.isValidWindowCap(129, 128));
