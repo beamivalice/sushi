@@ -1058,12 +1058,12 @@ test "mistral5 macro prefill bufferFootprint and chunksForBudget price wide stre
     const ceiling: u64 = 32 << 30;
     // base_step < MIN_BASE_STEP (512) never widens.
     try t.expectEqual(@as(usize, 1), macro.chunksForBudget(ceiling, ceiling, 256, 5632, 1536, 10, scratch));
-    // Budget transitions cleanly across 1, 2, 3, MAX_CHUNKS (4).
+    // Budget transitions cleanly across 1, 2, 3, MAX_CHUNKS.
     const base_need = scratch + macro.HEADROOM_MARGIN;
     try t.expectEqual(@as(usize, 1), macro.chunksForBudget(base_need + fp_flash.per_chunk, ceiling, 512, 5632, 1536, 10, scratch));
     try t.expectEqual(@as(usize, 2), macro.chunksForBudget(base_need + 2 * fp_flash.per_chunk, ceiling, 512, 5632, 1536, 10, scratch));
     try t.expectEqual(@as(usize, 3), macro.chunksForBudget(base_need + 3 * fp_flash.per_chunk, ceiling, 512, 5632, 1536, 10, scratch));
-    try t.expectEqual(macro.MAX_CHUNKS, macro.chunksForBudget(base_need + 8 * fp_flash.per_chunk, ceiling, 512, 5632, 1536, 10, scratch));
+    try t.expectEqual(macro.MAX_CHUNKS, macro.chunksForBudget(base_need + (macro.MAX_CHUNKS + 4) * fp_flash.per_chunk, ceiling, 512, 5632, 1536, 10, scratch));
     // Uncapped ceiling (0) returns MAX_CHUNKS.
     try t.expectEqual(macro.MAX_CHUNKS, macro.chunksForBudget(0, 0, 512, 5632, 1536, 10, scratch));
     // Insufficient headroom below scratch + margin falls back to 1.
