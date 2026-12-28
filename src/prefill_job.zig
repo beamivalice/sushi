@@ -907,10 +907,7 @@ pub const PrefillJob = struct {
             prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
         const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
         if (is_macro_chunk) {
-            const min_tail = macro_math.minTailRows(
-                if (xfm.config.has_sliding_window) @as(usize, xfm.config.sliding_window) else 0,
-                exl3.kernels.DECODE_ROWS_MAX,
-            );
+            const min_tail = macro_math.minTailRows(arch_cooler.macroPrefillWindow(xfm), exl3.kernels.DECODE_ROWS_MAX);
             end = macro_math.clampMacroTail(self.pos, end, base_step, min_tail);
         }
         const use_macro_host = step_chunk > base_step and (end - self.pos) > base_step;
@@ -933,7 +930,7 @@ pub const PrefillJob = struct {
                 self.cp_grid,
                 self.ssm_cp_offset,
                 self.width_is_adaptive,
-                if (xfm.config.has_sliding_window) @as(usize, xfm.config.sliding_window) else 0,
+                arch_cooler.macroPrefillWindow(xfm),
                 exl3.kernels.DECODE_ROWS_MAX,
             )
         else
