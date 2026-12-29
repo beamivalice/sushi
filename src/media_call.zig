@@ -45,7 +45,7 @@ pub const Sigs = struct {
     pub const visionEncoder_supportsVideo = fn (*const mt.VisionEncoder) bool;
 
     // vision_queue.MediaEncode (`std.Io` passed directly so `unit_call.Export` rebinds it via `io_util.local`)
-    pub const mediaEncode_begin = fn (std.mem.Allocator, std.Io, ms.VisionHooks, mt.EncodeTarget, *const mt.DeferredMedia, usize, mt.EncodeSteps) anyerror!*mt.MediaEncodeHandle;
+    pub const mediaEncode_begin = fn (std.mem.Allocator, std.Io, ms.VisionHooks, mt.EncodeTarget, *mt.DeferredMedia, usize, mt.EncodeSteps) anyerror!*mt.MediaEncodeHandle;
     pub const mediaEncode_stepsLeft = fn (*const mt.MediaEncodeHandle) u32;
     pub const mediaEncode_step = fn (*mt.MediaEncodeHandle) mt.EncodeStep;
     pub const mediaEncode_finish = fn (*mt.MediaEncodeHandle, *?ms.MediaRefusal) anyerror!mt.EncodedMedia;
@@ -173,7 +173,7 @@ pub fn mediaEncodeBegin(
     io: std.Io,
     vision: ms.VisionHooks,
     target: mt.EncodeTarget,
-    d: *const mt.DeferredMedia,
+    d: *mt.DeferredMedia,
     consumed_rows: usize,
     steps: mt.EncodeSteps,
 ) anyerror!*mt.MediaEncodeHandle {

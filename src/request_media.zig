@@ -593,6 +593,65 @@ test "an undecoded image's chain key is the key its decoded pixels always had" {
     }
 }
 
+test "keying keeps a single-window request's decoded pixels for its encode" {
+    const a = std.testing.allocator;
+    const dsv = arch_media.testConfig("deepseek_v41");
+    const qwen: model_mod.ModelConfig = .{ .qwen_vision = true, .qv_patch = 16, .qv_temporal_patch = 2, .qv_merge = 2, .qv_min_pixels = 65536, .qv_max_pixels = 1048576 };
+    const urls = [_][]const u8{ test_png_0, test_png_1, test_png_2 };
+    for ([_]?model_mod.ModelConfig{ dsv, qwen }) |maybe| {
+        if (maybe == null or !arch_media.claimed(&maybe.?)) continue;
+        const config = &maybe.?;
+        const vp = visionPreprocFromConfig(config);
+        const n = 3;
+        var eager: [n]chat_mod.ImageData = undefined;
+        var held: [n]chat_mod.ImageData = undefined;
+        var placed: [n]PlacedMedia = undefined;
+        for (0..n) |i| {
+            eager[i] = parseImageUrlContent(a, urls[i % urls.len], vp) orelse return error.DecodeFailed;
+            held[i] = imageUrlContent(a, urls[i % urls.len], vp) orelse return error.DecodeFailed;
+            placed[i] = .{ .kind = .image, .start = 3 + 10 * i, .rows = 1, .token_len = 1 };
+        }
+        defer for (0..n) |i| {
+            a.free(eager[i].pixels);
+            a.free(held[i].pixels);
+        };
+        const want = try mediaChain(a, &placed, &eager, &.{}, null);
+        defer a.free(want);
+        var bad: usize = 0;
+        var decoded: []?chat_mod.ImageData = &.{};
+        defer mt.freeDecodedImages(a, decoded);
+        const got = try keyMediaRetaining(a, config, &placed, &held, &.{}, &bad, &decoded);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(prefix_cache_mod.MediaSpan, want, got);
+        try std.testing.expectEqual(@as(usize, n), decoded.len);
+        for (decoded, eager) |entry, im| {
+            const px = entry orelse return error.MissingDecoded;
+            try std.testing.expectEqualSlices(u8, im.pixels, px.pixels);
+        }
+    }
+}
+
+test "keying frees decoded pixels when the request spans decode windows" {
+    const a = std.testing.allocator;
+    const cfg = arch_media.testConfig("deepseek_v41") orelse return;
+    const vp = visionPreprocFromConfig(&cfg);
+    const urls = [_][]const u8{ test_png_0, test_png_1, test_png_2 };
+    const n = vision_queue.decode_workers + 1;
+    var held: [n]chat_mod.ImageData = undefined;
+    var placed: [n]PlacedMedia = undefined;
+    for (0..n) |i| {
+        held[i] = imageUrlContent(a, urls[i % urls.len], vp) orelse return error.DecodeFailed;
+        placed[i] = .{ .kind = .image, .start = 3 + 10 * i, .rows = 1, .token_len = 1 };
+    }
+    defer for (0..n) |i| a.free(held[i].pixels);
+    var bad: usize = 0;
+    var decoded: []?chat_mod.ImageData = &.{};
+    defer mt.freeDecodedImages(a, decoded);
+    const got = try keyMediaRetaining(a, &cfg, &placed, &held, &.{}, &bad, &decoded);
+    defer a.free(got);
+    try std.testing.expectEqual(@as(usize, 0), decoded.len);
+}
+
 test "the chain key of a decoded image is pinned and content-addressed (start-invariant)" {
     const a = std.testing.allocator;
     const vp = testVp("deepseek_v41") orelse return;
@@ -1159,14 +1218,16 @@ fn mediaChain(
 }
 
 /// `mediaChain` over a request whose images may still be files: each is decoded for its key, a window
-/// at a time, and the pixels are freed as soon as the key has taken them. The encode decodes again.
-fn keyMedia(
+/// at a time, and the pixels are freed as soon as the key has taken them. A request whose images fit
+/// one window keeps them for its encode instead of decoding them again.
+fn keyMediaRetaining(
     allocator: std.mem.Allocator,
     config: *const model_mod.ModelConfig,
     placed: []const PlacedMedia,
     images: []const chat_mod.ImageData,
     videos: []const chat_mod.VideoData,
     bad_image: *usize,
+    decoded_out: ?*[]?chat_mod.ImageData,
 ) ![]prefix_cache_mod.MediaSpan {
     const views = try allocator.alloc(vision_queue.VisionImagePixels, images.len);
     defer allocator.free(views);
@@ -1175,16 +1236,34 @@ fn keyMedia(
         v.* = .{ .pixels = im.pixels, .width = im.width, .height = im.height, .grid_h = im.grid_h, .grid_w = im.grid_w, .undecoded = im.undecoded };
         any_undecoded = any_undecoded or im.undecoded;
     }
+    if (decoded_out) |out| out.* = &.{};
     if (!any_undecoded) return mediaChain(allocator, placed, images, videos, null);
     shared().key_window_gate.acquire();
     defer shared().key_window_gate.release();
-    var window = vision_queue.ImageDecodeWindow{ .allocator = allocator, .config = config, .decode = ms.VisionHooks.wrapImageDecode(decodeEncodedImage), .images = views };
+    const keep = decoded_out != null and vision_queue.singleDecodeWindow(views, config);
+    var window = vision_queue.ImageDecodeWindow{ .allocator = allocator, .config = config, .decode = ms.VisionHooks.wrapImageDecode(decodeEncodedImage), .images = views, .keep = keep };
     defer window.deinit();
     defer media_decode_ns += window.decode_ns;
-    return mediaChain(allocator, placed, images, videos, &window) catch |err| {
+    const chain = mediaChain(allocator, placed, images, videos, &window) catch |err| {
         bad_image.* = window.failed;
         return err;
     };
+    errdefer allocator.free(chain);
+    if (keep) {
+        if (decoded_out) |out| out.* = try window.takeAll(allocator);
+    }
+    return chain;
+}
+
+fn keyMedia(
+    allocator: std.mem.Allocator,
+    config: *const model_mod.ModelConfig,
+    placed: []const PlacedMedia,
+    images: []const chat_mod.ImageData,
+    videos: []const chat_mod.VideoData,
+    bad_image: *usize,
+) ![]prefix_cache_mod.MediaSpan {
+    return keyMediaRetaining(allocator, config, placed, images, videos, bad_image, null);
 }
 
 /// What a request's media hands its slot. Whatever the slot has not taken is
@@ -1265,7 +1344,9 @@ pub fn prepareRequestMediaTarget(
         else => return err,
     };
     const key_images: []const chat_mod.ImageData = if (has_expanded) expanded_images.items else flat.images;
-    const chain = keyMedia(allocator, config, placed.items, key_images, flat.videos, &bad_image) catch |err| switch (err) {
+    var decoded: []?chat_mod.ImageData = &.{};
+    errdefer mt.freeDecodedImages(allocator, decoded);
+    const chain = keyMediaRetaining(allocator, config, placed.items, key_images, flat.videos, &bad_image, &decoded) catch |err| switch (err) {
         error.ImageUndecodable => {
             const user_idx = if (has_expanded and bad_image < tile_user_idx.items.len) tile_user_idx.items[bad_image] else bad_image;
             return .{ .refused = MediaFault.init(false, "image {d} could not be decoded: the payload is not a readable JPEG, PNG, GIF, BMP or WebP image", .{user_idx + 1}) };
@@ -1285,7 +1366,8 @@ pub fn prepareRequestMediaTarget(
     errdefer allocator.free(blocks);
     for (placed.items, blocks) |p, *blk| blk.* = .{ .kind = p.kind, .rows = p.rows };
     const deferred = try allocator.create(vision_queue.DeferredMedia);
-    deferred.* = .{ .allocator = allocator, .images = images, .videos = videos, .blocks = blocks, .decode_ns = takeMediaDecodeNs() };
+    deferred.* = .{ .allocator = allocator, .images = images, .videos = videos, .blocks = blocks, .decoded = decoded, .decode_ns = takeMediaDecodeNs() };
+    decoded = &.{};
     ready.deferred = deferred;
     log.info("  Multimodal: {d} soft tokens placed in a {d}-token prompt\n", .{ placed.rows, placed.ids.len });
 

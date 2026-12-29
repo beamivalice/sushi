@@ -39,7 +39,7 @@ pub const decode_window_max_bytes = mt.decode_window_max_bytes;
 /// `step` until `.done`, then `finish`; `end` after either.
 pub const MediaEncode = struct {
     ctx: EncodeContext,
-    d: *const DeferredMedia,
+    d: *DeferredMedia,
     skip: MediaSkip,
     images: []const chat_mod.ImageData,
     videos: []const chat_mod.VideoData,
@@ -55,7 +55,7 @@ pub const MediaEncode = struct {
 
     /// Encodes what `consumed_rows` of restored prefix leaves uncovered and returns an initialized,
     /// trivially relocatable `MediaEncode` by value (zero internal self-pointers).
-    pub fn begin(sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) !MediaEncode {
+    pub fn begin(sch: anytype, model: anytype, d: *DeferredMedia, consumed_rows: usize, steps: EncodeSteps) !MediaEncode {
         const ctx = EncodeContext.from(sch);
         const target = EncodeTarget.from(model);
         const skip = skippedMedia(d.blocks, consumed_rows);
@@ -85,6 +85,7 @@ pub const MediaEncode = struct {
         out.req.images = out.pix;
         out.req.videos = out.vids;
         out.req.order = out.order;
+        if (d.decoded.len == d.images.len) out.req.predecoded = d.decoded[skip.images..];
         out.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (ctx.vision.encode_bill) |bill| media_state.VisionHooks.callEncodeBill(bill, cfg, out.images, out.videos, rows) else 0;
         out.run = EncodeRun.begin(ctx, &out.req);
         return out;
@@ -183,6 +184,7 @@ pub const MediaEncode = struct {
         if (self.req.error_name) |name| allocator.free(name);
         self.req.error_name = null;
         self.req.error_fallback_len = 0;
+        if (self.d.decoded.len != 0) self.d.releaseDecoded();
         allocator.free(self.pix);
         allocator.free(self.vids);
         allocator.free(self.order);
@@ -192,7 +194,7 @@ pub const MediaEncode = struct {
     }
 };
 
-pub fn createMediaEncode(ctx: EncodeContext, target: EncodeTarget, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) anyerror!*mt.MediaEncodeHandle {
+pub fn createMediaEncode(ctx: EncodeContext, target: EncodeTarget, d: *DeferredMedia, consumed_rows: usize, steps: EncodeSteps) anyerror!*mt.MediaEncodeHandle {
     const impl = try ctx.allocator.create(MediaEncode);
     errdefer ctx.allocator.destroy(impl);
     impl.* = try MediaEncode.begin(ctx, target, d, consumed_rows, steps);
@@ -222,7 +224,7 @@ pub fn destroyMediaEncode(handle: *mt.MediaEncodeHandle) void {
 }
 
 /// `MediaEncode` in one piece.
-pub fn encodeMediaAfterRestore(sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps, refusal: *?MediaRefusal) !EncodedMedia {
+pub fn encodeMediaAfterRestore(sch: anytype, model: anytype, d: *DeferredMedia, consumed_rows: usize, steps: EncodeSteps, refusal: *?MediaRefusal) !EncodedMedia {
     var encode = try MediaEncode.begin(sch, model, d, consumed_rows, steps);
     defer encode.end();
     while (encode.step() == .more) {}
@@ -270,6 +272,8 @@ pub const VisionEncodeRequest = struct {
     model: EncodeTarget,
     /// Per-image float32 CHW pixel buffers. Borrowed; must outlive the call.
     images: []const VisionImagePixels,
+    /// Pixels decoded while keying `images`, parallel to it; entries present skip the file decode.
+    predecoded: []const ?chat_mod.ImageData = &.{},
     /// Per-video pre-patchified pixel buffers. Borrowed; must outlive the call.
     videos: []const VisionVideoPixels = &.{},
     /// Audio: per-clip raw float32-LE 16 kHz mono sample buffers. Borrowed; must outlive the call.
@@ -323,6 +327,18 @@ fn estimatedDecodedPatchBytes(src: VisionImagePixels, config: ?*const model_mod.
     return @as(u64, src.width) * src.height * 12;
 }
 
+/// Whether every image decodes inside one `ImageDecodeWindow`, the only case keying keeps its pixels.
+pub fn singleDecodeWindow(images: []const VisionImagePixels, config: ?*const model_mod.ModelConfig) bool {
+    if (images.len == 0 or images.len > decode_workers) return false;
+    var bytes: u64 = 0;
+    for (images, 0..) |im, i| {
+        const need = estimatedDecodedPatchBytes(im, config);
+        if (i > 0 and bytes +| need > decode_window_max_bytes) return false;
+        bytes +|= need;
+    }
+    return true;
+}
+
 /// An `undecoded` image's file to its pixels; null cannot decode.
 pub const ImageDecodeFn = media_state.VisionImageDecodeFn;
 
@@ -335,10 +351,12 @@ pub const ImageDecodeWindow = struct {
     decode: ?ImageDecodeFn,
     images: []const VisionImagePixels,
     emb_cache: ?*const vision_emb_cache.VisionEmbCache = null,
+    predecoded: []const ?chat_mod.ImageData = &.{},
     first: usize = 0,
     len: usize = 0,
     slots: [decode_workers]?chat_mod.ImageData = @splat(null),
     skipped: [decode_workers]bool = @splat(false),
+    keep: bool = false,
     decode_ns: u64 = 0,
     /// The index of the image `view` last failed to decode.
     failed: usize = 0,
@@ -404,6 +422,9 @@ pub const ImageDecodeWindow = struct {
     /// the file does not decode.
     pub fn view(self: *ImageDecodeWindow, index: usize) ?VisionImagePixels {
         const src = self.images[index];
+        if (index < self.predecoded.len) if (self.predecoded[index]) |img| {
+            return .{ .pixels = img.pixels, .width = img.width, .height = img.height, .grid_h = img.grid_h, .grid_w = img.grid_w };
+        };
         if (!src.undecoded) return src;
         if (index < self.first or index >= self.first + self.len) self.refill(index);
         const slot_idx = index - self.first;
@@ -423,10 +444,23 @@ pub const ImageDecodeWindow = struct {
     }
 
     pub fn release(self: *ImageDecodeWindow, index: usize) void {
+        if (self.keep) return;
         if (index < self.first or index >= self.first + self.len) return;
         const slot = &self.slots[index - self.first];
         if (slot.*) |img| self.allocator.free(img.pixels);
         slot.* = null;
+    }
+
+    /// Transfers a kept single window's decoded pixels to the caller.
+    pub fn takeAll(self: *ImageDecodeWindow, allocator: std.mem.Allocator) ![]?chat_mod.ImageData {
+        std.debug.assert(self.keep and self.first == 0 and self.len == self.images.len);
+        const out = try allocator.alloc(?chat_mod.ImageData, self.images.len);
+        @memset(out, null);
+        for (0..self.len) |i| {
+            out[i] = self.slots[i];
+            self.slots[i] = null;
+        }
+        return out;
     }
 
     pub fn deinit(self: *ImageDecodeWindow) void {
@@ -513,7 +547,7 @@ pub const EncodeRun = struct {
             if (req.model.vision_encoder) |ve| &@as(*const VisionEncoder, @ptrCast(@alignCast(ve))).emb_cache else null
         else
             null;
-        return .{ .ctx = ctx, .window = .{ .allocator = req.allocator, .config = req.model.config, .decode = ctx.vision.image_decode, .images = req.images, .emb_cache = emb_cache } };
+        return .{ .ctx = ctx, .window = .{ .allocator = req.allocator, .config = req.model.config, .decode = ctx.vision.image_decode, .images = req.images, .emb_cache = emb_cache, .predecoded = req.predecoded } };
     }
 
     fn releaseTowerLease(self: *EncodeRun) void {
@@ -1134,7 +1168,7 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
         .{ .pixels = "\x11", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
     };
     const blocks1 = [_]MediaBlock{ .{ .kind = .image, .rows = 1 }, .{ .kind = .image, .rows = 1 }, .{ .kind = .image, .rows = 1 } };
-    const media1 = DeferredMedia{ .allocator = testing.allocator, .images = &imgs1, .videos = &.{}, .blocks = &blocks1 };
+    var media1 = DeferredMedia{ .allocator = testing.allocator, .images = &imgs1, .videos = &.{}, .blocks = &blocks1 };
     var refusal: ?MediaRefusal = null;
     var enc1 = try MediaEncode.begin(&sch, &model, &media1, 0, .{});
     defer enc1.end();
@@ -1153,7 +1187,7 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
     };
     const vids2 = [_]chat_mod.VideoData{.{ .pixels = std.mem.sliceAsBytes(&frames), .grid_t = 1, .grid_h = 1, .grid_w = 2 }};
     const blocks2 = [_]MediaBlock{ .{ .kind = .image, .rows = 1 }, .{ .kind = .video, .rows = 1 }, .{ .kind = .image, .rows = 1 } };
-    const media2 = DeferredMedia{ .allocator = testing.allocator, .images = &imgs2, .videos = &vids2, .blocks = &blocks2 };
+    var media2 = DeferredMedia{ .allocator = testing.allocator, .images = &imgs2, .videos = &vids2, .blocks = &blocks2 };
     var enc2 = try MediaEncode.begin(&sch, &model, &media2, 0, .{});
     defer enc2.end();
     while (enc2.step() == .more) {}
@@ -1190,7 +1224,7 @@ test "vision_queue: finishVisionRequest preserves OutOfMemory and Cancelled even
     var cfg: ModelConfig = .{ .model_type = "qwen3_vl", .qv_heads = 16, .qv_patch = 16, .qv_merge = 2, .qv_temporal_patch = 2 };
     const imgs = [_]chat_mod.ImageData{.{ .pixels = "x", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2 }};
     const blocks = [_]MediaBlock{.{ .kind = .image, .rows = 1 }};
-    const media = DeferredMedia{ .allocator = testing.allocator, .images = &imgs, .videos = &.{}, .blocks = &blocks };
+    var media = DeferredMedia{ .allocator = testing.allocator, .images = &imgs, .videos = &.{}, .blocks = &blocks };
 
     // Simulate a failed encode whose request allocator is exhausted when recording "OutOfMemory".
     var enc: MediaEncode = .{
@@ -1284,7 +1318,7 @@ test "EncodeRun dynamic vision: Step-2+ cache-eviction race, interleaved multi-s
         .{ .pixels = "\x22", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
     };
     const blocks2 = [_]MediaBlock{ .{ .kind = .image, .rows = 1 }, .{ .kind = .image, .rows = 1 } };
-    const media_race = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_race, .videos = &.{}, .blocks = &blocks2 };
+    var media_race = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_race, .videos = &.{}, .blocks = &blocks2 };
     var refusal: ?MediaRefusal = null;
     {
         var enc = try MediaEncode.begin(&sch, &model, &media_race, 0, .{});
@@ -1325,8 +1359,8 @@ test "EncodeRun dynamic vision: Step-2+ cache-eviction race, interleaved multi-s
         .{ .pixels = "\x55", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
         .{ .pixels = "\x66", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
     };
-    const media_c = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_c, .videos = &.{}, .blocks = &blocks2 };
-    const media_d = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_d, .videos = &.{}, .blocks = &blocks2 };
+    var media_c = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_c, .videos = &.{}, .blocks = &blocks2 };
+    var media_d = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_d, .videos = &.{}, .blocks = &blocks2 };
     {
         var enc_c = try MediaEncode.begin(&sch, &model, &media_c, 0, .{});
         defer enc_c.end();
@@ -1366,7 +1400,7 @@ test "EncodeRun dynamic vision: Step-2+ cache-eviction race, interleaved multi-s
         .{ .pixels = "\x44", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
         .{ .pixels = "\x66", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
     };
-    const media_hit = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_hit, .videos = &.{}, .blocks = &blocks2 };
+    var media_hit = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_hit, .videos = &.{}, .blocks = &blocks2 };
     {
         var enc_hit = try MediaEncode.begin(&sch, &model, &media_hit, 0, .{});
         defer enc_hit.end();
@@ -1384,7 +1418,7 @@ test "vision_queue: MediaEncode.begin is move-safe (no EncodeRun.req self-pointe
     // 1. Move-safety: construct MediaEncode in a helper stack frame, move it into another stack slot,
     // clobber the original slot, then step/finish/end without UB or leaks.
     const MoveHelper = struct {
-        fn make(ctx: EncodeContext, target: EncodeTarget, d: *const DeferredMedia) !MediaEncode {
+        fn make(ctx: EncodeContext, target: EncodeTarget, d: *DeferredMedia) !MediaEncode {
             return MediaEncode.begin(ctx, target, d, 0, .{});
         }
     };
@@ -1393,7 +1427,7 @@ test "vision_queue: MediaEncode.begin is move-safe (no EncodeRun.req self-pointe
     const target: EncodeTarget = .{ .config = &cfg, .handle = null, .vision_encoder = null };
     const imgs = [_]chat_mod.ImageData{.{ .pixels = "\x01", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2 }};
     const blocks = [_]MediaBlock{.{ .kind = .image, .rows = 1 }};
-    const media = DeferredMedia{ .allocator = testing.allocator, .images = &imgs, .videos = &.{}, .blocks = &blocks };
+    var media = DeferredMedia{ .allocator = testing.allocator, .images = &imgs, .videos = &.{}, .blocks = &blocks };
 
     var moved_from = try MoveHelper.make(ctx, target, &media);
     var moved_to = moved_from;

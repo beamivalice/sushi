@@ -10,6 +10,7 @@ earlier history is mlx-serve's, in that project's changelog.
 - Hy4.1-Flash can opt into packed text prefill on a single GPU with resident experts using `SUSHI_HY4_PACKED_PREFILL=1` (covering >64K restored contexts up to 1,048,576 tokens with periodic batch logging).
 - **Hosts can send images**: `libsushi_engine.dylib` now serves images for every model with a vision tower (Qwen, DeepSeek-V4.1, Mistral 5, Hy4.1-Flash), so a host such as mlx-serve gets vision on Sushi packs. The tower loads only while it encodes.
 - BMP images stored top row first are no longer refused as unreadable.
+- Vision requests whose images fit one decode window reuse the pixels decoded for prefix keying instead of decoding the files twice.
 - Loop adapter downloads now report failure after staging cleanup finishes, so an immediate retry can safely reuse the folder.
 - **Hosts can run Hy4.1-Flash again**: the release `libsushi_engine.dylib` builds `hy4flash` (with `coolerGap` cleanly refusing non-STQ/BF16 packs at `probe()`), so a host such as mlx-serve serves Hy4.1-Flash STQ/BF16 packs and falls back cleanly on unsupported formats.
 - The test suite builds the adaptive prefill check and runs the planning, attention and precision checks on M3 Ultra.
