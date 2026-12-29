@@ -46,7 +46,7 @@ pub const state_record_bytes: u64 = FRAME_HEAD + wireSize(.state);
 /// `F_PUNCHHOLE` frees whole filesystem blocks only: APFS's are 4 KiB.
 const HOLE_ALIGN: u64 = 4096;
 /// Bounded pack descriptor cache size (active writer pack included).
-pub const max_open_packs = 16;
+pub const max_open_packs = 64;
 
 const max_run_iovecs = 1024;
 const max_run_call_bytes: usize = 1 << 30;
@@ -1458,6 +1458,64 @@ pub const Store = struct {
                 head = dsts[next];
             }
             if (next >= dsts.len) return;
+        }
+    }
+
+    /// Reads a contiguous pack run into `dsts` via 16 KiB-aligned `pread` calls into `stage`
+    /// followed by `memcpy`, keeping `F_NOCACHE` on the Darwin DMA fast path (~2x faster on
+    /// unaligned packs with scattered 32–64 KiB destinations). Falls back to `readRun` for
+    /// single-slice, small, or unstaged reads.
+    pub fn readRunStaged(self: *Store, pack: u32, off: u64, dsts: []const []u8, stage: []u8) !void {
+        const align_sz: u64 = 16384;
+        if (dsts.len <= 1 or stage.len < align_sz * 2) return self.readRun(pack, off, dsts);
+        var total: u64 = 0;
+        for (dsts) |d| {
+            total = std.math.add(u64, total, d.len) catch return error.VfsCorrupt;
+        }
+        if (total < 64 * 1024) return self.readRun(pack, off, dsts);
+        if (io_util.checkedOffT(off, total) == null) return error.VfsCorrupt;
+
+        self.passGate(.read);
+        const use = try self.usePack(pack);
+        defer self.releasePack(use);
+
+        var at = off;
+        var rem: u64 = total;
+        var next: usize = 0;
+        var head: []u8 = dsts[0];
+        while (rem > 0) {
+            const lo = at & ~(align_sz - 1);
+            const head_pad: usize = @intCast(at - lo);
+            const take: usize = @intCast(@min(rem, @as(u64, stage.len - head_pad)));
+            const need: usize = head_pad + take;
+            const aligned_need = std.mem.alignForward(usize, need, @intCast(align_sz));
+            const read_cap: usize = @min(aligned_need, stage.len);
+            if (io_util.checkedOffT(lo, read_cap) == null) return error.VfsCorrupt;
+            _ = self.pinned_reads.fetchAdd(1, .monotonic);
+            var filled: usize = 0;
+            while (filled < need) {
+                const rc = std.c.pread(use.file.handle, stage[filled..].ptr, read_cap - filled, @intCast(lo + filled));
+                if (rc < 0) {
+                    if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+                    return error.InputOutput;
+                }
+                if (rc == 0) return error.VfsCorrupt;
+                filled += @intCast(rc);
+            }
+            var src = stage[head_pad..need];
+            while (src.len > 0) {
+                while (head.len == 0) {
+                    next += 1;
+                    if (next >= dsts.len) return;
+                    head = dsts[next];
+                }
+                const n = @min(src.len, head.len);
+                @memcpy(head[0..n], src[0..n]);
+                src = src[n..];
+                head = head[n..];
+            }
+            at += take;
+            rem -= take;
         }
     }
 

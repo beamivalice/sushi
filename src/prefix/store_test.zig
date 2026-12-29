@@ -1414,3 +1414,66 @@ test "prefix/store: Rec union(Tag) wireSize matches encodeRec/decodeRec and reje
 
     for (seen_tags) |seen| try testing.expect(seen);
 }
+
+test "prefix/store: readRunStaged matches readRun across unaligned offsets, multi-window stages, and empty slices" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    const s = try Store.open(ta, tio, root, .{});
+    defer s.close();
+
+    // Write 192 KiB starting at an intentionally unaligned offset (+513 bytes)
+    const payload_len: usize = 192 * 1024;
+    const pad_data = try ta.alloc(u8, 513);
+    defer ta.free(pad_data);
+    @memset(pad_data, 0xaa);
+    const data = try ta.alloc(u8, payload_len);
+    defer ta.free(data);
+    var prng = std.Random.DefaultPrng.init(0x57a9ed);
+    prng.random().bytes(data);
+
+    try s.mkdirp("e1");
+    try s.writeBytes("e1/pad", .meta, pad_data);
+    try s.writeBytes("e1/big", .kv, data);
+
+    const pf = try s.pinFile(ta, "e1/big");
+    defer s.unpinFile(ta, pf, &.{});
+    try testing.expect(pf.placed.len >= 1);
+    const pack = pf.placed[0].pack;
+    const off = pf.placed[0].off;
+
+    // Build scattered destinations (including empty slices) totalling payload_len
+    const sizes = [_]usize{ 0, 32 * 1024, 0, 16 * 1024, 48 * 1024, 32 * 1024, 16 * 1024, 48 * 1024, 0 };
+    var dst_bufs: [sizes.len][]u8 = undefined;
+    var ref_bufs: [sizes.len][]u8 = undefined;
+    var allocated: usize = 0;
+    defer for (0..allocated) |i| {
+        ta.free(dst_bufs[i]);
+        ta.free(ref_bufs[i]);
+    };
+    for (sizes, 0..) |sz, i| {
+        dst_bufs[i] = try ta.alloc(u8, sz);
+        ref_bufs[i] = try ta.alloc(u8, sz);
+        allocated += 1;
+        @memset(dst_bufs[i], 0x55);
+        @memset(ref_bufs[i], 0x00);
+    }
+
+    // Use a small 64 KiB page-aligned stage to force multiple aligned windows over 192 KiB.
+    const stage = try std.heap.page_allocator.alloc(u8, 64 * 1024);
+    defer std.heap.page_allocator.free(stage);
+
+    try s.readRun(pack, off, &ref_bufs);
+    try s.readRunStaged(pack, off, &dst_bufs, stage);
+    for (ref_bufs, dst_bufs) |r, d| {
+        try testing.expectEqualSlices(u8, r, d);
+    }
+    var cur: usize = 0;
+    for (dst_bufs) |d| {
+        try testing.expectEqualSlices(u8, data[cur .. cur + d.len], d);
+        cur += d.len;
+    }
+    try testing.expectEqual(payload_len, cur);
+}
