@@ -5,6 +5,7 @@ import argparse
 import concurrent.futures
 import sys
 import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -84,7 +85,11 @@ def main():
             ]
 
         def clear_cache():
-            code, reply = request(server.base, "/v1/prefix-cache/clear", dict(scope="model", model=name))
+            for _ in range(40):
+                code, reply = request(server.base, "/v1/prefix-cache/clear", dict(scope="model", model=name))
+                if code != 409:
+                    break
+                time.sleep(0.05)
             assert code == 200, reply
 
         # Solo ground truth over restored live seats (must never engage packed prefill).

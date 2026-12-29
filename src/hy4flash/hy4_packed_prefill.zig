@@ -118,7 +118,7 @@ pub fn boundedLiveMatchPos(
 
     // 3. Exact scan for short/medium prompts (`<= exact_hint_scan_cap`).
     if (best_pos <= exact_hint_scan_cap) {
-        if (best_pos > budget) return .{ .match_pos = null, .scanned = budget };
+        if (best_pos > budget) return .{ .match_pos = null, .scanned = @min(probes.len, budget) };
         var shared: usize = 0;
         while (shared < best_pos and tokens[shared] == prompt[shared]) : (shared += 1) {}
         const scanned = shared + @intFromBool(shared < best_pos);
@@ -134,7 +134,7 @@ pub fn boundedLiveMatchPos(
     const win_len: usize = 16;
     const n_windows: usize = if (mid_len >= win_len) @min(@as(usize, 64), mid_len / win_len) else 0;
     const need_work = head_len + tail_len + n_windows * win_len + (best_pos - min_pos);
-    if (need_work > budget) return .{ .match_pos = null, .scanned = budget };
+    if (need_work > budget) return .{ .match_pos = null, .scanned = @min(probes.len, budget) };
 
     var scanned: usize = 0;
     if (!std.mem.eql(u32, tokens[0..head_len], prompt[0..head_len])) {
@@ -164,6 +164,47 @@ pub fn boundedLiveMatchPos(
     return .{ .match_pos = selectMatchPos(live_pos, point_positions, shared, min_pos), .scanned = scanned };
 }
 
+fn stepLiveSeatHint(
+    best_delta: *?usize,
+    scan_budget: *usize,
+    tokens: []const u32,
+    live_pos: ?usize,
+    point_positions: []const usize,
+    prompt: []const u32,
+    limit: usize,
+) bool {
+    const cur_limit = if (best_delta.*) |bd| bd - 1 else limit;
+    if (cur_limit == 0 or scan_budget.* == 0) return false;
+    const res = boundedLiveMatchPos(tokens, live_pos, point_positions, prompt, cur_limit, scan_budget.*);
+    scan_budget.* -|= res.scanned;
+    if (res.match_pos) |match_pos| {
+        const delta = prompt.len -| match_pos;
+        if (delta <= cur_limit) {
+            best_delta.* = delta;
+            if (delta <= 1) return false;
+        }
+    }
+    return scan_budget.* > 0;
+}
+
+pub const LiveSeatHint = struct {
+    tokens: []const u32,
+    live_pos: ?usize,
+    points: []const usize,
+};
+
+/// Finds the smallest remaining token delta `<= limit` across candidate parked live seats
+/// while keeping total comparisons strictly within `max_budget`.
+pub fn bestLiveSeatDelta(seats: []const LiveSeatHint, prompt: []const u32, limit: usize, max_budget: usize) ?usize {
+    if (prompt.len <= limit or limit == 0 or max_budget == 0) return null;
+    var best_delta: ?usize = null;
+    var scan_budget: usize = max_budget;
+    for (seats) |seat| {
+        if (!stepLiveSeatHint(&best_delta, &scan_budget, seat.tokens, seat.live_pos, seat.points, prompt, limit)) break;
+    }
+    return best_delta;
+}
+
 pub fn packedPrefillEligible(slot: *const sched.SlotConstView) bool {
     if (!isEnabled()) return false;
     const xfm = slot.model.trunk orelse return false;
@@ -185,28 +226,22 @@ pub fn packedPrefillEligible(slot: *const sched.SlotConstView) bool {
         const lives = cache.arch.get(.hy4flash, hy4_prefix.Lives) orelse return false;
         const want = slot.cache.config;
         var scan_budget: usize = max_hint_scan_tokens;
+        var best_delta: ?usize = null;
         for (m.seats, 0..) |*seat, i| {
             if (i >= lives.recs.len) break;
             if (seat.holder != null) continue;
             const live = &lives.recs[i];
-            if (live.media_start != null or live.media_chain.items.len != 0) continue;
+            if (live.vision_key != 0 or live.media_start != null or live.media_chain.items.len != 0) continue;
             if (live.epoch != seat.req.epoch) continue;
             if (seat.req.kv.scheme != want.scheme or seat.req.kv.bits != want.bits or seat.req.kv.group_size != want.group_size) continue;
             var pt_pos: [hy4_prefix.record_point_cap]usize = undefined;
             const n_pts = @min(live.points.items.len, pt_pos.len);
             for (live.points.items[0..n_pts], 0..) |*pt, k| pt_pos[k] = pt.pos;
             const live_pos: ?usize = if (live.version == seat.req.version) seat.req.pos else null;
-            const res = boundedLiveMatchPos(live.tokens.items, live_pos, pt_pos[0..n_pts], slot.full_prompt, limit, scan_budget);
-            scan_budget -|= res.scanned;
-            if (res.match_pos) |match_pos| {
-                const delta = remaining -| match_pos;
-                if (delta <= limit) {
-                    if (slot.packed_tokens_hint) |out| out.* = delta;
-                    break;
-                }
-            }
-            if (scan_budget == 0) return false;
-        } else return false;
+            if (!stepLiveSeatHint(&best_delta, &scan_budget, live.tokens.items, live_pos, pt_pos[0..n_pts], slot.full_prompt, limit)) break;
+        }
+        const delta = best_delta orelse return false;
+        if (slot.packed_tokens_hint) |out| out.* = delta;
     }
     return supported(xfm);
 }
@@ -276,8 +311,8 @@ pub fn forwardPrefillRows(xfm: *trunk.Trunk, tokens: []const Arr, ctxs: []const 
     }
     m.dropAhead();
     for (groups, ctxs) |g, ctx| {
-        const lent = m.enterForward(g.request);
-        defer lent.endForward();
+        const lent = m.lend(g.request);
+        defer lent.end();
         if (ctx.cache.step == 0) try @import("arch.zig").resetColdRequest(m, g.request, ctx.cache.config);
         try m.reserveFor(@max(g.request.reach, ctx.cache.end_tokens, g.request.pos + g.ids.len));
         if (m.logits_fixed[0] != null) try m.makeRequestLogits(g.request);
@@ -329,23 +364,34 @@ pub fn runDryProbe(m: *Model, groups: []const Group, ids: []const u32, skip: boo
 // Use the measured joined decode plan and its per-request logits blocks.
 fn joinedTail(m: *Model, groups: []const Group, rows: []const *Row) !void {
     const plans = @import("hy4_plan.zig");
+    const p = m.plans.?;
     var buf: [max_rows]joined.Seg = undefined;
     const segs = buf[0..groups.len];
     for (segs, groups) |*seg, g| seg.* = .{ .request = g.request, .id = g.ids[0] };
     var guard = try plans.beginJoined(m, segs);
     defer guard.deinit();
-    {
-        const gemm = try trellis.linear.GemmScope.begin();
+    const run_err: ?anyerror = blk: {
+        const gemm = trellis.linear.GemmScope.begin() catch |e| break :blk e;
         defer gemm.end();
-        const logits = try joined.extendRows(m, segs);
+        const logits = joined.extendRows(m, segs) catch |e| break :blk e;
         defer api.free(logits);
         for (segs, rows, 0..) |seg, row, i| {
-            const out = try joined.writeGroupBlock(seg.request, logits, @intCast(i), @intCast(i + 1), m.logits_rows, m.s);
+            const out = joined.writeGroupBlock(seg.request, logits, @intCast(i), @intCast(i + 1), m.logits_rows, m.s) catch |e| break :blk e;
             row.spans[row.n_spans] = .{ .len = 1, .logits = out };
             row.n_spans += 1;
         }
+        break :blk null;
+    };
+    if (run_err) |e| {
+        guard.deinit();
+        if (plan_host.dispatch.logArenaRefusal("[hy4-packed]", segs.len, segs[0].request.pos, p.region_rows)) return error.WideFull;
+        return e;
     }
-    try plans.endJoined(&guard, segs);
+    plans.endJoined(&guard, segs) catch |e| {
+        if (plan_host.dispatch.logArenaRefusal("[hy4-packed]", segs.len, segs[0].request.pos, p.region_rows)) return error.WideFull;
+        return e;
+    };
+    if (!api.engine.dryOn()) try api.engine.submit();
 }
 
 const Prefetch = @import("../engram_types.zig").Prefetch;

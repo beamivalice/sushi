@@ -1757,4 +1757,19 @@ test "hy4 packed prefill: boundedLiveMatchPos covers >1024 and >64K continuation
     const miss_adv = packed_prefill.boundedLiveMatchPos(seat_1m, 999_900, &.{}, p1m, 1024, packed_prefill.max_hint_scan_tokens);
     try testing.expectEqual(@as(?usize, null), miss_adv.match_pos);
     try testing.expect(miss_adv.scanned <= 4096);
+
+    // 7. Budget-skip on an oversized seat charges only the O(1) probe checks, preserving budget for later seats,
+    //    and `bestLiveSeatDelta` picks the deepest matching seat (smallest delta) instead of stopping at the first match.
+    const over_budget = packed_prefill.boundedLiveMatchPos(p2500[0..2400], 2400, &.{}, p2500, 1024, 1000);
+    try testing.expectEqual(@as(?usize, null), over_budget.match_pos);
+    try testing.expect(over_budget.scanned <= 8);
+
+    const seats_multi = [_]packed_prefill.LiveSeatHint{
+        .{ .tokens = p2500[0..1700], .live_pos = 1700, .points = &.{} }, // delta 800
+        .{ .tokens = p2500[0..2400], .live_pos = 2400, .points = &.{} }, // delta 100 (deepest)
+        .{ .tokens = p2500[0..1800], .live_pos = 1800, .points = &.{} }, // shorter than best -> O(1) skip
+    };
+    try testing.expectEqual(@as(?usize, 100), packed_prefill.bestLiveSeatDelta(&seats_multi, p2500, 1024, packed_prefill.max_hint_scan_tokens));
+    // Budget exhausted while trying to improve on seat 1 still returns seat 0's valid delta (800).
+    try testing.expectEqual(@as(?usize, 800), packed_prefill.bestLiveSeatDelta(&seats_multi, p2500, 1024, 2000));
 }

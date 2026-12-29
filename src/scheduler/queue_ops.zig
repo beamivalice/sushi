@@ -1450,8 +1450,6 @@ pub fn pickPackedRecruitSlot(
 ) ?*Slot {
     for (prefilling) |slot| {
         if (slot.model != lead) continue;
-        const est_tok = tokensFn(slot) orelse continue;
-        if (max_tokens > 0 and group_n > 0 and chunk_tokens + est_tok > max_tokens) continue;
         var seen = false;
         for (visited) |v| {
             if (v == slot) {
@@ -1461,6 +1459,8 @@ pub fn pickPackedRecruitSlot(
         }
         if (seen) continue;
         if (isMemberFn(slot, member_ctx)) continue;
+        const est_tok = tokensFn(slot) orelse continue;
+        if (max_tokens > 0 and group_n > 0 and chunk_tokens +| est_tok > max_tokens) continue;
         return slot;
     }
     return null;
@@ -1652,4 +1652,25 @@ test "queue_ops: pickPackedRecruitSlot honors packed_tokens_hint for >1024 and >
     try testing.expectEqual(@as(?usize, 300), PlainArch.tokens(&slot_short));
     const picked_plain = pickPackedRecruitSlot(&prefilling, &model, &.{}, 1, 700, 1024, PlainArch.tokens, NoMember.isMember, &dummy);
     try testing.expectEqual(@as(?*Slot, &slot_short), picked_plain);
+
+    // 3. Already-visited slots and group members skip `tokensFn`, and huge estimates saturate safely without overflow.
+    const GuardedTokens = struct {
+        var calls: usize = 0;
+        fn tokens(s: *const Slot) ?usize {
+            calls += 1;
+            if (s.full_prompt.len == 2500) return std.math.maxInt(usize);
+            return 300;
+        }
+    };
+    const MemberOfPtr = struct {
+        fn isMember(s: *const Slot, ctx: *const anyopaque) bool {
+            const target: *const Slot = @ptrCast(@alignCast(ctx));
+            return s == target;
+        }
+    };
+    GuardedTokens.calls = 0;
+    const visited_short = [_]*Slot{&slot_short};
+    const picked_guarded = pickPackedRecruitSlot(&prefilling, &model, &visited_short, 1, 800, 1024, GuardedTokens.tokens, MemberOfPtr.isMember, &slot_70k);
+    try testing.expectEqual(@as(?*Slot, null), picked_guarded);
+    try testing.expectEqual(@as(usize, 1), GuardedTokens.calls);
 }
