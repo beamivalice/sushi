@@ -90,9 +90,8 @@ const JoinedEngram = struct {
             tables[m] = table;
             if (cached) cached = if (table.cache) |cache| cache.hasAll(out[m * width ..][0..width]) else false;
         }
-        const obs = self.projectionObserver(total);
-        if (cached and obs == null) return null;
-        const spec = engram.Prefetch.Spec{ .at = 0, .len = total, .ids = mixed, .observer = obs };
+        if (cached) return null;
+        const spec = engram.Prefetch.Spec{ .at = 0, .len = total, .ids = mixed };
         return engram.Prefetch.startPriority(self.engram_pool, self.gpa, tables[0..self.engram_store.len], &.{spec}, cols, total) catch null;
     }
 };

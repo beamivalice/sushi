@@ -225,6 +225,18 @@ pub fn packedPrefillEligible(slot: *const Slot) bool {
     return packedPrefillTokens(slot) != null;
 }
 
+/// Pure estimate helper behind `packedPrefillTokens`: defaults `estimate` to `full_prompt.len -| cached_tokens`,
+/// passes `&estimate` via `packed_tokens_hint`, and returns the (possibly narrowed) estimate when `eligibleFn` accepts.
+pub fn packedPrefillTokensWith(
+    slot: *const Slot,
+    comptime eligibleFn: fn (*const sched_types.SlotConstView) bool,
+) ?usize {
+    var view = slotViewConst(slot);
+    var estimate = view.full_prompt.len -| view.cached_tokens;
+    view.packed_tokens_hint = &estimate;
+    return if (eligibleFn(&view)) estimate else null;
+}
+
 /// Estimated uncached width for recruitment. Only PackedGroup.arrive, after
 /// prefix lookup, can admit the actual chunk and tail against both limits.
 pub fn packedPrefillTokens(slot: *const Slot) ?usize {

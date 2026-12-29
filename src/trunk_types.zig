@@ -99,7 +99,6 @@ pub const ForwardCtx = struct {
     vision_splice_offset: usize = 0,
     ahead_ids: []const i32 = &.{},
     ahead_ids_warmed: bool = false,
-    beside_decode: bool = false,
     ahead_min_rows: usize = 0,
     prefill_rest: usize = 0,
     holds_point: bool = false,

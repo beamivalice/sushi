@@ -181,9 +181,6 @@ pub const RuntimeTraits = struct {
     macro_prefill_captures: bool = false,
     /// The macro forward has no sliding-window path, whatever the config's window says: a grouped step keeps a short tail.
     macro_prefill_windowless: bool = false,
-    /// Pass-wide beside-decode notification for optional side compute (ANE), called before the
-    /// chunk's Engram prefetch is submitted and cleared when the unit ends.
-    side_pass_set: ?*const fn (*TrunkOpaque, bool) void = null,
     glue_begin: ?*const fn (*TrunkOpaque) err_name.Result(bool) = null,
     glue_keep: ?*const fn (*TrunkOpaque, *mlx.mlx_array) err_name.Result(void) = null,
     glue_end: ?*const fn (*TrunkOpaque) err_name.Result(void) = null,

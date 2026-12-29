@@ -752,13 +752,6 @@ pub const PrefillJob = struct {
             self.phase = .prefix_done;
             return .done;
         }
-        // The caller already computed whether this unit runs beside active decode.
-        // Kept after early exits so mock tests with undefined `xfm` never deref it,
-        // and wrapping both `group.arrive` (packed prefills) and `forwardChunk`.
-        self.ctx.beside_decode = cap != 0;
-        defer self.ctx.beside_decode = false;
-        arch_cooler.setSidePass(self.xfm, cap != 0);
-        defer arch_cooler.setSidePass(self.xfm, false);
         // Packed prefill: this prompt's whole chunk loop is one joint span. The first step arrives at the group
         // (which runs the remaining members' units and the joint forwards) and then reads its span in place of
         // forwarding; `closePrefix`/`finish` likewise read their checkpoint/tail from the row. A group that declines

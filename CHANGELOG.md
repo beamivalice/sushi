@@ -6,7 +6,6 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
-- Hy4.1-Flash adds optional contention-only GPU + ANE hybrid Engram prefill (`SUSHI_HY4_ANE_DIR`) with direct FP16 kernels and automatic fallback to Metal outside concurrent decode.
 - Hy4.1-Flash can opt into packed text prefill on a single GPU with resident experts using `SUSHI_HY4_PACKED_PREFILL=1` (covering >64K restored contexts up to 1,048,576 tokens with periodic batch logging).
 
 - **Hosts can send images**: `libsushi_engine.dylib` now serves images for every model with a vision tower (Qwen, DeepSeek-V4.1, Mistral 5, Hy4.1-Flash), so a host such as mlx-serve gets vision on Sushi packs. The tower loads only while it encodes.

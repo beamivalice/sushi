@@ -2914,60 +2914,30 @@ fn engramGateReady(o: *Ops, h: Arr, rows: Arr, w: Engram) bool {
 /// bias and square, and the gates' write into the streams are a launch each (`hy4_engram_gate`), the key and query
 /// norms `hy4_norm`'s, with the ops' bytes.
 pub fn engramAdd(o: *Ops, h: Arr, rows: Arr, live: Arr, w: Engram, at: ?At) !Arr {
+    if (!engramGateReady(o, h, rows, w))
+        return o.binary(.add, try o.cast(h, .float32), try engram(o, h, rows, live, w, at));
     const t = api.getShape(h)[0];
     const d = api.getShape(h)[2];
-    const ready = if (t >= 64 and t <= 1024 and d == 3072 and w.key_w.len == 4 and at == null) w.projected else null;
-    if (ready == null and !engramGateReady(o, h, rows, w))
-        return o.binary(.add, try o.cast(h, .float32), try engram(o, h, rows, live, w, at));
-    const u = if (ready == null) try o.own(try hy4_engram_gate.headNorms(o.s, rows, w.head_norms, engram_eps)) else api.none;
-    if (ready == null) try At.input(at, .engram_in, u);
+    const u = try o.own(try hy4_engram_gate.headNorms(o.s, rows, w.head_norms, engram_eps));
+    try At.input(at, .engram_in, u);
     var input = PrefillInput{ .x = u };
-    const stacked = if (ready == null) try engramDecode(o, u, w.value_w, d) else null;
-    var raw_v: Arr = api.none;
-    defer if (raw_v.ctx != null) api.free(raw_v);
-    const vs = if (ready) |ptr| blk: {
-        raw_v = try api.newData(ptr, &.{ t, d }, .float16);
-        break :blk try hy4_engram_gate.valueSqF16(o.s, raw_v, w.value_b);
-    } else blk: {
-        const value = if (stacked) |a|
-            try o.slice(a, 0, 0, 1)
-        else
-            try input.project(o, try engramValue(o, w.value_w), null);
-        break :blk try hy4_engram_gate.valueSq(o.s, value, w.value_b);
-    };
+    const stacked = try engramDecode(o, u, w.value_w, d);
+    const value = if (stacked) |a| try o.slice(a, 0, 0, 1) else try input.project(o, try engramValue(o, w.value_w), null);
+    const vs = try hy4_engram_gate.valueSq(o.s, value, w.value_b);
     try ownAll(o, &.{ vs.v, vs.sq });
-    // Keep wide host-ring peak bounded (<= 2 FP16 projection tensors) above 800 rows.
-    // Up to 800 rows (24.0 MB FP16) fits comfortably inside the 29.5 MB host ring without extra syncs.
-    if (raw_v.ctx != null and t > 800) {
-        try api.evalAll(&.{ vs.v, vs.sq });
-        api.free(raw_v);
-        raw_v = api.none;
-    }
     var sums: [9]Arr = undefined;
     const dsums = sums[1..][0..w.key_w.len];
     sums[0] = if (stacked != null) vs.sq else try o.reduce(vs.sq, -1, false, true);
     for (0..w.key_w.len) |c| {
         const bias = try o.reshape(w.key_b[c], &.{ 1, d });
+        const key = if (stacked) |a| try o.slice(a, 0, @intCast(c + 1), @intCast(c + 2)) else try input.project(o, w.key_w[c], null);
         const hc = try o.reshape(try o.slice(h, 1, @intCast(c), @intCast(c + 1)), &.{ t, d });
-        if (ready) |ptr| {
-            const raw_k = try api.newData(ptr + (c + 1) * @as(usize, @intCast(t * d)), &.{ t, d }, .float16);
-            defer api.free(raw_k);
-            const k = try o.own(try hy4_engram_gate.keyRmsF16(o.s, raw_k, bias, w.norm_key[c], engram_eps));
+        if (stacked != null) {
+            dsums[c] = try engramPairedRms(o, key, bias, hc, w.norm_key[c], w.norm_query[c]);
+        } else {
+            const k = try o.own(try hy4_norm.rows(o.s, key, bias, w.norm_key[c], engram_eps, .float32));
             const kq = try o.own(try hy4_norm.rowsTimes(o.s, hc, null, k, w.norm_query[c], engram_eps, .float32));
             dsums[c] = try o.reduce(kq, -1, false, true);
-            if (t > 800) try api.eval(dsums[c]);
-        } else {
-            const key = if (stacked) |a|
-                try o.slice(a, 0, @intCast(c + 1), @intCast(c + 2))
-            else
-                try input.project(o, w.key_w[c], null);
-            if (stacked != null) {
-                dsums[c] = try engramPairedRms(o, key, bias, hc, w.norm_key[c], w.norm_query[c]);
-            } else {
-                const k = try o.own(try hy4_norm.rows(o.s, key, bias, w.norm_key[c], engram_eps, .float32));
-                const kq = try o.own(try hy4_norm.rowsTimes(o.s, hc, null, k, w.norm_query[c], engram_eps, .float32));
-                dsums[c] = try o.reduce(kq, -1, false, true);
-            }
         }
     }
     if (stacked != null) try engramDecodeSums(o, sums[0 .. 1 + dsums.len]);

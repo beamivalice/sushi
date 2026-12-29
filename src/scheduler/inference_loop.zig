@@ -25,6 +25,7 @@ const model_registry_mod = @import("../model_registry.zig");
 const prefill_driver = @import("prefill_driver.zig");
 const prefill_job = @import("../prefill_job.zig");
 const prefix_cache_admin = @import("../prefix_cache_ops.zig");
+const queue_ops = @import("queue_ops.zig");
 const sched_policy = @import("../sched_policy.zig");
 const runtime_state = @import("../runtime_state.zig");
 const sleep_inhibit = @import("../sleep_inhibit.zig");
@@ -1188,6 +1189,14 @@ fn packedGroupWorthFormingFor(slots: []const *Slot, lead: *const LoadedModel) bo
 /// to every member job without threading `LoopState` through the settled-unit path.
 pub const PackedRecruitCtx = @import("state.zig").PackedRecruitCtx;
 
+fn slotInPackedGroup(slot: *const Slot, group_raw: *const anyopaque) bool {
+    const group: *const prefill_job.PackedGroup = @ptrCast(@alignCast(group_raw));
+    if (slot.prefillDriver()) |sp| {
+        if (sp.activeJob()) |job| return group.member(job);
+    }
+    return false;
+}
+
 /// Runs the next queued member's prefill unit so its `PrefillJob.step` arrives at the group (which then holds its
 /// spans) before the joint forwards run. One unit exactly — the member's own chunk step arrives and reads its span.
 fn packedRecruit(ctx_raw: *anyopaque) void {
@@ -1200,25 +1209,17 @@ fn packedRecruit(ctx_raw: *anyopaque) void {
         const next: ?*Slot = blk: {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
-            for (sch.prefilling.items) |slot| {
-                if (slot.model != ctx.lead) continue;
-                if (!sched.packedPrefillEligible(slot)) continue;
-                const est_tok = slot.full_prompt.len -| slot.cached_tokens;
-                if (group.max_tokens > 0 and group.n > 0 and group.chunk_tokens + est_tok > group.max_tokens) continue;
-                var seen = false;
-                for (loop.packed_visited[0..loop.packed_visited_n]) |v| {
-                    if (v == slot) {
-                        seen = true;
-                        break;
-                    }
-                }
-                if (seen) continue;
-                if (slot.prefillDriver()) |sp| {
-                    if (sp.activeJob()) |job| if (group.member(job)) continue;
-                }
-                break :blk slot;
-            }
-            break :blk null;
+            break :blk queue_ops.pickPackedRecruitSlot(
+                sch.prefilling.items,
+                ctx.lead,
+                loop.packed_visited[0..loop.packed_visited_n],
+                group.n,
+                group.chunk_tokens,
+                group.max_tokens,
+                sched.packedPrefillTokens,
+                slotInPackedGroup,
+                group,
+            );
         };
         const slot = next orelse return;
         loop.packed_visited[loop.packed_visited_n] = slot;
