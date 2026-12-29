@@ -1886,7 +1886,7 @@ test "MediaEncode.begin returns initialized handle by value and end releases cle
     };
     const images = [_]chat_mod.ImageData{.{ .pixels = "\x01", .width = 1, .height = 1 }};
     const blocks = [_]vision_queue.MediaBlock{.{ .kind = .image, .rows = 1 }};
-    const dm: vision_queue.DeferredMedia = .{
+    var dm: vision_queue.DeferredMedia = .{
         .allocator = allocator,
         .images = &images,
         .videos = &.{},

@@ -61,8 +61,13 @@ const product =
     \\for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
     \\const int col = (tid & 7) * 4;
     \\const auto first = x + h * xs[0] + m0 * xs[1];
+    \\#ifdef HY4_ABSORB_X_BF16
+    \\const bool aligned_vec = xs[2] == 1 && (xs[1] & 3) == 0 &&
+    \\    (reinterpret_cast<size_t>(first) & 7u) == 0;
+    \\#else
     \\const bool aligned_vec = xs[2] == 1 && (xs[1] & 3) == 0 &&
     \\    (reinterpret_cast<size_t>(first) & 15u) == 0;
+    \\#endif
     \\const bool full_vectors = m0 + M <= R && aligned_vec;
     \\const int row_step = nsg * 4;
     \\for (int k = 0; k < K; k += BK) {
@@ -73,25 +78,49 @@ const product =
     \\      #pragma clang loop unroll(full)
     \\      for (int j = 0; j < M / 16; ++j) {
     \\        const int r = (tid >> 3) + j * 16;
+    \\#ifdef HY4_ABSORB_X_BF16
+    \\        *(threadgroup B4*)(stage + r * BK + col) = *(const device B4*)(first + r * xs[1] + k + col);
+    \\#else
     \\        const float4 a = *(const device float4*)(first + r * xs[1] + k + col);
     \\        *(threadgroup B4*)(stage + r * BK + col) = B4(a);
+    \\#endif
     \\      }
     \\    } else {
     \\      #pragma clang loop unroll(full)
     \\      for (int j = 0; j < M / 8; ++j) {
     \\        const int r = (tid >> 3) + j * 8;
+    \\#ifdef HY4_ABSORB_X_BF16
+    \\        *(threadgroup B4*)(stage + r * BK + col) = *(const device B4*)(first + r * xs[1] + k + col);
+    \\#else
     \\        const float4 a = *(const device float4*)(first + r * xs[1] + k + col);
     \\        *(threadgroup B4*)(stage + r * BK + col) = B4(a);
+    \\#endif
     \\      }
     \\    }
     \\  } else if (aligned_vec) {
     \\    for (int r = tid >> 3; r < M; r += row_step) {
+    \\#ifdef HY4_ABSORB_X_BF16
+    \\      B4 a = B4(B(0.f));
+    \\      if (m0 + r < R) a = *(const device B4*)(first + r * xs[1] + k + col);
+    \\      *(threadgroup B4*)(stage + r * BK + col) = a;
+    \\#else
     \\      float4 a(0.f);
     \\      if (m0 + r < R) a = *(const device float4*)(first + r * xs[1] + k + col);
     \\      *(threadgroup B4*)(stage + r * BK + col) = B4(a);
+    \\#endif
     \\    }
     \\  } else {
     \\    for (int r = tid >> 3; r < M; r += row_step) {
+    \\#ifdef HY4_ABSORB_X_BF16
+    \\      B4 a = B4(B(0.f));
+    \\      if (m0 + r < R) {
+    \\        const auto p = first + r * xs[1] + (k + col) * xs[2];
+    \\        if (xs[2] == 1 && (reinterpret_cast<size_t>(p) & 7u) == 0)
+    \\          a = *(const device B4*)p;
+    \\        else a = B4(p[0], p[xs[2]], p[2 * xs[2]], p[3 * xs[2]]);
+    \\      }
+    \\      *(threadgroup B4*)(stage + r * BK + col) = a;
+    \\#else
     \\      float4 a(0.f);
     \\      if (m0 + r < R) {
     \\        const auto p = first + r * xs[1] + (k + col) * xs[2];
@@ -100,6 +129,7 @@ const product =
     \\        else a = float4(p[0], p[xs[2]], p[2 * xs[2]], p[3 * xs[2]]);
     \\      }
     \\      *(threadgroup B4*)(stage + r * BK + col) = B4(a);
+    \\#endif
     \\    }
     \\  }
     \\  auto weights = metal::tensor(w + (transpose_w ? k : k * LAT),
@@ -128,6 +158,24 @@ const plain =
     \\      for (int r = (tid & 31) >> 3; r < M && m0 + r < R; r += 4) {
     \\        *(device float4*)(y + size_t(r) * stride + col4) = *(threadgroup float4*)(scratch + r * 32 + col4);
     \\      }
+    \\    }
+    \\  }
+    \\}
+;
+
+const plain_bf16 =
+    \\const int stride = row_major ? heads * N : N;
+    \\auto y = out + size_t(h) * (row_major ? 1 : R) * N + size_t(m0) * stride + n;
+    \\const int col4 = (tid & 7) * 4;
+    \\auto scratch = reinterpret_cast<threadgroup float*>(panel);
+    \\for (int p = 0; p < nsg; ++p) {
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (sg == p) {
+    \\    auto tile = metal::tensor(scratch, metal::extents<int, 32, M>{});
+    \\    acc.store(tile);
+    \\    simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    for (int r = (tid & 31) >> 3; r < M && m0 + r < R; r += 4) {
+    \\      *(device B4*)(y + size_t(r) * stride + col4) = B4(*(threadgroup float4*)(scratch + r * 32 + col4));
     \\    }
     \\  }
     \\}
@@ -220,6 +268,9 @@ fn tiled(comptime rows: usize, comptime width: []const u8) []const u8 {
 const small = tiled(tile_rows, "2 * BK");
 const retire = "threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n";
 pub const q: [:0]const u8 = query ++ small ++ plain;
+pub const q_bf16: [:0]const u8 = query ++ small ++ plain_bf16;
 pub const v: [:0]const u8 = value ++ small ++ plain;
 pub const gated: [:0]const u8 = value ++ tiled(gated_rows, "BN") ++ retire ++ gated_store;
+pub const gated_bf16: [:0]const u8 = "#define HY4_ABSORB_X_BF16 1\n" ++ gated ++ "\n#undef HY4_ABSORB_X_BF16\n";
 pub const prepared: [:0]const u8 = value ++ small ++ retire ++ prepare_two_pass;
+pub const prepared_bf16: [:0]const u8 = "#define HY4_ABSORB_X_BF16 1\n" ++ prepared ++ "\n#undef HY4_ABSORB_X_BF16\n";

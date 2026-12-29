@@ -454,9 +454,13 @@ const PrefillBridge = struct {
         Scheduler_publishDiskStats(@ptrCast(@alignCast(sch_raw)));
     }
     fn skippedMediaAll(deferred_raw: *anyopaque, consumed: usize) ?usize {
-        const d: *const vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
+        const d: *vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
         const skip = vision_queue.skippedMedia(d.blocks, consumed);
-        return if (skip.blocks >= d.blocks.len) skip.rows else null;
+        if (skip.blocks >= d.blocks.len) {
+            d.releaseDecoded();
+            return skip.rows;
+        }
+        return null;
     }
     fn freeVisionArray(ve: mlx.mlx_array) void {
         vision_queue.freeVisionArray(ve);
@@ -471,7 +475,7 @@ const PrefillBridge = struct {
     ) anyerror!void {
         const m: *vision_queue.MediaEncode = @ptrCast(@alignCast(media));
         const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
-        const d: *const vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
+        const d: *vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
         m.* = try vision_queue.MediaEncode.begin(sch, model, d, consumed, .{ .cancel = cancel });
     }
     fn admitStaticLedger(sch_raw: *SchedOpaque, slot_raw: *SlotOpaque) anyerror!void {

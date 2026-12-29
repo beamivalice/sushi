@@ -206,9 +206,46 @@ pub const KeyWindowGate = struct {
     }
 };
 
+/// Process-wide ceiling on decoded image pixel bytes retained between `keyMedia` and `MediaEncode`.
+/// Never blocks: when full, callers skip retaining and fall back to decoding on the inference thread.
+pub const RetainedDecodedBudget = struct {
+    bytes: std.atomic.Value(u64) = .init(0),
+    max_bytes: std.atomic.Value(u64) = .init(decode_window_max_bytes),
+
+    pub fn hasRoom(self: *const RetainedDecodedBudget) bool {
+        return self.bytes.load(.monotonic) < self.max_bytes.load(.monotonic);
+    }
+
+    pub fn tryAcquire(self: *RetainedDecodedBudget, n: u64) bool {
+        if (n == 0) return true;
+        const limit = self.max_bytes.load(.monotonic);
+        var cur = self.bytes.load(.monotonic);
+        while (true) {
+            const next = std.math.add(u64, cur, n) catch return false;
+            if (next > limit) return false;
+            if (self.bytes.cmpxchgWeak(cur, next, .acq_rel, .monotonic)) |actual| {
+                cur = actual;
+            } else {
+                return true;
+            }
+        }
+    }
+
+    pub fn release(self: *RetainedDecodedBudget, n: u64) void {
+        if (n == 0) return;
+        const prev = self.bytes.fetchSub(n, .release);
+        std.debug.assert(prev >= n);
+    }
+
+    pub fn used(self: *const RetainedDecodedBudget) u64 {
+        return self.bytes.load(.acquire);
+    }
+};
+
 pub const SharedState = struct {
     media_decode_gate: DecodeGate = .{},
     key_window_gate: KeyWindowGate = .{},
+    retained_decoded_budget: RetainedDecodedBudget = .{},
 };
 
 pub const state_cell = shared_cell.SharedOwned(.media, SharedState, "request_media_state", .{});

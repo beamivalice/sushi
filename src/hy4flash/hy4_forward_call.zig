@@ -92,6 +92,7 @@ pub const Sigs = struct {
     pub const fwdSwigluLocalBf16 = fn (*Ops, Arr, types.Swiglu) anyerror!Arr;
     pub const fwdTokenKeys = fn (*Ops, Arr, types.Indexer, types.IndexerGeometry) anyerror!Arr;
     pub const fwdTokenKeysAndHeadWeights = fn (*Ops, Arr, types.Indexer, types.IndexerGeometry) anyerror!types.TokenKeysAndHw;
+    pub const fwdWarmRangeBf16 = fn (api.Stream, Arr, Arr, types.AttnGeometry, api.Dtype, api.Dtype, ?Arr) anyerror!void;
 
     // hy4_stq
     pub const stqApplyPreparedStored = fn (*Ops, Arr, types.Bank) anyerror!Arr;
@@ -436,6 +437,9 @@ pub const fwd = struct {
     }
     pub fn tokenKeysAndHeadWeights(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) anyerror!TokenKeysAndHw {
         return call("fwdTokenKeysAndHeadWeights", .{ o, x, w, g });
+    }
+    pub fn warmRangeBf16(s: api.Stream, kv_b: Arr, sinks: Arr, g: AttnGeometry, gate_dt: api.Dtype, o_in_dt: api.Dtype, suh: ?Arr) anyerror!void {
+        return call("fwdWarmRangeBf16", .{ s, kv_b, sinks, g, gate_dt, o_in_dt, suh });
     }
 };
 

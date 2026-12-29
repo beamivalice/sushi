@@ -186,7 +186,8 @@ pub fn wideSgGatedApplies(s: api.Stream, u_lat: Arr, kv_b: Arr, g: Geometry, gat
     const gs = api.getShape(gate);
     const gd = api.dtype(gate);
     if (us.len != 3 or us[0] != g.heads or us[2] != g.latent or !wideSgApplies(s, kv_b, g, us[1])) return false;
-    if (api.dtype(u_lat) != .float32) return false;
+    const ud = api.dtype(u_lat);
+    if (ud != .float32 and !(ud == .bfloat16 and useNax(g, us[1]))) return false;
     if (gs.len != 2 or gs[0] != us[1] or gs[1] != g.heads * g.v or (gd != .bfloat16 and gd != .float32)) return false;
     if (dst) |d| {
         if (!api.isStream(s)) return false;
@@ -214,7 +215,8 @@ pub fn wideSgPreparedIntoApplies(s: api.Stream, u_lat: Arr, kv_b: Arr, g: Geomet
         .mode = .wide_sg,
         .prepared_into = true,
     })) return false;
-    if (api.dtype(u_lat) != .float32) return false;
+    const ud = api.dtype(u_lat);
+    if (ud != .float32 and !(ud == .bfloat16 and useNax(g, us[1]))) return false;
     if (gs.len != 2 or gs[0] != us[1] or gs[1] != g.heads * g.v or (gd != .bfloat16 and gd != .float32)) return false;
     const ds = api.getShape(dst);
     return ds.len == 2 and ds[1] == gs[1] and api.dtype(dst) == .float16 and
@@ -253,8 +255,15 @@ fn naxAvailable(g: Geometry) bool {
         }) and nax_gate.verifyQmmNaxAvailable();
 }
 
+pub fn useWideNax(g: Geometry, rows: c_int) bool {
+    return useNax(g, rows);
+}
+
 var nax_kernels: [4]?api.Kernel = @splat(null);
-const SgKey = struct { nax: bool, kind: SgKind, g: Geometry, rows: c_int, dst_rows: c_int = 0, out_dt: c_int = 0, row_major: bool = false };
+var nax_bf16_q_kernel: ?api.Kernel = null;
+var nax_bf16_gated_kernel: ?api.Kernel = null;
+var nax_bf16_prepared_kernel: ?api.Kernel = null;
+const SgKey = struct { nax: bool, kind: SgKind, g: Geometry, rows: c_int, dst_rows: c_int = 0, out_dt: c_int = 0, row_major: bool = false, q_bf16: bool = false };
 var sg_cfgs: kcfg.Cache(SgKey) = .{};
 
 fn wideKernel(comptime kind: SgKind, nax: bool) !api.Kernel {
@@ -293,7 +302,7 @@ fn buildSg(k: SgKey) !kcfg.Config {
     const g = k.g;
     switch (k.kind) {
         .q => {
-            try cfg.addOutput(if (k.row_major) &.{ k.rows, g.heads, g.latent } else &.{ g.heads, k.rows, g.latent }, .float32);
+            try cfg.addOutput(if (k.row_major) &.{ k.rows, g.heads, g.latent } else &.{ g.heads, k.rows, g.latent }, if (k.q_bf16) .bfloat16 else .float32);
             cfg.grid = .{ @divExact(g.latent, 64) * 128, @divTrunc(k.rows + 63, 64), g.heads };
             cfg.group = .{ 128, 1, 1 };
             try cfg.addTemplate("ROWS", .{ .int = g.nope + g.v });
@@ -349,6 +358,15 @@ pub fn queryLatentWideSg(_: api.Stream, q_nope: Arr, kv_b: Arr, g: Geometry) !Ar
     return launchQuery(q_nope, kv_b, g, useNax(g, rows), false);
 }
 
+/// Same as `queryLatentWideSg`, writing BF16 directly on NAX for `single_pass` attention handoff (bit-exact).
+pub fn queryLatentWideSgBf16(_: api.Stream, q_nope: Arr, kv_b: Arr, g: Geometry) !Arr {
+    const rows: c_int = api.getShape(q_nope)[1];
+    if (!useNax(g, rows)) return error.InvalidShape;
+    const k = try getKernel(&nax_bf16_q_kernel, "sushi_hy4_absorb_q_nax_bf16", &.{ "kvb", "q" }, nax_msl.q_bf16, nax_msl.header, false);
+    const cfg = try sg_cfgs.get(.{ .nax = true, .kind = .q, .g = g, .rows = rows, .q_bf16 = true }, buildSg);
+    return api.launch1(k, &.{ kv_b, q_nope }, cfg);
+}
+
 fn launchQuery(q_nope: Arr, kv_b: Arr, g: Geometry, nax: bool, row_major: bool) !Arr {
     const rows = api.getShape(q_nope)[1];
     const k = try wideKernel(.q, nax);
@@ -373,7 +391,12 @@ pub fn valueOutWideSgGated(_: api.Stream, u_lat: Arr, kv_b: Arr, g: Geometry, ga
 
 fn launchGated(u_lat: Arr, kv_b: Arr, g: Geometry, gate: Arr, nax: bool) !Arr {
     const rows = api.getShape(u_lat)[1];
-    const k = try wideKernel(.v_gated, nax);
+    const is_bf16 = api.dtype(u_lat) == .bfloat16;
+    if (is_bf16 and !nax) return error.InvalidShape;
+    const k = if (is_bf16)
+        try getKernel(&nax_bf16_gated_kernel, "sushi_hy4_absorb_v_nax_gated_bf16", &.{ "kvb", "u", "gate", "row0" }, nax_msl.gated_bf16, nax_msl.gated_header, false)
+    else
+        try wideKernel(.v_gated, nax);
     const cfg = try sg_cfgs.get(.{ .nax = nax, .kind = .v_gated, .g = g, .rows = rows, .dst_rows = rows, .out_dt = @backingInt(api.Dtype.float32) }, buildSg);
     const rv = [_]i32{0};
     const row0 = try api.newData(&rv, &.{1}, .int32);
@@ -386,7 +409,12 @@ pub fn valueOutWideSgGatedInto(_: api.Stream, u_lat: Arr, kv_b: Arr, g: Geometry
     const rows: c_int = api.getShape(u_lat)[1];
     const ds = api.getShape(dst);
     const nax = useNax(g, rows);
-    const k = try wideKernel(.v_gated, nax);
+    const is_bf16 = api.dtype(u_lat) == .bfloat16;
+    if (is_bf16 and !nax) return error.InvalidShape;
+    const k = if (is_bf16)
+        try getKernel(&nax_bf16_gated_kernel, "sushi_hy4_absorb_v_nax_gated_bf16", &.{ "kvb", "u", "gate", "row0" }, nax_msl.gated_bf16, nax_msl.gated_header, false)
+    else
+        try wideKernel(.v_gated, nax);
     const cfg = try sg_cfgs.get(.{ .nax = nax, .kind = .v_gated, .g = g, .rows = rows, .dst_rows = ds[0], .out_dt = @backingInt(api.dtype(dst)) }, buildSg);
     const rv = [_]i32{r0};
     const row0 = try api.newData(&rv, &.{1}, .int32);
@@ -399,7 +427,12 @@ pub fn valueOutWideSgPreparedInto(_: api.Stream, u_lat: Arr, kv_b: Arr, g: Geome
     const rows: c_int = api.getShape(u_lat)[1];
     const ds = api.getShape(dst);
     const nax = useNax(g, rows);
-    const k = try wideKernel(.v_prepared_into, nax);
+    const is_bf16 = api.dtype(u_lat) == .bfloat16;
+    if (is_bf16 and !nax) return error.InvalidShape;
+    const k = if (is_bf16)
+        try getKernel(&nax_bf16_prepared_kernel, "sushi_hy4_absorb_v_nax_prepared_into_bf16", &.{ "kvb", "u", "gate", "suh", "row0" }, nax_msl.prepared_bf16, nax_msl.gated_header, false)
+    else
+        try wideKernel(.v_prepared_into, nax);
     const cfg = try sg_cfgs.get(.{ .nax = nax, .kind = .v_prepared_into, .g = g, .rows = rows, .dst_rows = ds[0] }, buildSg);
     const rv = [_]i32{r0};
     const row0 = try api.newData(&rv, &.{1}, .int32);
@@ -410,6 +443,7 @@ pub fn valueOutWideSgPreparedInto(_: api.Stream, u_lat: Arr, kv_b: Arr, g: Geome
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("../tensor_ops.zig").Ops;
 
 const rand_pool_len: usize = 16_381; // prime, coprime to all absorb/row dimensions
@@ -888,6 +922,16 @@ test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated
             try expectSameBytesNoEval(dst_got, dst_want);
             try expectSameBytesNoEval(prep_got, prep_want);
 
+            // With NAX off (`nax_absorb_on == false`), BF16 `u_lat` must be refused by applies and launchers.
+            const bf_u_off = try oi.cast(u_f32, .bfloat16);
+            try testing.expect(!wideSgGatedApplies(es, bf_u_off, kv_b, g, gate_bf, null));
+            try testing.expect(!wideSgGatedApplies(es, bf_u_off, kv_b, g, gate_bf, dst_got));
+            try testing.expect(!wideSgPreparedIntoApplies(es, bf_u_off, kv_b, g, gate_bf, suh_f16, prep_got));
+            try expectError(error.InvalidShape, queryLatentWideSgBf16(es, q_slice, kv_b, g));
+            try expectError(error.InvalidShape, valueOutWideSgGated(es, bf_u_off, kv_b, g, gate_bf));
+            try expectError(error.InvalidShape, valueOutWideSgGatedInto(es, bf_u_off, kv_b, g, gate_bf, dst_got, r0));
+            try expectError(error.InvalidShape, valueOutWideSgPreparedInto(es, bf_u_off, kv_b, g, gate_bf, suh_f16, prep_got, r0));
+
             if ((t == 16 or t == 61 or t == 128) and nax_gate.verifyQmmNaxAvailable()) {
                 nax_absorb_on = true;
                 defer nax_absorb_on = false;
@@ -903,6 +947,22 @@ test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated
                 try chain.gatedPreparedInto(es, v, gate_bf, suh_f16, prep_want, r0);
                 try valueOutWideSgPreparedInto(es, u_f32, kv_b, g, gate_bf, suh_f16, prep_got, r0);
                 try api.evalAll(&.{ nax_q, v, nax_vg, ref_vg, dst_got, dst_want, prep_got, prep_want });
+                const compact_q = try oi.own(try queryLatentWideSgBf16(es, q_slice, kv_b, g));
+                const rounded_q = try oi.cast(nax_q, .bfloat16);
+                const compact_u = try oi.cast(u_f32, .bfloat16);
+                try testing.expect(wideSgGatedApplies(es, compact_u, kv_b, g, gate, null));
+                const compact_v = try oi.own(try valueOutWideSgGated(es, compact_u, kv_b, g, gate));
+                const dst_compact = try oi.own(try api.zeros(&.{ total_rows, hv }, .bfloat16));
+                try testing.expect(wideSgGatedApplies(es, compact_u, kv_b, g, gate_bf, dst_compact));
+                try valueOutWideSgGatedInto(es, compact_u, kv_b, g, gate_bf, dst_compact, r0);
+                const prep_compact = try oi.own(try api.zeros(&.{ total_rows, hv }, .float16));
+                try testing.expect(wideSgPreparedIntoApplies(es, compact_u, kv_b, g, gate_bf, suh_f16, prep_compact));
+                try valueOutWideSgPreparedInto(es, compact_u, kv_b, g, gate_bf, suh_f16, prep_compact, r0);
+                try api.evalAll(&.{ compact_q, rounded_q, compact_v, dst_compact, prep_compact });
+                try testing.expectEqualSlices(u16, try api.data(u16, rounded_q), try api.data(u16, compact_q));
+                try expectSameBytesNoEval(compact_v, nax_vg);
+                try expectSameBytesNoEval(dst_compact, dst_got);
+                try expectSameBytesNoEval(prep_compact, prep_got);
                 const qb = try oi.cast(try oi.cast(try oi.slice(q_slice, 2, 0, g.nope), .bfloat16), .float32);
                 const ub = try oi.cast(try oi.cast(u_f32, .bfloat16), .float32);
                 try expectBf16Product(nax_q, try oi.binary(.mm, qb, w_k));

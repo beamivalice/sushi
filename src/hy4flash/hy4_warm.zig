@@ -738,7 +738,7 @@ noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
             const scales = try o_lat.zeros(&.{ 1, @intCast(self.config.kv_lora / kv.group_size) }, .float16);
             try api.eval(try o_lat.own(try @import("hy4_forward_call.zig").latent.range(self.s, codes, scales, kv.group_size)));
         }
-        const GatedKey = struct { h: c_int, nope: c_int, v: c_int, latent: c_int, o_in_dt: api.Dtype, gate_dt: api.Dtype, suh_dt: ?api.Dtype };
+        const GatedKey = struct { h: c_int, nope: c_int, v: c_int, latent: c_int, o_in_dt: api.Dtype, gate_dt: api.Dtype, suh_dt: ?api.Dtype, sink_dt: api.Dtype };
         const RingKey = struct { h: c_int, latent: c_int, rope: c_int, n: c_int, sparse: bool };
         var seen_gated: [16]GatedKey = undefined;
         var seen_gated_n: usize = 0;
@@ -781,7 +781,7 @@ noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
             const o_in_dt = fwd.linearInputDtype(layer.attn.o);
             const gate_dt: api.Dtype = if (layer.attn.gate.stq == null and api.dtype(layer.attn.gate.w) == .float32) .float32 else .bfloat16;
             const suh_dt: ?api.Dtype = if (layer.attn.o.stq) |bank| api.dtype(bank.suh) else null;
-            const gkey: GatedKey = .{ .h = h, .nope = layer.geometry.nope, .v = v, .latent = layer.geometry.latent, .o_in_dt = o_in_dt, .gate_dt = gate_dt, .suh_dt = suh_dt };
+            const gkey: GatedKey = .{ .h = h, .nope = layer.geometry.nope, .v = v, .latent = layer.geometry.latent, .o_in_dt = o_in_dt, .gate_dt = gate_dt, .suh_dt = suh_dt, .sink_dt = sink_dt };
             var gdup = false;
             for (seen_gated[0..seen_gated_n]) |sg| if (std.meta.eql(sg, gkey)) {
                 gdup = true;
@@ -838,6 +838,7 @@ noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
                         }
                     };
                 }
+                try fwd.warmRangeBf16(self.s, layer.attn.kv_b, layer.attn.sinks, layer.geometry, gate_dt, o_in_dt, if (layer.attn.o.stq) |bank| bank.suh else null);
             }
             const is_sparse = layer.indexer != null;
             const r_n: c_int = if (is_sparse) blk: {
