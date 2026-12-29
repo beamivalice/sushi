@@ -788,7 +788,8 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
     var has_deferred_pins = false;
     for (pending.items) |*p| {
         const nbytes: usize = @intCast(p.entry.nbytes);
-        const transient = isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_transforms);
+        const transient = isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_transforms) or
+            isRequantizedTowerSource(p.key, p.entry.wire_dtype, p.entry.shapeSlice());
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
         } else if (own and WeightArena.packsSize(nbytes) and !transient) {
@@ -995,6 +996,18 @@ fn isTransientLoadedTensor(key_str: []const u8, ndim: usize, dtype: mlx.mlx_dtyp
     if (archFusedStreamFoldsNorm(key_str)) return true;
     if (std.mem.endsWith(u8, key_str, "conv1d.weight") and ndim == 3) return true;
     return false;
+}
+
+/// A tower matrix the load requantizes and drops: packed into a shared slab, its bytes would stay held.
+pub fn isRequantizedTowerSource(key: []const u8, wire_dtype: safetensors.WireDtype, dims: []const u64) bool {
+    if (dims.len != 2 or dims[0] == 0 or dims[1] == 0 or @import("vision_common_types.zig").shared().vision_bf16) return false;
+    return towerQuantGroupAtLoad(key, wire_dtype == .bf16, dims) != null;
+}
+
+fn isRequantizedTowerHeaderEntry(key: []const u8, entry: *const safetensors.HeaderEntry) bool {
+    if (entry.shape.len != 2 or entry.shape[0] <= 0 or entry.shape[1] <= 0) return false;
+    const dims = [2]u64{ @intCast(entry.shape[0]), @intCast(entry.shape[1]) };
+    return isRequantizedTowerSource(key, entry.wire_dtype, &dims);
 }
 
 fn putLoadedWeight(allocator: std.mem.Allocator, weights: *Weights, key: []const u8, value: mlx.mlx_array) !void {
@@ -1892,7 +1905,8 @@ fn loadSafetensorsFileMode(
     var has_deferred_pins = false;
     for (pending.items) |*p| {
         const nbytes = p.entry.nbytes;
-        const transient = isTransientLoadedTensor(p.key, p.entry.shape.len, p.entry.dtype, fused_streaming);
+        const transient = isTransientLoadedTensor(p.key, p.entry.shape.len, p.entry.dtype, fused_streaming) or
+            isRequantizedTowerHeaderEntry(p.key, p.entry);
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
         } else if (own and WeightArena.packsSize(nbytes) and !transient) {
@@ -1964,6 +1978,61 @@ test "grouped switch sources bypass WeightArena even for small scales" {
     try t.expect(isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.g1.suh", 2, .float16, false));
     try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.trellis", 4, .uint16, false));
     try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.weight", 2, .uint32, false));
+}
+
+test "isRequantizedTowerSource matches bf16 tower matrices, guards degenerate shapes, and honors vision_bf16" {
+    const t = std.testing;
+    const vc = @import("vision_common_types.zig").shared();
+    const saved_vbf16 = vc.vision_bf16;
+    defer vc.vision_bf16 = saved_vbf16;
+    vc.vision_bf16 = false;
+
+    // Negative / degenerate guards hold regardless of which architectures are compiled in.
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .bf16, &.{ 192, 0 }));
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .bf16, &.{ 0, 64 }));
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.norm1.weight", .bf16, &.{64}));
+    try t.expect(!isRequantizedTowerSource("model.visual.patch_embed.proj.weight", .bf16, &.{ 1152, 2, 16, 16, 3 }));
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .f16, &.{ 192, 64 }));
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .f32, &.{ 192, 64 }));
+    try t.expect(!isRequantizedTowerSource("model.layers.0.self_attn.q_proj.weight", .bf16, &.{ 4096, 2560 }));
+
+    var bad_shape = [_]c_int{ 192, -64 };
+    const bad_hdr: safetensors.HeaderEntry = .{
+        .key = "model.visual.blocks.0.attn.qkv.weight",
+        .wire_dtype = .bf16,
+        .dtype = .bfloat16,
+        .shape = &bad_shape,
+        .offset = 0,
+        .nbytes = 0,
+    };
+    try t.expect(!isRequantizedTowerHeaderEntry(bad_hdr.key, &bad_hdr));
+
+    // Architecture-dependent positive cases (active whenever qwen4 is compiled in).
+    if (towerQuantGroupAtLoad("model.visual.blocks.0.attn.qkv.weight", true, &.{ 192, 64 }) == null) return;
+    try t.expect(isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .bf16, &.{ 192, 64 }));
+    try t.expect(isRequantizedTowerSource("vision_tower.blocks.26.attn.proj.weight", .bf16, &.{ 1152, 1152 }));
+    try t.expect(isRequantizedTowerSource("vision_tower.blocks.3.mlp.linear_fc1.weight", .bf16, &.{ 4304, 1152 }));
+    try t.expect(isRequantizedTowerSource("model.visual.merger.linear_fc1.weight", .bf16, &.{ 4608, 4608 }));
+    try t.expect(isRequantizedTowerSource("vision_tower.merger.linear_fc2.weight", .bf16, &.{ 2560, 4608 }));
+    // Non-64-divisible fc2 stays BF16.
+    try t.expect(!isRequantizedTowerSource("vision_tower.blocks.0.mlp.linear_fc2.weight", .bf16, &.{ 1152, 4304 }));
+
+    var ok_shape = [_]c_int{ 192, 64 };
+    const ok_hdr: safetensors.HeaderEntry = .{
+        .key = "model.visual.blocks.0.attn.qkv.weight",
+        .wire_dtype = .bf16,
+        .dtype = .bfloat16,
+        .shape = &ok_shape,
+        .offset = 0,
+        .nbytes = 24576,
+    };
+    try t.expect(isRequantizedTowerHeaderEntry(ok_hdr.key, &ok_hdr));
+
+    // Under --vision-bf16, tower matrices stay resident and must pack into WeightArena slabs.
+    vc.vision_bf16 = true;
+    try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .bf16, &.{ 192, 64 }));
+    try t.expect(!isRequantizedTowerSource("vision_tower.merger.linear_fc1.weight", .bf16, &.{ 4608, 4608 }));
+    try t.expect(!isRequantizedTowerHeaderEntry(ok_hdr.key, &ok_hdr));
 }
 
 test "WeightArena.allocateRegionsUnpinned skips mlock, tracks spans/owned_bytes, and restores baseline on release" {
