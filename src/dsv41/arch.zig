@@ -1003,6 +1003,7 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
     .disk_token_bytes = bill.diskTokenBytes,
     .engram_host_bytes = engramHostBytes,
     .ledger_terms = bill.ledgerTerms,
+    .ledger_terms_env = bill.ledgerTermsEnv,
     .ledger_wide_chunk_max = bill.ledgerWideChunkMax,
     .load_ships_head = load.shipsHead,
     .neutral_chunk_width = bill.neutralChunkWidth,

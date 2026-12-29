@@ -161,10 +161,17 @@ pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
 }
 
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
+    return checkpointCapEnv(config, chunk, null);
+}
+
+fn checkpointCapEnv(config: *const model_mod.ModelConfig, chunk: u64, tenv: ?ledger.TermsEnv) u64 {
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     if (stride == 0 or !bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config))) return 0;
-    return bills_server_state.shared().disk_writer_permit_bytes;
+    return if (tenv) |e|
+        e.disk_writer_permit_bytes orelse bills_server_state.shared().disk_writer_permit_bytes
+    else
+        bills_server_state.shared().disk_writer_permit_bytes;
 }
 
 fn heldRate(rate: u64) u64 {
@@ -204,7 +211,7 @@ fn ledgerTermsImpl(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         .per_token = rate,
         .fixed = stateBytes(c, kv_bits, 0) +| (if (thw) @as(u64, pool_class.page_bytes) else 0) +| floors +| rate *| spec_rows +| handover +| logitsBytesFor(c, @intCast(@import("hy4_plan.zig").joinedRows(config)), verify_rows),
         .points = pointsBytes(c, kv_bits, holds),
-        .copy_cap = checkpointCap(config, chunk),
+        .copy_cap = checkpointCapEnv(config, chunk, tenv),
     };
 }
 

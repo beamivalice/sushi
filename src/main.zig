@@ -83,6 +83,9 @@ fn runCli(init: std.process.Init) !void {
 pub fn initProcess(io: std.Io, uses_gpu: bool) void {
     metrics_history.process().markStarted(io, io_util.nowMs(io));
     if (std.c.getenv("HOME")) |home| pipeline_manifest.setRootFromHome(std.mem.span(home)) catch |e| log.warn("no pipeline manifest root: {s}\n", .{@errorName(e)});
+    // Stamp the RAM-scaled SSD writer permit once for every subcommand (including `kld` and `libsushi_engine.dylib`,
+    // which do not all pass through `cli_serve.initMetalAndLogBoot`).
+    @import("runtime_state.zig").shared().disk_writer_permit_bytes = @import("prefix_policy.zig").permitForRam(@import("status.zig").getTotalMemBytes());
 
     // Bound MLX's reclaimable buffer pool before anything can allocate. ONCE,
     // above every GPU subcommand branch — a per-serve-path call is how

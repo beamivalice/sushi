@@ -634,6 +634,15 @@ fn pooledBufferBytes(rows: u64, width: u64, element_bytes: u64) u64 {
 
 /// Request terms on the static ledger for DeepSeek-V4.1 (`bills.ledgerArch`).
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
+    return ledgerTermsImpl(config, kv_bits, chunk, null);
+}
+
+/// Pure `TermsEnv` variant of `ledgerTerms` (honors `TermsEnv.disk_writer_permit_bytes`).
+pub fn ledgerTermsEnv(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, tenv: ledger.TermsEnv) ?Terms {
+    return ledgerTermsImpl(config, kv_bits, chunk, tenv);
+}
+
+fn ledgerTermsImpl(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, tenv: ?ledger.TermsEnv) ?Terms {
     _ = kv_bits;
     const c = dsv41_config.ofPtr(config) orelse return null;
     const offloaded = offloadActive(config, c);
@@ -706,7 +715,12 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const ssd_first = bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
-    const copy_cap: u64 = if (stride == 0 or !ssd_first or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.shared().disk_writer_permit_bytes;
+    const copy_cap: u64 = if (stride == 0 or !ssd_first or bills_policy.diskBytesFor(config) == 0)
+        0
+    else if (tenv) |e|
+        e.disk_writer_permit_bytes orelse bills_server_state.shared().disk_writer_permit_bytes
+    else
+        bills_server_state.shared().disk_writer_permit_bytes;
     const active_tail: u64 = if (offloaded) @as(u64, g.offloaded_layers) * g.pinned_tail_slabs_per_layer * g.page_bytes else 0;
     return .{
         .per_token = (1 +| ram_cps) *| rate,
