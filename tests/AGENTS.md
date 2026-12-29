@@ -63,7 +63,7 @@
 | `knobs` | `--think medium`, both prefix caches off. |
 
 Mistral 5 (`mistral5`/`mistral_large5`, NemoChonk) has no shared-boot pass; it is
-covered by `tests/test_mistral5_prompt_tokens.sh` and its unit steps.
+covered by `tests/test_mistral5_prompt_tokens.sh` and its unit steps. Attach the edit test to a resident G17 Flash TP2 server with a RAM-only prefix cache, eight slots and an 8,192-row stride.
 
 ## Matrix
 
@@ -264,6 +264,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/qwen4/test_qwen_vision_parity.sh` | pack | Qwen3-VL vision encoder parity with the mlx-vlm reference. |
 | `tests/dsv41/test_g13_rehearsal.sh` | pack | DeepSeek engine tests as an M1–M4 GPU runs them (`SUSHI_METAL_GPU_ARCH`). |
 | `tests/dsv41/test_pair_major_refusal.py` | host | An older build refuses a pair-major pack by name. |
+| `tests/test_mistral5_edit_tail.py` | live:ram | Mistral 5 Flash TP2 restores the exact prompt endpoint and the preceding checkpoint after a short edit. |
 | `tests/test_mistral5_prompt_tokens.sh` | own mistral5 ×1 | `usage.prompt_tokens` over HTTP equals mistral_common's ids for the template cases (release pack or `MISTRAL5_TINY`). |
 
 ### Web UI (node; `needs=playwright` scripts skip without Chromium)

@@ -721,6 +721,7 @@ fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: b
             .checkpoint_max = pt.checkpoint_max,
             .entry_checkpoint_max = pt.entry_checkpoint_max,
             .lean_points = pt.lean_points,
+            .edit_tail = pt.edit_tail,
             .disk_checkpoint_cap = pt.disk_checkpoint_cap,
             .disk_layout_key = pt.disk_layout_key,
             .state = if (has_state) .{
@@ -748,6 +749,7 @@ fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: b
         .checkpoint_max = pt.checkpoint_max,
         .entry_checkpoint_max = pt.entry_checkpoint_max,
         .lean_points = pt.lean_points,
+        .edit_tail = pt.edit_tail,
         .disk_checkpoint_cap = pt.disk_checkpoint_cap,
         .set_disk_grown_spec = pt.set_disk_grown_spec,
         .disk_layout_key = pt.disk_layout_key,

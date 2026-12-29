@@ -222,6 +222,7 @@ pub const PrefixVTable = struct {
     checkpoint_max: ?*const fn (u32) u32 = null,
     entry_checkpoint_max: ?*const fn (u32) u32 = null,
     lean_points: ?*const fn ([]trunk_types.SSMCheckpoint) void = null,
+    edit_tail: ?*const fn (*const ModelConfig) usize = null,
     disk_checkpoint_cap: ?u32 = null,
     set_disk_grown_spec: ?*const fn (std.mem.Allocator, *const ModelConfig, *kv_disk_types.DiskTierOpaque) err_name.Result(void) = null,
     disk_layout_key: ?*const fn (std.mem.Allocator, *const ModelConfig, []const u8, *TrunkOpaque) err_name.Result(?[]u8) = null,

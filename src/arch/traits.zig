@@ -254,6 +254,8 @@ pub fn PrefixTraits(comptime StateT: type, comptime CacheStateT: type) type {
         /// Strips the growing rows off every checkpoint of an ascending list below its newest row holder,
         /// marking each `lean`: the list then holds those rows once.
         lean_points: ?*const fn ([]trunk_types.SSMCheckpoint) void = null,
+        /// Optional distance before the exact prompt point for an additional lean checkpoint.
+        edit_tail: ?*const fn (*const ModelConfig) usize = null,
         disk_checkpoint_cap: ?u32 = null,
         set_disk_grown_spec: ?*const fn (std.mem.Allocator, *const ModelConfig, *kv_disk_types.DiskTierOpaque) err_name.Result(void) = null,
         disk_layout_key: ?*const fn (std.mem.Allocator, *const ModelConfig, []const u8, *TrunkOpaque) err_name.Result(?[]u8) = null,

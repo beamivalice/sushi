@@ -83,6 +83,15 @@ pub fn aheadMinRows(
     return @min(ahead_end - end, eff_floor);
 }
 
+fn splitEditTail(pos: usize, end: usize, grid: usize, held: usize, retain: u32, tail: usize) ?usize {
+    // Only spend a spare slot. The final prompt and reply must fit without thinning any grid point.
+    if (tail == 0 or held == 0 or held > retain -| 3) return null;
+    // Pay for another forward only when replay would cover most of a stride.
+    const rows = end -| pos;
+    if (rows < @max(4096, grid - grid / 4) or rows <= tail) return null;
+    return end - tail;
+}
+
 /// Minimum eligible prompts for both scheduler recruitment and joint forwarding.
 pub const PACKED_GROUP_MIN_ROWS: usize = 2;
 /// The most packed rows that forward in one joint batch: bounded by `prefill_rows.GROUP_MAX_ROWS` (8) so Cooler's
@@ -905,6 +914,13 @@ pub const PrefillJob = struct {
                 macroChunkEnd(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, base_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
             macroChunkEnd(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, base_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
+        const edit_pos = if (end == self.loop_end and self.ssm_cp_offset == 0 and self.want_ssm_cp and self.cp_grid > 0 and !self.has_vision and
+            self.packed_row == null and cap == 0 and step_chunk == base_step and options.lean_points != null and
+            options.write_through_hook == null and prefix_arch.restorePointModel(xfm))
+            splitEditTail(self.pos, end, self.cp_grid, self.ssm_checkpoints.items.len, options.lean_checkpoint_max, prefix_arch.editTail(xfm))
+        else
+            null;
+        if (edit_pos) |p| end = p;
         const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
         if (is_macro_chunk) {
             const min_tail = macro_math.minTailRows(arch_cooler.macroPrefillWindow(xfm), exl3.kernels.DECODE_ROWS_MAX);
@@ -944,7 +960,7 @@ pub const PrefillJob = struct {
             // A narrower width can follow the owner's step-down or an adaptive interleave cap at this boundary.
             const floor: usize = if (self.adapt_chunked and options.width_priced) @min(self.cap_adapt, prefill_plan.PREFILL_CHUNK_FLOOR) else std.math.maxInt(usize);
             ctx.ahead_min_rows = aheadMinRows(options.skip_unread_tails, end, self.loop_end, ahead_end, floor, options.interleave_cap_floor);
-            ctx.holds_point = self.want_ssm_cp and self.cp_grid > 0 and (end + self.ssm_cp_offset) % self.cp_grid == 0;
+            ctx.holds_point = self.want_ssm_cp and self.cp_grid > 0 and (edit_pos != null or (end + self.ssm_cp_offset) % self.cp_grid == 0);
         }
         defer ctx.ahead_ids = &.{};
         defer ctx.prefill_rest = 0;
@@ -1133,12 +1149,12 @@ pub const PrefillJob = struct {
             }
         }
 
-        // Phase 1: snapshot SSM state at stride-aligned boundaries.
+        // Snapshot SSM state at the checkpoint grid and optional edit boundary.
         // We snapshot AFTER the eval above so the underlying buffers
         // are realized; the snapshot is just a refcount-share of the
         // already-resident state.
         const abs_end_for_cp2 = end + self.ssm_cp_offset;
-        if (self.want_ssm_cp and self.cp_grid > 0 and abs_end_for_cp2 % self.cp_grid == 0 and prefix_arch.restorableCheckpoint(self.arch_request, abs_end_for_cp2)) {
+        if (self.want_ssm_cp and self.cp_grid > 0 and (edit_pos != null or abs_end_for_cp2 % self.cp_grid == 0) and prefix_arch.restorableCheckpoint(self.arch_request, abs_end_for_cp2)) {
             // A packed suffix has already advanced the live state past this stride boundary.
             const packed_cp = if (self.packed_row) |row| row.takeCheckpoint(abs_end_for_cp2) else null;
             const cp = packed_cp orelse try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, abs_end_for_cp2, options.write_through_hook != null);
@@ -2164,4 +2180,32 @@ test "prefill_job: macroSpansPoints gates interior capture on grid alignment, st
     try testing.expect(!macroSpansPoints(true, 8192, 2048, false, true, 2048, 2048, 1000));
     try testing.expect(!macroSpansPoints(true, 8192, 2048, true, true, 2048, 3072, 0));
     try testing.expect(!macroSpansPoints(true, 8192, 2048, true, true, 2048, 2048, 1000));
+}
+
+test "prefill_job: skip a short final chunk before changing its forward" {
+    try testing.expectEqual(null, splitEditTail(8192, 10067, 8192, 1, 8, 64));
+    try testing.expectEqual(null, splitEditTail(8192, 14335, 8192, 1, 8, 64));
+    try testing.expectEqual(@as(?usize, 14272), splitEditTail(8192, 14336, 8192, 1, 8, 64));
+    try testing.expectEqual(null, splitEditTail(14272, 14336, 8192, 2, 8, 64));
+    try testing.expectEqual(null, splitEditTail(4096, 8191, 4096, 1, 8, 64));
+    try testing.expectEqual(null, splitEditTail(0, 8192, 8192, 0, 8, 64));
+    try testing.expectEqual(null, splitEditTail(8192, 16384, 8192, 1, 8, 0));
+    try testing.expectEqual(null, splitEditTail(8192, 16384, 8192, 1, 8, 8192));
+}
+
+test "prefill_job: never sacrifice an interior point for a suffix edit" {
+    for (0..9) |cap| {
+        for (1..9) |held| {
+            const pos = held * 8192;
+            const end = pos + 8128;
+            const point = splitEditTail(pos, end, 8192, held, @intCast(cap), 64);
+            try testing.expectEqual(if (held + 3 <= cap) @as(?usize, end - 64) else null, point);
+        }
+    }
+    try testing.expectEqual(null, splitEditTail(65536, 73084, 8192, 8, 8, 64));
+}
+
+test "prefill_job: do not split the cold tail of a saturated long document" {
+    try testing.expectEqual(null, splitEditTail(81920, 84236, 8192, 8, 8, 64));
+    try testing.expectEqual(@as(?usize, 24452), splitEditTail(16384, 24516, 8192, 2, 8, 64));
 }

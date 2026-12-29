@@ -713,6 +713,7 @@ pub const prefix_traits = traits.make(PrefixTypes, .{
     .bind_rows = prefix.bindRows,
     .entry_checkpoint_max = prefix.entryCheckpointMax,
     .lean_points = prefix.leanPoints,
+    .edit_tail = prefix.editTail,
     .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
     .set_disk_grown_spec = prefix.setDiskGrownSpec,
     .capture_request = prefix.captureRequest,

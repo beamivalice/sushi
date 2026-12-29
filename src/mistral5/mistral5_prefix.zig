@@ -20,6 +20,18 @@ pub const State = *native.Request;
 pub fn checkpointsRequired(_: *const @import("../model.zig").ModelConfig) bool {
     return true;
 }
+
+fn editTailFor(config: *const @import("../model.zig").ModelConfig, world: u32, g17: bool) usize {
+    if (!g17 or world != 2 or !config.expert_resident or config.kv_offload_active or
+        !types.isFlashConfig(config) or types.codecOf(config) != .mxfp4_ragged) return 0;
+    return 64;
+}
+
+pub fn editTail(config: *const @import("../model.zig").ModelConfig) usize {
+    if (!tp.on()) return 0;
+    return editTailFor(config, tp.effSize(), @import("sushi_device").current().has(.matrix_g17));
+}
+
 pub const checkpoint_stride: usize = 4096;
 
 pub fn requestCheckpointStride() usize {
@@ -1860,4 +1872,24 @@ test "mistral5 prefix: cbias3 diskLayoutKey isolates off, raw, presets, and auto
 
     try t.expect(!std.mem.eql(u8, k_vlow, k_auto));
     try t.expect(!std.mem.eql(u8, k_auto, k_raw));
+}
+
+test "mistral5 prefix: suffix checkpoint requires resident Flash MXFP4 on G17 TP2" {
+    const expectEqual = std.testing.expectEqual;
+    var c: @import("../model.zig").ModelConfig = .{ .expert_resident = true, .hidden_size = 5632, .expert_layout = .mxfp4_w12_ragged };
+    try expectEqual(64, editTailFor(&c, 2, true));
+    try expectEqual(0, editTailFor(&c, 1, true));
+    try expectEqual(0, editTailFor(&c, 4, true));
+    try expectEqual(0, editTailFor(&c, 2, false));
+    c.kv_offload_active = true;
+    try expectEqual(0, editTailFor(&c, 2, true));
+    c.kv_offload_active = false;
+    c.expert_layout = .pair1_w12;
+    try expectEqual(0, editTailFor(&c, 2, true));
+    c.expert_layout = .mxfp4_w12_ragged;
+    c.expert_resident = false;
+    try expectEqual(0, editTailFor(&c, 2, true));
+    c.expert_resident = true;
+    c.hidden_size = 3072;
+    try expectEqual(0, editTailFor(&c, 2, true));
 }

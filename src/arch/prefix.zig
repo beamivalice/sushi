@@ -189,6 +189,12 @@ pub fn leanPoints(config: *const model.ModelConfig) ?LeanPoints {
     return vt.prefix.lean_points;
 }
 
+/// How many suffix tokens a RAM-only entry should replay after a short edit, or zero to disable.
+pub fn editTail(xfm: *trunk.Trunk) usize {
+    const tail = vtable.get(xfm.arch).prefix.edit_tail orelse return 0;
+    return tail(&xfm.config);
+}
+
 /// The most restore points one SSD entry keeps, when the arch states a cap.
 pub fn diskCheckpointCap(config: *const model.ModelConfig) ?u32 {
     const tag = meta.ofModelType(config.model_type) orelse return null;
