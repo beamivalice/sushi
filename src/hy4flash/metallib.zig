@@ -391,6 +391,7 @@ fn absorbNaxBf16In(comptime sg: KernelSpec, comptime name: []const u8, comptime 
     const Holder = struct {
         const ins = blk: {
             var arr = sg.inputs[0..sg.inputs.len].*;
+            if (!std.mem.eql(u8, arr[1].name, "u")) @compileError("absorbNaxBf16In expects input[1] to be 'u'");
             arr[1] = .{ .name = "u", .ty = .{ .fixed = .bfloat16 } };
             break :blk arr;
         };
@@ -550,11 +551,11 @@ const base_specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }},
         .params = &.{
-            .{ .name = "L", .kind = .fc_int },
-            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "L", .kind = .fc_int, .ints = &.{512} },
+            .{ .name = "R", .kind = .fc_int, .ints = &.{64} },
             .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
             .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
-            .{ .name = "NSG", .kind = .ct_int, .ints = &.{ 2, 3, 5, 9 } },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{9} },
             .{ .name = "BQ", .kind = .ct_int, .ints = &.{2} },
             .{ .name = "TSINK", .kind = .io_dtype, .dtypes = f32_bf16 },
         },

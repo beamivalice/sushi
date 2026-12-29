@@ -11,7 +11,7 @@ const exl3_i8 = @import("sushi_trellis_sources").kernels_source_i8;
 
 // ── hy4_attn.zig ──
 pub const attn = struct {
-    pub const range_bf16_source: [:0]const u8 = "#define HY4_ATTN_BF16 1\n" ++ range_source;
+    pub const range_bf16_source: [:0]const u8 = "#define HY4_ATTN_BF16 1\n" ++ range_source ++ "\n#undef HY4_ATTN_BF16\n";
     const head: [:0]const u8 =
         \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
         \\const ushort lane = thread_index_in_simdgroup;
@@ -32,6 +32,7 @@ pub const attn = struct {
         \\// as_type can compile to a numeric conversion before the half4 load.
         \\alignas(8) threadgroup half pf[HB * KT];
         \\alignas(8) threadgroup bfloat16_t ph[BQ > 1 ? 1 : HB * KT], pl[BQ > 1 ? 1 : HB * KT];
+        \\(void)ph; (void)pl;
         \\threadgroup float cr[HB], rl[BQ][HB];
         \\const int hh = int(tid) >> 4, sub = int(tid) & 15;
         \\const bool soft = int(tid) < HB * 16;
@@ -46,6 +47,7 @@ pub const attn = struct {
         \\const size_t qs0 = size_t(strides[0]), qs1 = size_t(strides[1]), qs2 = size_t(strides[2]);
         \\float m[BQ], lsum[BQ], accum[BQ][32];
         \\bfloat16_t qh[BQ][QS][16], qm[QS][16], qo[QS][16];
+        \\(void)qm; (void)qo;
         \\#pragma clang loop unroll(full)
         \\for (int qi = 0; qi < BQ; ++qi) {
         \\  m[qi] = sink_fin ? sink_val : -INFINITY;
@@ -71,11 +73,13 @@ pub const attn = struct {
         \\      }
         \\      const bfloat16_t hi = bfloat16_t(v);
         \\      qh[qi][ks][i] = hi;
-        \\      if (!single_pass) {
-        \\        const float r1 = v - float(hi);
-        \\        const bfloat16_t md = bfloat16_t(r1);
-        \\        qm[ks][i] = md;
-        \\        qo[ks][i] = bfloat16_t(r1 - float(md));
+        \\      if constexpr (BQ == 1) {
+        \\        if (!single_pass) {
+        \\          const float r1 = v - float(hi);
+        \\          const bfloat16_t md = bfloat16_t(r1);
+        \\          qm[ks][i] = md;
+        \\          qo[ks][i] = bfloat16_t(r1 - float(md));
+        \\        }
         \\      }
         \\    }
         \\}
@@ -158,9 +162,11 @@ pub const attn = struct {
         \\    for (int i = 0; i < 8; ++i) s[i] = 0.0f;
         \\    #pragma clang loop unroll(full)
         \\    for (int ks = 0; ks < QS; ++ks) {
-        \\      if (!single_pass) {
-        \\        hy4_nax_mma<16, 32>(s, kf[kt][ks], qo[ks]);
-        \\        hy4_nax_mma<16, 32>(s, kf[kt][ks], qm[ks]);
+        \\      if constexpr (BQ == 1) {
+        \\        if (!single_pass) {
+        \\          hy4_nax_mma<16, 32>(s, kf[kt][ks], qo[ks]);
+        \\          hy4_nax_mma<16, 32>(s, kf[kt][ks], qm[ks]);
+        \\        }
         \\      }
         \\      hy4_nax_mma<16, 32>(s, kf[kt][ks], qh[qi][ks]);
         \\    }
@@ -216,7 +222,7 @@ pub const attn = struct {
         \\      const int idx = (jj * HB + hh) * 16 + sub;
         \\      if (single_pass) {
         \\        pf[idx] = half(p * V_SHIFT);
-        \\      } else {
+        \\      } else if constexpr (BQ == 1) {
         \\        const bfloat16_t hi = bfloat16_t(p);
         \\        ph[idx] = hi;
         \\        pl[idx] = bfloat16_t(p - float(hi));
@@ -269,7 +275,7 @@ pub const attn = struct {
         \\          hy4_nax_mma<32, 32>(o + g * 16, prob, value);
         \\        }
         \\      }
-        \\    } else {
+        \\    } else if constexpr (BQ == 1) {
         \\    #pragma clang loop unroll(full)
         \\    for (int kt = 0; kt < NK; ++kt) {
         \\      const metal::vec<bfloat16_t, 4> ah0 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(ph + (kt * HB + int(r0)) * 16 + int(c0f));

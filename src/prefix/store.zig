@@ -1464,10 +1464,15 @@ pub const Store = struct {
     /// Reads a contiguous pack run into `dsts` via 16 KiB-aligned `pread` calls into `stage`
     /// followed by `memcpy`, keeping `F_NOCACHE` on the Darwin DMA fast path (~2x faster on
     /// unaligned packs with scattered 32–64 KiB destinations). Falls back to `readRun` for
-    /// single-slice, small, or unstaged reads.
+    /// single-slice, small, unaligned, or undersized stage reads.
     pub fn readRunStaged(self: *Store, pack: u32, off: u64, dsts: []const []u8, stage: []u8) !void {
-        const align_sz: u64 = 16384;
-        if (dsts.len <= 1 or stage.len < align_sz * 2) return self.readRun(pack, off, dsts);
+        const align_sz: usize = 16384;
+        const align_mask: usize = align_sz - 1;
+        const capped_len: usize = @min(stage.len, max_run_call_bytes);
+        const stage_cap: usize = capped_len & ~align_mask;
+        if (dsts.len <= 1 or stage_cap < align_sz * 2 or (@intFromPtr(stage.ptr) & align_mask) != 0) {
+            return self.readRun(pack, off, dsts);
+        }
         var total: u64 = 0;
         for (dsts) |d| {
             total = std.math.add(u64, total, d.len) catch return error.VfsCorrupt;
@@ -1484,13 +1489,13 @@ pub const Store = struct {
         var next: usize = 0;
         var head: []u8 = dsts[0];
         while (rem > 0) {
-            const lo = at & ~(align_sz - 1);
+            const lo = at & ~@as(u64, align_mask);
             const head_pad: usize = @intCast(at - lo);
-            const take: usize = @intCast(@min(rem, @as(u64, stage.len - head_pad)));
+            const take: usize = @intCast(@min(rem, @as(u64, stage_cap - head_pad)));
             const need: usize = head_pad + take;
-            const aligned_need = std.mem.alignForward(usize, need, @intCast(align_sz));
-            const read_cap: usize = @min(aligned_need, stage.len);
-            if (io_util.checkedOffT(lo, read_cap) == null) return error.VfsCorrupt;
+            // `stage_cap` is a multiple of `align_sz` and `need <= stage_cap`, so `alignForward` cannot overflow or exceed `stage_cap`.
+            const aligned_need = std.mem.alignForward(usize, need, align_sz);
+            const read_cap: usize = if (io_util.checkedOffT(lo, aligned_need) != null) aligned_need else need;
             _ = self.pinned_reads.fetchAdd(1, .monotonic);
             var filled: usize = 0;
             while (filled < need) {
@@ -2082,7 +2087,6 @@ pub const Store = struct {
         if (make and self.opts.read_only) return error.AccessDenied;
         var leaf_buf: [24]u8 = undefined;
         const leaf = packLeafName(&leaf_buf, id);
-        var retried = false;
         while (true) {
             const got = blk: {
                 var pdir = self.vdir.openDir(self.localIo(), "packs", .{ .follow_symlinks = false }) catch |e| break :blk e;
@@ -2093,8 +2097,8 @@ pub const Store = struct {
                     pdir.openFile(self.localIo(), leaf, .{ .mode = if (self.opts.read_only) .read_only else .read_write, .follow_symlinks = false });
             };
             const f = got catch |e| {
-                if (e != error.ProcessFdQuotaExceeded or retried or self.closeLru() == null) return e;
-                retried = true;
+                // Shed idle cached pack FDs under tight RLIMIT_NOFILE (`openDir` + `openFile` may need 2 FDs).
+                if (e != error.ProcessFdQuotaExceeded or self.closeLru() == null) return e;
                 continue;
             };
             configurePackFd(f.handle);

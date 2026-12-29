@@ -212,6 +212,9 @@ pub const fns = struct {
     pub fn fwdTokenKeysAndHeadWeights(o: *Ops, x: Arr, w: types.Indexer, g: types.IndexerGeometry) anyerror!types.TokenKeysAndHw {
         return hy4_forward.tokenKeysAndHeadWeights(o, x, w, g);
     }
+    pub fn fwdWarmRangeBf16(s: api.Stream, kv_b: Arr, sinks: Arr, g: types.AttnGeometry, gate_dt: api.Dtype, o_in_dt: api.Dtype, suh: ?Arr) anyerror!void {
+        return hy4_forward.warmRangeBf16(s, kv_b, sinks, g, gate_dt, o_in_dt, suh);
+    }
 
     // ── hy4_stq ──
     pub fn stqApplyPreparedStored(o: *Ops, prepared: Arr, b: types.Bank) anyerror!Arr {

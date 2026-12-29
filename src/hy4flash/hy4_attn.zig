@@ -23,7 +23,7 @@ const slice = 64;
 const msl = @import("msl.zig").attn;
 pub const header = msl.header;
 pub const range_source = msl.range_source;
-pub const range_bf16_source: [:0]const u8 = "#define HY4_ATTN_BF16 1\n" ++ msl.range_source;
+pub const range_bf16_source = msl.range_bf16_source;
 pub const picks_source = msl.picks_source;
 pub const simd_header = msl.simd_header;
 pub const simd_range_source = msl.simd_range_source;
@@ -206,6 +206,7 @@ pub fn picks(s: api.Stream, q: Query, keys: Keys, rows_idx: Arr, keep: Arr, sink
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("../tensor_ops.zig").Ops;
 const hy4_latent = @import("hy4_latent.zig");
 
@@ -1256,6 +1257,10 @@ test "hy4 attn range_bf16 KT=16: matches f64 truth within BF16 precision across 
     const ql_bf = try o.cast(a.q.lat, .bfloat16);
     const f32_out = try o.own(try range(es, .{ .lat = try o.cast(ql_bf, .float32), .pe = a.q.pe }, a.keys, a.sinks, scale, 40, w, 0, t));
     const bf_out = try o.own(try range(es, .{ .lat = ql_bf, .pe = a.q.pe }, a.keys, a.sinks, scale, 40, w, 0, t));
+    try testing.expectEqual(api.Dtype.bfloat16, api.dtype(bf_out));
+    // BF16 handoff refuses short spans (<64 rows) and picked attention cleanly.
+    try testing.expect(!applies(es, .{ .lat = try o.slice(ql_bf, 1, 0, 63), .pe = try o.slice(a.q.pe, 1, 0, 63) }, a.keys, a.sinks));
+    try expectError(error.InvalidShape, range(es, .{ .lat = ql_bf, .pe = a.q.pe }, a.keys, a.sinks, scale, 40, w, 0, 63));
     const bf_f32 = try o.cast(bf_out, .float32);
     try api.evalAll(&.{ f32_out, bf_out, bf_f32 });
     const want = try api.data(f32, f32_out);

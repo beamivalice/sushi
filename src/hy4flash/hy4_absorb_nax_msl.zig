@@ -61,8 +61,13 @@ const product =
     \\for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
     \\const int col = (tid & 7) * 4;
     \\const auto first = x + h * xs[0] + m0 * xs[1];
+    \\#ifdef HY4_ABSORB_X_BF16
+    \\const bool aligned_vec = xs[2] == 1 && (xs[1] & 3) == 0 &&
+    \\    (reinterpret_cast<size_t>(first) & 7u) == 0;
+    \\#else
     \\const bool aligned_vec = xs[2] == 1 && (xs[1] & 3) == 0 &&
     \\    (reinterpret_cast<size_t>(first) & 15u) == 0;
+    \\#endif
     \\const bool full_vectors = m0 + M <= R && aligned_vec;
     \\const int row_step = nsg * 4;
     \\for (int k = 0; k < K; k += BK) {
@@ -106,18 +111,25 @@ const product =
     \\    }
     \\  } else {
     \\    for (int r = tid >> 3; r < M; r += row_step) {
+    \\#ifdef HY4_ABSORB_X_BF16
+    \\      B4 a = B4(B(0.f));
+    \\      if (m0 + r < R) {
+    \\        const auto p = first + r * xs[1] + (k + col) * xs[2];
+    \\        if (xs[2] == 1 && (reinterpret_cast<size_t>(p) & 7u) == 0)
+    \\          a = *(const device B4*)p;
+    \\        else a = B4(p[0], p[xs[2]], p[2 * xs[2]], p[3 * xs[2]]);
+    \\      }
+    \\      *(threadgroup B4*)(stage + r * BK + col) = a;
+    \\#else
     \\      float4 a(0.f);
     \\      if (m0 + r < R) {
     \\        const auto p = first + r * xs[1] + (k + col) * xs[2];
     \\        if (xs[2] == 1 && (reinterpret_cast<size_t>(p) & 15u) == 0)
-    \\#ifdef HY4_ABSORB_X_BF16
-    \\          a = float4(*(const device B4*)p);
-    \\#else
     \\          a = *(const device float4*)p;
-    \\#endif
     \\        else a = float4(p[0], p[xs[2]], p[2 * xs[2]], p[3 * xs[2]]);
     \\      }
     \\      *(threadgroup B4*)(stage + r * BK + col) = B4(a);
+    \\#endif
     \\    }
     \\  }
     \\  auto weights = metal::tensor(w + (transpose_w ? k : k * LAT),
@@ -259,6 +271,6 @@ pub const q: [:0]const u8 = query ++ small ++ plain;
 pub const q_bf16: [:0]const u8 = query ++ small ++ plain_bf16;
 pub const v: [:0]const u8 = value ++ small ++ plain;
 pub const gated: [:0]const u8 = value ++ tiled(gated_rows, "BN") ++ retire ++ gated_store;
-pub const gated_bf16: [:0]const u8 = "#define HY4_ABSORB_X_BF16 1\n" ++ gated;
+pub const gated_bf16: [:0]const u8 = "#define HY4_ABSORB_X_BF16 1\n" ++ gated ++ "\n#undef HY4_ABSORB_X_BF16\n";
 pub const prepared: [:0]const u8 = value ++ small ++ retire ++ prepare_two_pass;
-pub const prepared_bf16: [:0]const u8 = "#define HY4_ABSORB_X_BF16 1\n" ++ prepared;
+pub const prepared_bf16: [:0]const u8 = "#define HY4_ABSORB_X_BF16 1\n" ++ prepared ++ "\n#undef HY4_ABSORB_X_BF16\n";

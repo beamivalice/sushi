@@ -705,6 +705,10 @@ pub const Reader = struct {
     const MAX_PARALLEL_READERS: usize = 8;
     const MAX_RESTORE_WORKERS_CAP: usize = 32;
     const MAX_PARALLEL_RUN_BYTES: u64 = 8 << 20;
+    const STAGE_ALIGN: usize = 16384;
+    const STAGE_MIN_BYTES: u64 = 64 * 1024;
+    /// Per-worker aligned staging buffer cap (2 MiB = 128 × 16 KiB DMA window, bounding 32 workers to <= 64 MiB).
+    pub const MAX_STAGE_BYTES: u64 = 2 << 20;
     const WORKER_DST_CAP: usize = 256;
 
     const PlannedRun = struct {
@@ -713,7 +717,15 @@ pub const Reader = struct {
         start: usize,
         end: usize,
         bytes: u64,
+        multi_slice: bool,
     };
+
+    /// Returns the 16 KiB-aligned staging buffer size for a multi-slice run of `bytes` (`0` below 64 KiB, capped at `MAX_STAGE_BYTES`).
+    pub fn stageLenFor(bytes: u64) usize {
+        if (bytes < STAGE_MIN_BYTES) return 0;
+        const capped: usize = @intCast(@min(bytes +| (STAGE_ALIGN * 2), MAX_STAGE_BYTES));
+        return std.mem.alignForward(usize, capped, STAGE_ALIGN);
+    }
 
     /// Parses `SUSHI_RESTORE_WORKERS` into `[1, 32]` (default `8` when unset, empty, or invalid;
     /// `<= 1` and negative values/underflow clamp to `1`; positive overflow clamps to `32`).
@@ -860,6 +872,7 @@ pub const Reader = struct {
                 .start = scan,
                 .end = j,
                 .bytes = run_bytes,
+                .multi_slice = run_dsts > 1,
             });
             scan = j;
             total_bytes += run_bytes;
@@ -870,10 +883,7 @@ pub const Reader = struct {
         if (runs.items.len <= 1) {
             if (runs.items.len == 1) {
                 var bad: usize = runs.items[0].start;
-                const stage_len = if (runs.items[0].bytes >= 64 * 1024)
-                    std.mem.alignForward(usize, @intCast(@min(runs.items[0].bytes, MAX_PARALLEL_RUN_BYTES) + 32768), 16384)
-                else
-                    0;
+                const stage_len = if (runs.items[0].multi_slice) stageLenFor(runs.items[0].bytes) else 0;
                 const stage: []u8 = if (stage_len > 0) std.heap.page_allocator.alloc(u8, stage_len) catch &.{} else &.{};
                 defer if (stage.len > 0) std.heap.page_allocator.free(stage);
                 executeRunRange(self.vfs, items, runs.items[0], stage, &bad) catch |e| {
@@ -889,11 +899,10 @@ pub const Reader = struct {
 
         const n_workers = @min(runs.items.len, @min(max_workers, MAX_RESTORE_WORKERS_CAP));
         var max_run_bytes: u64 = 0;
-        for (runs.items) |r| max_run_bytes = @max(max_run_bytes, r.bytes);
-        const worker_stage_len: usize = if (max_run_bytes >= 64 * 1024)
-            std.mem.alignForward(usize, @intCast(@min(max_run_bytes, MAX_PARALLEL_RUN_BYTES) + 32768), 16384)
-        else
-            0;
+        for (runs.items) |r| if (r.multi_slice) {
+            max_run_bytes = @max(max_run_bytes, r.bytes);
+        };
+        const worker_stage_len: usize = stageLenFor(max_run_bytes);
         const Ctx = struct {
             vfs: *Vfs,
             items: []const Item,
