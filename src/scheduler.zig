@@ -263,6 +263,7 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .vision_embeddings = &slot.vision_embeddings,
         .deferred_media = slot.deferred_media,
         .vision_key = slot.vision_key,
+        .no_store_prefix_cache = slot.no_store_prefix_cache,
         .media_start = slot.media_start,
         .media_chain = slot.media_chain,
         .ring_cps = &slot.ring_cps,

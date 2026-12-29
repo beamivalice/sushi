@@ -173,6 +173,8 @@ pub const SlotView = struct {
     prefill_hot_matched: bool = false,
     /// Mutable pointer to `slot.exec_phase.prefilling.skip_prefix_cache` when in `.prefilling`, else null.
     skip_prefix_cache: ?*bool = null,
+    /// True when the request asked not to persist KV/SSM state or occupy a live seat (`read-only` or `bypass`).
+    no_store_prefix_cache: bool = false,
     restored_disk: ?kv_disk_cache.RestoredRows = null,
     top_logprobs: ?u32 = null,
     error_code: *?[]const u8,
@@ -234,6 +236,8 @@ pub const SlotView = struct {
             .has_deferred_media = self.has_deferred_media,
             .prefill_driver_started = self.prefill_driver_started,
             .prefill_hot_matched = self.prefill_hot_matched,
+            .skip_prefix_cache = if (self.skip_prefix_cache) |sp| sp.* else false,
+            .no_store_prefix_cache = self.no_store_prefix_cache,
             .restored_disk = self.restored_disk,
             .top_logprobs = self.top_logprobs,
             .cancelled = self.cancelled,
@@ -282,6 +286,8 @@ pub const SlotConstView = struct {
     packed_tokens_hint: ?*usize = null,
     prefill_driver_started: bool = false,
     prefill_hot_matched: bool = false,
+    skip_prefix_cache: bool = false,
+    no_store_prefix_cache: bool = false,
     restored_disk: ?kv_disk_cache.RestoredRows = null,
     top_logprobs: ?u32 = null,
     cancelled: *const std.atomic.Value(bool),

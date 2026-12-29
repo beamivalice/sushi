@@ -16,6 +16,7 @@ const sampler = @import("sampler.zig");
 const trunk = @import("trunk.zig");
 const vision_queue = @import("media_types.zig");
 const prefix_cache_mod = @import("prefix_cache_client.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const model_registry_mod = @import("model_registry.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
@@ -43,6 +44,7 @@ pub const StreamJobParams = struct {
     deferred_media: ?*vision_queue.DeferredMedia = null,
     media_chain: []const prefix_cache_mod.MediaSpan = &.{},
     cache_key: u64 = 0,
+    prefix_cache_mode: ?prefix_policy.PrefixCacheMode = null,
     kv_quant_override: ?trunk.KVQuantConfig = null,
     tokenize_ns: u64 = 0,
     thought: ?*const generation_stream.ThoughtResume = null,
@@ -147,6 +149,7 @@ pub fn submitSurfaceSlot(
         .session_tag = if (stream) |c| c.session_tag else @splat(0),
         .ablation = if (stream) |c| c.ablation else null,
         .cache_key = job.cache_key,
+        .prefix_cache_mode = job.prefix_cache_mode orelse (if (stream) |c| c.prefix_cache_mode else .read_write),
         .kv_quant_config = job.kv_quant_override,
         .top_logprobs = job.top_logprobs,
         .prediction_ids = job.prediction_ids,
@@ -205,6 +208,7 @@ pub fn runNonStreaming(
             .completion_skip_special = stop.completion_skip_special,
             .keep_ids = stop.keep_ids,
             .top_logprobs = stop.top_logprobs,
+            .prefix_cache_mode = job.prefix_cache_mode orelse stream.prefix_cache_mode,
         },
         job.thought,
         job.request_id,

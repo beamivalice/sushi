@@ -178,6 +178,7 @@ const KnownHeader = enum {
     x_goog_api_key,
     x_ablation_key,
     x_session_key,
+    x_sushi_prefix_cache,
     content_length,
     transfer_encoding,
     expect,
@@ -195,6 +196,7 @@ const known_headers = std.StaticStringMap(KnownHeader).initComptime(.{
     .{ "x-goog-api-key", .x_goog_api_key },
     .{ "x-ablation-key", .x_ablation_key },
     .{ "x-session-key", .x_session_key },
+    .{ "x-sushi-prefix-cache", .x_sushi_prefix_cache },
     .{ "content-length", .content_length },
     .{ "transfer-encoding", .transfer_encoding },
     .{ "expect", .expect },
@@ -239,6 +241,8 @@ pub const ParsedHead = struct {
     x_ablation_key_multi: bool = false,
     x_session_key: ?[]const u8 = null,
     x_session_key_multi: bool = false,
+    x_sushi_prefix_cache: ?[]const u8 = null,
+    x_sushi_prefix_cache_multi: bool = false,
     content_length_first: ?[]const u8 = null,
     content_length_count: usize = 0,
     transfer_encoding: ?[]const u8 = null,
@@ -317,6 +321,9 @@ pub fn parse(head: []const u8) Error!ParsedHead {
             },
             .x_session_key => {
                 if (out.x_session_key == null) out.x_session_key = field.value else out.x_session_key_multi = true;
+            },
+            .x_sushi_prefix_cache => {
+                if (out.x_sushi_prefix_cache == null) out.x_sushi_prefix_cache = field.value else out.x_sushi_prefix_cache_multi = true;
             },
             .content_length => {
                 if (out.content_length_first == null) out.content_length_first = field.value;
@@ -871,6 +878,8 @@ test "http_head: single-pass parse matches check, requestLine, framing, value, a
     try t.expect(!p.x_ablation_key_multi);
     try t.expectEqualStrings("sess", p.x_session_key.?);
     try t.expect(!p.x_session_key_multi);
+    try t.expectEqual(@as(?[]const u8, null), p.x_sushi_prefix_cache);
+    try t.expect(!p.x_sushi_prefix_cache_multi);
     try t.expectEqualStrings("42", p.content_length_first.?);
     try t.expectEqual(@as(usize, 2), p.content_length_count);
     try t.expectEqual(Framing{ .length = 42 }, try p.framing());
@@ -888,6 +897,7 @@ test "http_head: single-pass parse matches check, requestLine, framing, value, a
             "Authorization: Bearer a\r\nAuthorization: Bearer b\r\n" ++
             "X-Ablation-Key: a\r\nX-Ablation-Key: b\r\n" ++
             "X-Session-Key: a\r\nX-Session-Key: b\r\n" ++
+            "X-Sushi-Prefix-Cache: read-only\r\nX-Sushi-Prefix-Cache: bypass\r\n" ++
             "Expect: 100-continue, custom\r\n" ++
             "Transfer-Encoding: gzip, chunked\r\n\r\n",
     );
@@ -895,6 +905,8 @@ test "http_head: single-pass parse matches check, requestLine, framing, value, a
     try t.expect(dup.authorization_multi);
     try t.expect(dup.x_ablation_key_multi);
     try t.expect(dup.x_session_key_multi);
+    try t.expectEqualStrings("read-only", dup.x_sushi_prefix_cache.?);
+    try t.expect(dup.x_sushi_prefix_cache_multi);
     try t.expect(!dup.expect_supported);
     try t.expect(dup.expect_100_continue);
     try expectError(error.UnsupportedCoding, dup.framing());

@@ -10,6 +10,24 @@ const shared_cell = @import("shared_cell.zig");
 /// Monotonic generation counter for `ssm_cache.zig` member identity (owned by `.shared_cells`).
 pub const ssm_cache_member_gen_cell = shared_cell.SharedOwned(.shared_cells, std.atomic.Value(u64), "ssm_cache_member_gen", .init(1));
 
+/// Per-request prefix-cache policy for inference routes (`X-Sushi-Prefix-Cache` / `"cache_prompt"`).
+/// - `read_write`: default — restore from and commit to RAM/SSD prefix cache and live seats.
+/// - `read_only`: restore shared prefixes without checkout/donation or live-seat capture; skip checkpointing, write-through, and commit.
+/// - `bypass`: skip lookup, respelling, admission credit, live-seat capture, checkpointing, write-through, and commit (`"cache_prompt": false`).
+pub const PrefixCacheMode = enum(u8) {
+    read_write,
+    read_only,
+    bypass,
+};
+
+/// Combines header-level `X-Sushi-Prefix-Cache` with body `"cache_prompt"` boolean.
+/// `"cache_prompt": false` always forces `.bypass`; otherwise `header_mode` stands (so a proxy's
+/// `read-only` or `bypass` header is not weakened by a client's `"cache_prompt": true`).
+pub fn effectivePrefixCacheMode(header_mode: PrefixCacheMode, cache_prompt: ?bool) PrefixCacheMode {
+    if (cache_prompt == false) return .bypass;
+    return header_mode;
+}
+
 /// The unnamed SSD budget's default ceiling (20 GiB). Must match `disk_placement.DEFAULT_DISK_CAP`.
 pub const DEFAULT_DISK_CAP: u64 = 20 * 1024 * 1024 * 1024;
 pub const DEFAULT_DISK_SLACK: u64 = 2 * 1024 * 1024 * 1024;

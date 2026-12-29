@@ -6703,3 +6703,48 @@ test "model_load_billing.o ensureLoaded rebinds sch.io so params.json-only fallb
         try testing.expectEqualStrings("SyntaxError", params_failed);
     }
 }
+
+test "issue #1656: invalid or duplicate X-Sushi-Prefix-Cache header returns 400 before model load" {
+    const a = testing.allocator;
+    const saved_reg = server_state.shared().global_registry;
+    defer server_state.shared().global_registry = saved_reg;
+    var reg = try @import("model_registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    server_state.shared().global_registry = reg;
+
+    const bad_requests = [_]struct { raw: []const u8, needle: []const u8 }{
+        .{
+            .raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nX-Sushi-Prefix-Cache: readonly\r\nContent-Length: 2\r\n\r\n{}",
+            .needle = "Invalid X-Sushi-Prefix-Cache",
+        },
+        .{
+            .raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nX-Sushi-Prefix-Cache: read-only\r\nX-Sushi-Prefix-Cache: bypass\r\nContent-Length: 2\r\n\r\n{}",
+            .needle = "Duplicate X-Sushi-Prefix-Cache",
+        },
+    };
+    for (bad_requests) |tc| {
+        var sv: [2]std.posix.fd_t = undefined;
+        if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketPairFailed;
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .loopback(0) } } }, io);
+        if (std.c.write(sv[1], tc.raw.ptr, tc.raw.len) != @as(isize, @intCast(tc.raw.len))) return error.WriteFailed;
+        const th = try std.Thread.spawn(.{}, struct {
+            fn run(c: *Conn) void {
+                server.handleConnection(testing.allocator, c) catch {};
+                c.close();
+            }
+        }.run, .{&conn});
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(a);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &buf, buf.len);
+            if (n <= 0) break;
+            try out.appendSlice(a, buf[0..@intCast(n)]);
+        }
+        th.join();
+        try testing.expect(std.mem.startsWith(u8, out.items, "HTTP/1.1 400 Bad Request\r\n"));
+        try testing.expect(std.mem.indexOf(u8, out.items, tc.needle) != null);
+    }
+}

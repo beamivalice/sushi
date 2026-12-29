@@ -1,7 +1,6 @@
 //! Concrete per-request `Slot` state, `SubmitParams`, the tagged `ExecPhase`
 //! lifecycle union, and the idempotent `runFinalizeOnce` finalization core.
 const std = @import("std");
-const request_parse = @import("../request_parse.zig");
 const arch_drafter = @import("../arch/drafter.zig");
 const arch_handle = @import("../arch/handle.zig");
 const arch_prefix = @import("../arch/prefix.zig");
@@ -575,8 +574,8 @@ pub const SubmitParams = struct {
     cache_key: u64 = 0,
     /// Client supplied token ids directly: never respelled by `respellPrompt`.
     keep_ids: bool = false,
-    /// Per-request prefix-cache policy override (null = inherit connection-thread mode).
-    prefix_cache_mode: ?request_parse.PrefixCacheMode = null,
+    /// Per-request prefix-cache policy (`X-Sushi-Prefix-Cache` / `"cache_prompt"`).
+    prefix_cache_mode: prefix_policy.PrefixCacheMode = .read_write,
     /// Interleaved M-RoPE table + decode delta; `mrope_pos` ownership transfers to slot.
     mrope_pos: ?[]const i32 = null,
     mrope_total: usize = 0,
@@ -815,7 +814,7 @@ pub const Slot = struct {
         const eos_owned = try allocator.dupe(u32, params.eos_token_ids);
         errdefer allocator.free(eos_owned);
 
-        const cache_mode = params.prefix_cache_mode orelse request_parse.current_prefix_cache_mode;
+        const cache_mode = params.prefix_cache_mode;
         slot.* = .{
             .allocator = allocator,
             .io = io,

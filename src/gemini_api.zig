@@ -401,6 +401,7 @@ pub fn handleGemini(
         .deferred_media = deferred_media,
         .media_chain = armed.media.chain,
         .cache_key = cache_key,
+        .prefix_cache_mode = request_parse.effectivePrefixCacheMode(stream.prefix_cache_mode, prompt.req.cache_prompt),
         .kv_quant_override = kv_quant_override,
         .thought = armed.thoughtPtr(),
         .request_id = req_id,

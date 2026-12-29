@@ -1164,7 +1164,8 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     if (dsv.serves_rows) {
         // Nothing is lent at a lookup, so `restoreEnd` ends this lend by clearing it.
         std.debug.assert(dsv.bound == null);
-        if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |hc| {
+        // `read-only` / `bypass` requests run unseated so they never capture, roll back, or evict an interactive live seat.
+        if (!slot.no_store_prefix_cache) if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |hc| {
             const rule: prefix_cache.MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
             dsv41_prefix.seatRequest(hc, dsv, r, slot.full_prompt, slot.has_tools, rule.limits(), slot.request_id);
         };
@@ -1491,6 +1492,75 @@ test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix res
     // 5. Contrast: a thinking slot under armed LoopCD-Hidden does NOT skip commitOwn (returns false).
     slot.enable_thinking = true;
     try std.testing.expect(!commitOwn(&hc, slot, null, &prompt, null, prompt.len));
+}
+
+test "issue #1656: seated DeepSeek restoreTarget leaves read-only and bypass slots unseated without disturbing parked seats" {
+    const gpa = std.testing.allocator;
+    var xfm = testTrunk("deepseek_v41");
+    xfm.config = .{ .model_type = "deepseek_v41" };
+    var hc = prefix_cache.HotPrefixCache.init(gpa, 1 << 20);
+    defer hc.deinit();
+
+    const m = try gpa.create(dsv41_model.Model);
+    defer gpa.destroy(m);
+    m.* = .{
+        .gpa = gpa,
+        .s = mlx.engine.stream(),
+        .cfg = .{
+            .layers = 0,
+            .window = 8,
+            .n_mtp = 0,
+            .dim = 64,
+            .hc_mult = 4,
+            .vocab = 64,
+            .max_pos = 64,
+            .eps = 1e-6,
+        },
+        .serves_rows = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .fused = true,
+        .embed = .{ .w = .{} },
+        .head = .{ .w = .{} },
+        .norm = .{},
+        .layers = &.{},
+        .rope_plain = .{ .freqs = .{} },
+        .rope_yarn = .{ .freqs = .{} },
+        .loop = null,
+    };
+    const seats = try gpa.alloc(dsv41_model.Seat, 1);
+    defer gpa.free(seats);
+    seats[0] = .{};
+    m.seats = seats;
+    dsv41_state.of(&xfm).model = m;
+
+    // 1. no_store_prefix_cache = true skips seatRequest so the request runs unseated (seat == null).
+    var box_no_store: TestSlotBox = .{};
+    const slot_no_store = box_no_store.init(&xfm, &xfm.config, &hc);
+    slot_no_store.no_store_prefix_cache = true;
+    box_no_store.req = try sched.NativeRequest.create(.dsv41, gpa, dsv41_model.Request{});
+    defer if (box_no_store.req) |*r| r.deinit();
+    const req_no_store = box_no_store.req.?.as(.dsv41, dsv41_model.Request).?;
+    const target_no_store = restoreTarget(slot_no_store, &xfm);
+    try std.testing.expect(target_no_store != null);
+    try std.testing.expectEqual(@as(?u8, null), req_no_store.seat);
+    try std.testing.expectEqual(@as(?*dsv41_model.Request, null), m.seats[0].holder);
+    try std.testing.expectEqual(@as(?*dsv41_model.Request, req_no_store), m.bound);
+    dsv41_model.unbindRows(m, null);
+    req_no_store.dropState();
+
+    // 2. Contrast: normal read-write slot claims seat 0.
+    var box_rw: TestSlotBox = .{};
+    const slot_rw = box_rw.init(&xfm, &xfm.config, &hc);
+    box_rw.req = try sched.NativeRequest.create(.dsv41, gpa, dsv41_model.Request{});
+    defer if (box_rw.req) |*r| r.deinit();
+    const req_rw = box_rw.req.?.as(.dsv41, dsv41_model.Request).?;
+    const target_rw = restoreTarget(slot_rw, &xfm);
+    try std.testing.expect(target_rw != null);
+    try std.testing.expectEqual(@as(?u8, 0), req_rw.seat);
+    try std.testing.expectEqual(@as(?*dsv41_model.Request, req_rw), m.seats[0].holder);
+    dsv41_model.unbindRows(m, null);
+    req_rw.reset();
 }
 
 test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished turn checkpoints without falling through unbound" {

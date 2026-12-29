@@ -2882,3 +2882,7 @@ test "LatchedError pairs error and name and detaches unit-local error IDs cleanl
     try t.expectEqual(@as(?anyerror, null), le.rawError());
     try t.expectEqualStrings("BrokenPipe", le.errorName().?);
 }
+
+test "issue #1656: CORS_ALLOW_HEADERS advertises X-Sushi-Prefix-Cache" {
+    try std.testing.expect(std.mem.indexOf(u8, http.CORS_ALLOW_HEADERS, "X-Sushi-Prefix-Cache") != null);
+}

@@ -154,6 +154,7 @@ pub const ParsedRequest = struct {
     tool_choice: tool_calls_mod.ToolChoice = .auto,
     allowed_function_names: std.ArrayList([]const u8) = .empty,
     gen: GenerationConfig = .{},
+    cache_prompt: ?bool = null,
     n_images: usize = 0,
     media_fault: ?[]u8 = null,
 
@@ -369,6 +370,16 @@ pub fn parseRequest(
             return .{ .fault = fault };
         }
     }
+
+    // 6. Optional top-level `cache_prompt` boolean (llama.cpp convention).
+    if (root.get("cache_prompt")) |cp_val| switch (cp_val) {
+        .null => {},
+        .bool => |b| req.cache_prompt = b,
+        else => {
+            req.deinit();
+            return makeFault(allocator, "'cache_prompt' must be a boolean", .{});
+        },
+    };
 
     return .{ .ok = req };
 }
@@ -2697,4 +2708,25 @@ test "issue #1155: Gemini parseModelAction accepts plain, slash, percent-encoded
         try testing.expectEqualStrings(c.model, parsed.model);
         try testing.expectEqual(c.action, parsed.action);
     }
+}
+
+test "issue #1656: Gemini parseRequest parses cache_prompt boolean and rejects non-booleans" {
+    for ([_]struct { body: []const u8, want: ?bool }{
+        .{ .body = "{\"contents\":[{\"parts\":[{\"text\":\"hi\"}]}]}", .want = null },
+        .{ .body = "{\"contents\":[{\"parts\":[{\"text\":\"hi\"}]}],\"cache_prompt\":null}", .want = null },
+        .{ .body = "{\"contents\":[{\"parts\":[{\"text\":\"hi\"}]}],\"cache_prompt\":true}", .want = true },
+        .{ .body = "{\"contents\":[{\"parts\":[{\"text\":\"hi\"}]}],\"cache_prompt\":false}", .want = false },
+    }) |c| {
+        var tp = try parseTestRequest(c.body, null);
+        defer tp.deinit();
+        const req = switch (tp.outcome) {
+            .ok => |*r| r,
+            .fault => return error.UnexpectedFault,
+        };
+        try testing.expectEqual(c.want, req.cache_prompt);
+    }
+    try expectParseFault(
+        "{\"contents\":[{\"parts\":[{\"text\":\"hi\"}]}],\"cache_prompt\":\"false\"}",
+        "cache_prompt",
+    );
 }

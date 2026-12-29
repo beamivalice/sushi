@@ -412,6 +412,7 @@ const ResponsesRequest = struct {
     active_tool_choice_instruction: ?[]const u8 = null,
     model_name: []const u8 = "",
     cache_key: u64 = 0,
+    prefix_cache_mode: request_parse.PrefixCacheMode = .read_write,
     kv_quant_override: ?trunk.KVQuantConfig = null,
     spec_flags: request_ingress.SpecFlags = .{ .enable_drafter = false, .enable_mtp = false, .allow_batch_mtp = true },
 
@@ -625,6 +626,7 @@ fn parseResponsesRequest(
 
     out.model_name = request_policy.servedModelId(lm, config);
     out.cache_key = request_parse.requestCacheKey(root);
+    out.prefix_cache_mode = request_parse.effectivePrefixCacheMode(stream.prefix_cache_mode, req.flag("cache_prompt"));
     out.kv_quant_override = request_parse.parseKvQuantOverride(root);
     out.spec_flags = request_ingress.resolveSpecFlags(config, lm, req.flag("enable_drafter"), req.flag("enable_mtp"), req.flag("enable_batch_mtp"));
     return true;
@@ -912,6 +914,7 @@ fn runResponsesGeneration(
         .deferred_media = armed.takeMediaForSlot(),
         .media_chain = armed.media.chain,
         .cache_key = cfg.cache_key,
+        .prefix_cache_mode = cfg.prefix_cache_mode,
         .kv_quant_override = cfg.kv_quant_override,
         .thought = armed.thoughtPtr().?,
         .request_id = req_id,

@@ -227,6 +227,7 @@ pub fn handleCompletions(
         .enable_mtp = armed.enable_mtp,
         .allow_batch_mtp = allow_batch_mtp,
         .cache_key = cache_key,
+        .prefix_cache_mode = request_parse.effectivePrefixCacheMode(stream.prefix_cache_mode, req.flag("cache_prompt")),
         .kv_quant_override = kv_quant_override,
         .request_id = req_id,
         .keep_ids = prompt == .ids,

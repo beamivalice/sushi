@@ -161,6 +161,7 @@ pub const rows = [_]Row{
     .{ .key = "background", .kind = .flag, .on = &.{.responses} },
     .{ .key = "metadata", .kind = .{ .shaped = metadataFault }, .on = &.{ .messages, .responses }, .carried = &all },
     .{ .key = "prompt_cache_key", .kind = .text, .on = &all },
+    .{ .key = "cache_prompt", .kind = .flag, .on = &all },
     .{ .key = "safety_identifier", .kind = .text, .on = &.{.responses}, .carried = &all },
     .{ .key = "store", .kind = .flag, .on = &.{.responses}, .carried = &all },
     .{ .key = "service_tier", .kind = .text, .on = &.{.responses}, .carried = &all },
@@ -1873,5 +1874,28 @@ test "issue #1502: Checked readers decode thinking and reasoning on chat and res
         const req = check(.chat, &buf, parsed.value.object).ok;
         try testing.expectEqual(c.en_field, req.reasoningEnabled());
         try testing.expectEqual(c.eff_enable, req.enableThinking());
+    }
+}
+
+test "issue #1656: cache_prompt flag accepted on all generative surfaces and refuses non-booleans" {
+    var buf: [320]u8 = undefined;
+    inline for (.{ Surface.chat, Surface.completions, Surface.messages, Surface.responses }) |s| {
+        for ([_]struct { body: []const u8, want: ?bool }{
+            .{ .body = "{}", .want = null },
+            .{ .body = "{\"cache_prompt\":null}", .want = null },
+            .{ .body = "{\"cache_prompt\":true}", .want = true },
+            .{ .body = "{\"cache_prompt\":false}", .want = false },
+        }) |c| {
+            var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.body, .{ .parse_numbers = false });
+            defer parsed.deinit();
+            const req = check(s, &buf, parsed.value.object).ok;
+            try testing.expectEqual(c.want, req.flag("cache_prompt"));
+        }
+        for ([_][]const u8{ "{\"cache_prompt\":\"false\"}", "{\"cache_prompt\":0}" }) |bad| {
+            var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, bad, .{ .parse_numbers = false });
+            defer parsed.deinit();
+            const why = check(s, &buf, parsed.value.object).fault;
+            try testing.expect(std.mem.indexOf(u8, why, "cache_prompt") != null);
+        }
     }
 }

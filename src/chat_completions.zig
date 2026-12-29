@@ -471,6 +471,7 @@ pub fn handleChatCompletions(
         .deferred_media = armed.takeMediaForSlot(),
         .media_chain = armed.media.chain,
         .cache_key = cache_key,
+        .prefix_cache_mode = request_parse.effectivePrefixCacheMode(stream.prefix_cache_mode, req.flag("cache_prompt")),
         .kv_quant_override = kv_quant_override,
         .tokenize_ns = tokenize_ns,
         .thought = armed.thoughtPtr(),
