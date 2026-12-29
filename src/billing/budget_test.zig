@@ -1245,7 +1245,9 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
     const saved_conc = bills_server_state.shared().max_concurrent_flag;
     const saved_chunk_max = settings_resolve.shared().launch.prefill_chunk_max;
     const saved_chunk_min = settings_resolve.shared().launch.prefill_chunk_min;
+    const saved_permit = bills_server_state.shared().disk_writer_permit_bytes;
     defer {
+        bills_server_state.shared().disk_writer_permit_bytes = saved_permit;
         bills_server_state.shared().server_config.max_context_size = saved_ctx;
         bills_server_state.shared().max_concurrent_flag = saved_conc;
         settings_resolve.shared().launch.prefill_chunk_max = saved_chunk_max;
@@ -1255,6 +1257,8 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
     bills_server_state.shared().max_concurrent_flag = 1;
     settings_resolve.shared().launch.prefill_chunk_max = null;
     settings_resolve.shared().launch.prefill_chunk_min = null;
+    // The solver prices the disk writer's copy from this machine's RAM, the ledger from what serve boot stamped.
+    bills_server_state.shared().disk_writer_permit_bytes = @import("../prefix_policy.zig").permitForRam(@import("../status.zig").getTotalMemBytes());
 
     var pack_off = try syntheticQwenPack(io, a, true, true, 0);
     defer pack_off.streamed.deinit(a);
