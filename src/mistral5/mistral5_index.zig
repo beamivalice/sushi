@@ -777,6 +777,60 @@ test "mistral5 index fills billed G17 Flash tiles without changing scalar tails"
     try equal(128, scoreTiles(65536, rows, 8, true).width);
 }
 
+test "mistral5 index scoreTiles invariants across n, t, head counts, and NAX boundaries" {
+    const equal = std.testing.expectEqual;
+    const ns = [_]c_int{
+        1,       2048,    16384,   65536,   524287, 524288, 524289,
+        559240,  559241,  599186,  645277,  699050, 699051, 762600,
+        762601,  838860,  838861,  932067,  932068, 932083, 1048575,
+        1048576, 1048577, 1500000, 2000000,
+    };
+    const ts = [_]c_int{ 1, 7, 8, 15, 16, 17, 512, 2048, 4080, 4095, 4096, 4097, 4112, 8192, 16384 };
+    for (ns) |n| {
+        const old = scoreQTile(n);
+        for (ts) |t| {
+            for ([_]c_int{ 1, 4, 8 }) |heads| {
+                for ([_]bool{ false, true }) |nax| {
+                    const plan = scoreTiles(n, t, heads, nax);
+                    const expect_wide = old < 16 and n <= 1048576 and t >= 4096 and @rem(t, 16) == 0 and heads == 8 and nax;
+                    if (expect_wide) {
+                        try equal(@as(c_int, 16), plan.width);
+                        const old_last = @rem(t, old);
+                        try equal(if (old_last < 8) old_last else 0, plan.short_tail);
+                        try std.testing.expect(@as(i64, plan.width) * @as(i64, n) <= @as(i64, t) * @as(i64, t));
+                    } else {
+                        try equal(old, plan.width);
+                        try equal(@as(c_int, 0), plan.short_tail);
+                    }
+                    // Early-return `if (t <= tile)` in selectScoresForSlot can never bypass a nonzero short_tail.
+                    if (t <= plan.width) try equal(@as(c_int, 0), plan.short_tail);
+
+                    var row: c_int = 0;
+                    var count: usize = 0;
+                    while (row < t) {
+                        const rem = t - row;
+                        const chunk = plan.next(rem);
+                        try std.testing.expect(chunk > 0 and chunk <= rem and chunk <= plan.width);
+                        if (expect_wide) {
+                            try std.testing.expect(chunk <= 16);
+                            if (chunk < 8) {
+                                try equal(rem, chunk);
+                                try equal(plan.short_tail, chunk);
+                            } else if (chunk == rem) {
+                                try equal(@as(c_int, 0), plan.short_tail);
+                            }
+                        }
+                        row += chunk;
+                        count += 1;
+                    }
+                    try equal(t, row);
+                    try equal(plan.count(t), count);
+                }
+            }
+        }
+    }
+}
+
 test "mistral5 index G17 full tile and split top-k preserve both eight-row selections" {
     try api.requireGpu();
     if (!@import("sushi_device").current().has(.matrix_g17)) return error.SkipZigTest;

@@ -63,36 +63,55 @@ const warm_index_rows = blk: {
     break :blk .{ .{ 1, idx.specs[2], 32, 8 }, .{ 8, idx.specs[3], 256, 32 } };
 };
 
-fn warmIndexScore(n_heads: u32) !void {
-    if (n_heads == 0 or n_heads > 64) return;
+const warm_index_rows_nax = blk: {
+    const idx = @import("mistral5_index.zig");
+    break :blk .{ .{ 1, idx.specs[2], 32, 8 }, .{ 16, idx.specs[4], 128, 32 } };
+};
+
+fn warmIndexScoreSpec(
+    n_heads: u32,
+    comptime spec: @import("mistral5_mlp.zig").custom.KernelSpec,
+    t: c_int,
+    group: c_int,
+    ktile: c_int,
+    keys: Arr,
+    start: Arr,
+) !void {
     const mlp = @import("mistral5_mlp.zig");
     const idx = @import("mistral5_index.zig");
     const h: c_int = @intCast(n_heads);
-    const start = try api.zeros(&.{1}, .int32);
-    defer api.free(start);
-    const keys = try api.zeros(&.{ 8, 132 }, .uint8);
-    defer api.free(keys);
     const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(n_heads * 128)));
     const wbits: c_int = @bitCast(wscale);
-    inline for (warm_index_rows) |row| {
-        const t: c_int = row[0];
-        const spec = row[1];
-        const group: c_int = row[2];
-        const ktile: c_int = row[3];
-        const fq = try api.zeros(&.{ t * h, 132 }, .uint8);
-        defer api.free(fq);
-        const weights = try api.zeros(&.{ t, h }, .bfloat16);
-        defer api.free(weights);
-        var cfg: api.KernelConfig = .{
-            .grid = .{ @divTrunc(idx.topk + ktile - 1, ktile) * group, 1, 1 },
-            .group = .{ group, 1, 1 },
-        };
-        try cfg.addOutput(&.{ t, idx.topk }, .float32);
-        try cfg.addTemplate("N_HEADS", .{ .int = h });
-        try cfg.addTemplate("WSCALE", .{ .int = wbits });
-        const scores = try api.launch1(try mlp.kernel(spec), &.{ fq, keys, weights, start }, &cfg);
-        defer api.free(scores);
-        try api.evalAll(&.{scores});
+    const fq = try api.zeros(&.{ t * h, 132 }, .uint8);
+    defer api.free(fq);
+    const weights = try api.zeros(&.{ t, h }, .bfloat16);
+    defer api.free(weights);
+    var cfg: api.KernelConfig = .{
+        .grid = .{ @divTrunc(idx.topk + ktile - 1, ktile) * group, 1, 1 },
+        .group = .{ group, 1, 1 },
+    };
+    try cfg.addOutput(&.{ t, idx.topk }, .float32);
+    try cfg.addTemplate("N_HEADS", .{ .int = h });
+    try cfg.addTemplate("WSCALE", .{ .int = wbits });
+    const scores = try api.launch1(try mlp.kernel(spec), &.{ fq, keys, weights, start }, &cfg);
+    defer api.free(scores);
+    try api.evalAll(&.{scores});
+}
+
+fn warmIndexScore(n_heads: u32, has_g17: bool) !void {
+    if (n_heads == 0 or n_heads > 64) return;
+    const start = try api.zeros(&.{1}, .int32);
+    defer api.free(start);
+    const keys = try api.zeros(&.{ 16, 132 }, .uint8);
+    defer api.free(keys);
+    if (has_g17) {
+        inline for (warm_index_rows_nax) |row| {
+            try warmIndexScoreSpec(n_heads, row[1], row[0], row[2], row[3], keys, start);
+        }
+    } else {
+        inline for (warm_index_rows) |row| {
+            try warmIndexScoreSpec(n_heads, row[1], row[0], row[2], row[3], keys, start);
+        }
     }
 }
 
@@ -873,6 +892,21 @@ fn warmMoeAndGdpPipelines(
         }
     }
 
+    // 5b. Single-slot DSA index scorers (scalar + G17 NAX / non-NAX MMA) for both resident and kv-offload paths.
+    {
+        var trunk_idx_heads: u32 = 0;
+        for (c.layerSlice()) |l| {
+            if (l.has_indexer) {
+                trunk_idx_heads = c.dsa.n_heads;
+                break;
+            }
+        }
+        if (trunk_idx_heads != 0) try warmIndexScore(trunk_idx_heads, has_g17);
+        if (c.mtp) |m| {
+            if (m.dsa.n_heads != 0 and m.dsa.n_heads != trunk_idx_heads) try warmIndexScore(m.dsa.n_heads, has_g17);
+        }
+    }
+
     // 6. Batched shortlist draft kernels (coarse2_topk_batch CAP=4/8, fast8_rerank_batch, draft_pick_batch).
     if (c.mtp != null) {
         try @import("../mtp_gate.zig").warmStep();
@@ -1046,18 +1080,6 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
         }
     }
     try fast6.warmNonNaxGemmTile(s);
-
-    var trunk_heads: u32 = 0;
-    for (c.layerSlice()) |l| {
-        if (l.has_indexer) {
-            trunk_heads = c.dsa.n_heads;
-            break;
-        }
-    }
-    if (trunk_heads != 0) try warmIndexScore(trunk_heads);
-    if (c.mtp) |m| {
-        if (m.dsa.n_heads != 0 and m.dsa.n_heads != trunk_heads) try warmIndexScore(m.dsa.n_heads);
-    }
 }
 
 pub const rows = types.rows;
@@ -2455,11 +2477,19 @@ test "mistral5 GDP replay commit swaps standalone post_hist only on full accept"
     try std.testing.expectEqualSlices(f32, &post_h, try api.data(f32, cache.hist));
 }
 
-test "mistral5 warmIndexScore launches score_mma with 256 threads (8 SIMD groups)" {
+test "mistral5 warmIndexScore launches score_mma with 256 threads (8 SIMD groups) and score_nax with 128 threads (4 SIMD groups)" {
     const idx = @import("mistral5_index.zig");
     const mma = warm_index_rows[1];
     try std.testing.expectEqualStrings(idx.specs[3].name, mma[1].name);
     try std.testing.expectEqual(256, mma[2]);
+    const scalar = warm_index_rows_nax[0];
+    const nax = warm_index_rows_nax[1];
+    try std.testing.expectEqualStrings(idx.specs[2].name, scalar[1].name);
+    try std.testing.expectEqual(32, scalar[2]);
+    try std.testing.expectEqual(@as(c_int, 16), nax[0]);
+    try std.testing.expectEqualStrings(idx.specs[4].name, nax[1].name);
+    try std.testing.expect(nax[1].nax);
+    try std.testing.expectEqual(128, nax[2]);
 }
 
 test "mistral5 Model.init leaves caller weight map intact on warmup failure" {
