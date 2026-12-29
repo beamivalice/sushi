@@ -18,7 +18,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](serv
 | OpenAI Responses | `/v1/responses` (`GET` = WS upgrade, `POST` = HTTP), `/v1/responses/compact` (`POST`), `/v1/responses/{id}` (`GET, HEAD, DELETE`) | See left | `compact` & `{id}` enforce same-origin & omit wildcard CORS; `DELETE {id}` is admin-gated (`--admin-key`), reads stay open; WS upgrade enforces same-origin |
 | Gemini | `/v1beta/models/{model}:{generateContent,streamGenerateContent,countTokens}` | `POST` | Accepts `x-goog-api-key`, `Authorization: Bearer`, `x-api-key`, Basic, `?key=`/`?api_key=` (duplicate credential headers or query params fail closed); CORS-open |
 | Models (read) | `/v1/models`, `/v1/models/load-preview`, `/v1/models/{id}` | `GET, HEAD` | Standard API auth |
-| Admin / mutating | `/metrics/enable`, `/v1/load-model`, `/v1/unload-model`, `/v1/models/rescan`, `/v1/models/delete`, `/v1/models/loop/download`, `/v1/models/loop/check`, `/v1/settings` (`GET, HEAD, POST`), `/v1/prefix-cache` (`GET, HEAD`), `/v1/prefix-cache/clear`, `/v1/downloads` (`GET, HEAD, POST`), `/v1/downloads/cancel`, `/v1/downloads/settings`, `/v1/slots/cancel` | `POST` unless noted | Admin-gated (`--admin-key` if set, else `--api-key`), same-origin (`CrossOriginGuard.always`), no wildcard CORS |
+| Admin / mutating | `/metrics/enable`, `/v1/load-model`, `/v1/unload-model`, `/v1/models/rescan`, `/v1/models/delete`, `/v1/models/loop/download`, `/v1/models/loop/check`, `/v1/settings` (`GET, HEAD, POST`), `/v1/prefix-cache` (`GET, HEAD`), `/v1/prefix-cache/clear`, `/v1/downloads` (`GET, HEAD, POST`), `/v1/downloads/cancel`, `/v1/downloads/settings`, `/v1/slots/cancel` | `POST` unless noted | Admin-gated (`--admin-key` enforced on all peers including loopback; else `--api-key`), same-origin (`CrossOriginGuard.always`), no wildcard CORS |
 | MCP Board & workers | `/api/board/{messages,wait,post,clear,namer/suggest}`, `/api/board/workers` + `/{spawn,compact,pause,resume,abort,abort-all,delete,max-turns}`, `/api/board/workers/{id}/log`, `/api/board/workers/external/{register,<id>,<id>/heartbeat}` | Per route table | Admin-gated, same-origin, no wildcard CORS; remote peers refused without `--api-key` or `--admin-key` (`boardRemoteRefused`) |
 | Loopback privileged | `/v1/tools`, `/v1/update` | `POST` | Admin-gated, loopback bind + loopback peer + own `Origin`, no wildcard CORS |
 | Adaptive / internal | `/v1/cache/*`, `/v1/internal/*` | Per handler | Dedicated bearer keys; no wildcard CORS; 404 when disabled |
@@ -172,7 +172,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](serv
 <a id="ssd-prefix-cache-and-settings-v1prefix-cache-v1settings"></a>
 ## Admin, settings, prefix cache, downloads, and board APIs
 
-All routes below enforce `--admin-key` (or `--api-key`) and same-origin (`CrossOriginGuard.always`).
+All routes below enforce `--admin-key` (unconditionally, including loopback) or `--api-key` (when `--admin-key` is unset) and same-origin (`CrossOriginGuard.always`).
 
 - **`GET /v1/prefix-cache` & `POST /v1/prefix-cache/clear` (`src/prefix_cache_admin.zig`)**:
   - `GET` lists `{root, volume, total_bytes, total_logical_bytes, total_kvp_bytes, namespaces:[{id, bytes, logical_bytes, kvp_bytes, entries, newest_mtime, model, stale, held_by_other_process, tier}]}` under `SUSHI_PREFIX_CACHE_DIR` / `~/.sushi/kv-cache` (`bytes`/`total_bytes` report physical footprint — matching `tier.used_bytes` for loaded models — while `logical_bytes`/`total_logical_bytes` retain the logical entry sum).

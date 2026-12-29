@@ -1613,10 +1613,11 @@ fn bearerMatches(expected_key: []const u8, auth_header: ?[]const u8) bool {
     if (trimmed.len < "Bearer ".len) return false;
     if (!std.ascii.eqlIgnoreCase(trimmed[0.."Bearer ".len], "Bearer ")) return false;
     const token = std.mem.trim(u8, trimmed["Bearer ".len..], " \t");
-    if (token.len != expected_key.len) return false;
-    var diff: u8 = 0;
-    for (token, expected_key) |a, b| diff |= a ^ b;
-    return diff == 0;
+    var ha: [32]u8 = undefined;
+    var hb: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(token, &ha, .{});
+    std.crypto.hash.sha2.Sha256.hash(expected_key, &hb, .{});
+    return std.crypto.timing_safe.eql([32]u8, ha, hb);
 }
 
 pub fn writeAllSock(fd: posix.socket_t, data: []const u8) void {

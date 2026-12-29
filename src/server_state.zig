@@ -114,7 +114,7 @@ pub const SharedState = struct {
     http_awaiting_readers: std.atomic.Value(u32) = .init(0),
     /// Optional global API key (`--api-key`). Loopback is exempt unless `g_api_key_strict`.
     g_api_key: ?[]const u8 = null,
-    /// `--api-key-strict`: drop the loopback exemption for `--api-key` / `--admin-key`.
+    /// `--api-key-strict`: drop the loopback exemption for `--api-key` (`--admin-key` always enforces on loopback).
     g_api_key_strict: bool = false,
     /// Optional admin-only key (`--admin-key` / `--admin-key-env`).
     g_admin_key: ?[]const u8 = null,

@@ -24,13 +24,20 @@ const PHONE = { width: 390, height: 844 };
 function makeServer({ metrics = 200, loaded = true, down = false, apiKey = null, adminKey = null } = {}) {
   const calls = [];
   const state = { loaded };
-  const adminPaths = new Set(['/v1/settings', '/v1/prefix-cache', '/v1/downloads', '/v1/load-model', '/metrics/enable']);
+  const adminPaths = new Set([
+    '/v1/settings', '/v1/prefix-cache', '/v1/prefix-cache/clear',
+    '/v1/downloads', '/v1/downloads/cancel', '/v1/downloads/settings',
+    '/v1/load-model', '/v1/unload-model', '/v1/models/rescan', '/v1/models/delete',
+    '/v1/models/loop/download', '/v1/models/loop/check',
+    '/v1/slots/cancel', '/metrics/enable', '/v1/tools', '/v1/update',
+  ]);
+  const isAdminPath = (p) => adminPaths.has(p) || p.startsWith('/api/board/');
   const json = (body, status = 200) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
   async function handle(route) {
     const request = route.request(), url = new URL(request.url()), p = url.pathname;
     if (/^\/(chat|dashboard|models|settings|downloads|board)?$/.test(p)) return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
     calls.push({ path: p, method: request.method() });
-    if (adminKey && adminPaths.has(p) && request.headers().authorization !== `Bearer ${adminKey}`) return route.fulfill(json({ error: { message: 'bad admin key' } }, 401));
+    if (adminKey && isAdminPath(p) && request.headers().authorization !== `Bearer ${adminKey}`) return route.fulfill(json({ error: { message: 'bad admin key' } }, 401));
     if (apiKey && request.headers().authorization !== `Bearer ${apiKey}` && (!adminKey || request.headers().authorization !== `Bearer ${adminKey}`)) return route.fulfill(json({ error: { message: 'bad key' } }, 401));
     if (down) return route.abort();
     switch (p) {
@@ -1285,12 +1292,71 @@ async function main() {
       await page.keyboard.press('Enter');
       await page.waitForSelector('#keyOverlay:not([hidden])');
       assert.match(await page.textContent('#keyError'), /not accepted/);
+      assert.equal(await page.evaluate(() => localStorage.getItem('sushi-api-key')), null, 'rejected admin key is cleared from localStorage on 401');
+      // A follow-up keyless retry 401 while the overlay is open must not clear the rejection notice.
+      const retry401 = page.waitForResponse((r) => new URL(r.url()).pathname === '/v1/settings' && r.status() === 401);
+      await page.clock.runFor(4500);
+      await retry401;
+      assert.match(await page.textContent('#keyError'), /not accepted/, 'subsequent 401 retry preserves rejection message');
 
       await page.fill('#keyInput', 'adm-sekret');
       await page.keyboard.press('Enter');
       await page.waitForSelector('#keyOverlay', { state: 'hidden' });
       assert.equal(await page.evaluate(() => document.getElementById('appShell').inert), false, 'Settings unlocks with the admin key');
+      assert.equal(await page.evaluate(() => localStorage.getItem('sushi-api-key')), 'adm-sekret', 'valid admin key persists in localStorage');
+
+      // Reloading /settings reuses the persisted admin key from localStorage without prompting.
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => document.getElementById('settingsPanel') && !document.getElementById('settingsPanel').hidden);
+      assert.equal(await page.evaluate(() => document.getElementById('keyOverlay').hidden), true, 'persisted admin key unlocks Settings across reload');
       await context.close();
+
+      // A stale stored admin key in localStorage is cleared on 401 and re-prompts cleanly.
+      const stale = await open(browser, makeServer({ adminKey: 'adm-new' }), '/settings', { storage: { 'sushi-api-key': 'adm-old' } });
+      await stale.page.waitForSelector('#keyOverlay:not([hidden])');
+      assert.match(await stale.page.textContent('#keyError'), /not accepted/, 'stale stored admin key triggers rejection notice');
+      assert.equal(await stale.page.evaluate(() => localStorage.getItem('sushi-api-key')), null, 'stale stored admin key is cleared from localStorage');
+      await stale.page.fill('#keyInput', 'adm-new');
+      await stale.page.keyboard.press('Enter');
+      await stale.page.waitForSelector('#keyOverlay', { state: 'hidden' });
+      assert.equal(await stale.page.evaluate(() => localStorage.getItem('sushi-api-key')), 'adm-new', 'replacement admin key persists in localStorage');
+      await stale.context.close();
+
+      // Both --api-key and --admin-key: inference-only --api-key works on Chat & Dashboard without /v1/tools wiping it,
+      // and opening Settings prompts for --admin-key which then works for both admin and inference routes across reloads.
+      const split = await open(browser, makeServer({ apiKey: 'sk-inf', adminKey: 'adm-boss' }), '/dashboard', { storage: { 'sushi-api-key': 'sk-inf' } });
+      await split.page.waitForFunction(() => document.getElementById('dashStatus').textContent === 'Live');
+      await split.page.waitForTimeout(200);
+      assert.equal(await split.page.evaluate(() => document.getElementById('keyOverlay').hidden), true, 'stored --api-key unlocks Dashboard even when /v1/tools returns 401');
+      assert.equal(await split.page.evaluate(() => localStorage.getItem('sushi-api-key')), 'sk-inf', '/v1/tools startup probe does not wipe stored --api-key');
+      await split.page.click('#navSettings');
+      await split.page.waitForSelector('#keyOverlay:not([hidden])');
+      assert.match(await split.page.textContent('#keyError'), /not accepted/, 'using --api-key on /v1/settings triggers rejection and re-prompts');
+      assert.equal(await split.page.evaluate(() => localStorage.getItem('sushi-api-key')), null, 'rejected --api-key cleared before entering --admin-key');
+      await split.page.fill('#keyInput', 'adm-boss');
+      await split.page.keyboard.press('Enter');
+      await split.page.waitForSelector('#keyOverlay', { state: 'hidden' });
+      assert.equal(await split.page.evaluate(() => localStorage.getItem('sushi-api-key')), 'adm-boss', 'admin key persists in localStorage');
+      await split.page.click('#navDashboard');
+      await split.page.waitForFunction(() => document.getElementById('dashStatus').textContent === 'Live');
+      assert.equal(await split.page.evaluate(() => document.getElementById('keyOverlay').hidden), true, 'admin key authorizes Dashboard metrics/models/props without conflict');
+      await split.context.close();
+
+      // Admin action on Dashboard (POST /metrics/enable) under --admin-key validates submitted key immediately via /v1/settings.
+      const dashAdm = await open(browser, makeServer({ metrics: 503, adminKey: 'adm-boss' }), '/dashboard');
+      await dashAdm.page.waitForSelector('#dashEnableMetrics:not([hidden])');
+      await dashAdm.page.click('#dashEnableMetrics');
+      await dashAdm.page.waitForSelector('#keyOverlay:not([hidden])');
+      await dashAdm.page.fill('#keyInput', 'wrong-key');
+      await dashAdm.page.keyboard.press('Enter');
+      await dashAdm.page.waitForSelector('#keyOverlay:not([hidden])');
+      assert.match(await dashAdm.page.textContent('#keyError'), /not accepted/, 'wrong key submitted after Dashboard admin action is rejected immediately');
+      assert.equal(await dashAdm.page.evaluate(() => localStorage.getItem('sushi-api-key')), null, 'wrong key is not left in localStorage');
+      await dashAdm.page.fill('#keyInput', 'adm-boss');
+      await dashAdm.page.keyboard.press('Enter');
+      await dashAdm.page.waitForSelector('#keyOverlay', { state: 'hidden' });
+      assert.equal(await dashAdm.page.evaluate(() => localStorage.getItem('sushi-api-key')), 'adm-boss', 'valid admin key persists after Dashboard admin unlock');
+      await dashAdm.context.close();
     }
 
     {

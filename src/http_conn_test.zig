@@ -168,10 +168,11 @@ test "requestAuthorized accepts Bearer, x-api-key, Basic, and query param" {
     try std.testing.expect(requestAuthorized(null, null, false, false, false, false, "", "/v1/chat/completions"));
 }
 
-test "requestAuthorized: --admin-key gates admin routes while keeping LAN inference keyless" {
+test "requestAuthorized: --admin-key gates admin routes including loopback while keeping inference keyless" {
     const t = std.testing;
-    // 1. --admin-key only (no --api-key): inference open, admin gated on non-loopback.
+    // 1. --admin-key only (no --api-key): inference open, admin gated on BOTH loopback and non-loopback.
     try t.expect(requestAuthorized(null, "adm-secret", false, false, false, false, "", "/v1/chat/completions"));
+    try t.expect(requestAuthorized(null, "adm-secret", false, true, false, false, "", "/v1/chat/completions"));
     try t.expect(requestAuthorized(null, "adm-secret", false, false, false, false, "", "/v1/models"));
     try t.expect(requestAuthorized(null, "adm-secret", false, false, false, false, "", "/props"));
     try t.expect(!requestAuthorized(null, "adm-secret", false, false, false, true, "", "/v1/settings"));
@@ -179,24 +180,80 @@ test "requestAuthorized: --admin-key gates admin routes while keeping LAN infere
     try t.expect(requestAuthorized(null, "adm-secret", false, false, false, true, "Authorization: Bearer adm-secret\r\n", "/v1/downloads"));
     try t.expect(requestAuthorized(null, "adm-secret", false, false, false, true, "x-api-key: adm-secret\r\n", "/v1/models/loop/download"));
     try t.expect(requestAuthorized(null, "adm-secret", false, false, false, true, "", "/v1/settings?api_key=adm-secret"));
-    // Loopback exempt unless --api-key-strict is set.
-    try t.expect(requestAuthorized(null, "adm-secret", false, true, false, true, "", "/v1/settings"));
+    // Issue #1645: explicit --admin-key MUST NOT be bypassed on loopback even without --api-key-strict.
+    try t.expect(!requestAuthorized(null, "adm-secret", false, true, false, true, "", "/v1/settings"));
+    try t.expect(!requestAuthorized(null, "adm-secret", false, true, false, true, "Authorization: Bearer wrong\r\n", "/v1/settings"));
+    try t.expect(requestAuthorized(null, "adm-secret", false, true, false, true, "Authorization: Bearer adm-secret\r\n", "/v1/settings"));
     try t.expect(!requestAuthorized(null, "adm-secret", true, true, false, true, "", "/v1/settings"));
     try t.expect(requestAuthorized(null, "adm-secret", true, true, false, true, "Authorization: Bearer adm-secret\r\n", "/v1/settings"));
     // Under --api-key-strict with --admin-key only, inference still stays keyless.
     try t.expect(requestAuthorized(null, "adm-secret", true, true, false, false, "", "/v1/chat/completions"));
 
-    // 2. Both --api-key and --admin-key: inference accepts either; admin requires --admin-key only.
+    // 2. Both --api-key and --admin-key: inference accepts either; admin requires --admin-key everywhere (incl. loopback).
     try t.expect(!requestAuthorized("inf-key", "adm-key", false, false, false, false, "", "/v1/chat/completions"));
     try t.expect(requestAuthorized("inf-key", "adm-key", false, false, false, false, "Authorization: Bearer inf-key\r\n", "/v1/chat/completions"));
     try t.expect(requestAuthorized("inf-key", "adm-key", false, false, false, false, "Authorization: Bearer adm-key\r\n", "/v1/chat/completions"));
+    try t.expect(requestAuthorized("inf-key", "adm-key", false, true, false, false, "", "/v1/chat/completions"));
     try t.expect(!requestAuthorized("inf-key", "adm-key", false, false, false, true, "", "/v1/load-model"));
     try t.expect(!requestAuthorized("inf-key", "adm-key", false, false, false, true, "Authorization: Bearer inf-key\r\n", "/v1/load-model"));
     try t.expect(requestAuthorized("inf-key", "adm-key", false, false, false, true, "Authorization: Bearer adm-key\r\n", "/v1/load-model"));
+    try t.expect(!requestAuthorized("inf-key", "adm-key", false, true, false, true, "", "/v1/load-model"));
+    try t.expect(!requestAuthorized("inf-key", "adm-key", false, true, false, true, "Authorization: Bearer inf-key\r\n", "/v1/load-model"));
+    try t.expect(requestAuthorized("inf-key", "adm-key", false, true, false, true, "Authorization: Bearer adm-key\r\n", "/v1/load-model"));
 
-    // 3. Exempt GET/HEAD with no body stays open regardless of keys or strictness.
+    // 3. --admin-key unset: existing default policy preserved (loopback exempt unless --api-key-strict).
+    try t.expect(requestAuthorized(null, null, false, true, false, true, "", "/v1/settings"));
+    try t.expect(requestAuthorized(null, null, false, false, false, true, "", "/v1/settings"));
+    try t.expect(requestAuthorized("inf-key", null, false, true, false, true, "", "/v1/settings"));
+    try t.expect(!requestAuthorized("inf-key", null, true, true, false, true, "", "/v1/settings"));
+    try t.expect(!requestAuthorized("inf-key", null, false, false, false, true, "", "/v1/settings"));
+    try t.expect(requestAuthorized("inf-key", null, false, false, false, true, "Authorization: Bearer inf-key\r\n", "/v1/settings"));
+
+    // 4. Exempt GET/HEAD with no body stays open regardless of keys or strictness.
     try t.expect(requestAuthorized("inf-key", "adm-key", true, false, true, false, "", "/health"));
     try t.expect(requestAuthorized("inf-key", "adm-key", true, false, true, false, "", "/settings"));
+}
+
+test "issue #1645: requestAuthorizedParsed enforces --admin-key on loopback and preserves unset default" {
+    const t = std.testing;
+    const no_auth = try http_head.parse("GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n");
+    const wrong_auth = try http_head.parse("GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer wrong\r\n\r\n");
+    const api_auth = try http_head.parse("GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer inf-key\r\n\r\n");
+    const admin_auth = try http_head.parse("GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer adm-key\r\n\r\n");
+
+    // --admin-key set: loopback admin requires adm-key (rejects missing, wrong, and --api-key).
+    try t.expect(!sut.requestAuthorizedParsed(null, "adm-key", false, true, false, true, no_auth, "/v1/settings"));
+    try t.expect(!sut.requestAuthorizedParsed(null, "adm-key", false, true, false, true, wrong_auth, "/v1/settings"));
+    try t.expect(sut.requestAuthorizedParsed(null, "adm-key", false, true, false, true, admin_auth, "/v1/settings"));
+    try t.expect(sut.requestAuthorizedParsed(null, "adm-key", false, false, false, true, admin_auth, "/v1/settings"));
+    try t.expect(!sut.requestAuthorizedParsed("inf-key", "adm-key", false, true, false, true, api_auth, "/v1/settings"));
+    try t.expect(sut.requestAuthorizedParsed("inf-key", "adm-key", false, true, false, true, admin_auth, "/v1/settings"));
+    // Non-admin inference stays open on loopback when only --admin-key is set.
+    try t.expect(sut.requestAuthorizedParsed(null, "adm-key", false, true, false, false, no_auth, "/v1/models"));
+
+    // --admin-key unset: loopback stays exempt when strict=false.
+    try t.expect(sut.requestAuthorizedParsed(null, null, false, true, false, true, no_auth, "/v1/settings"));
+    try t.expect(sut.requestAuthorizedParsed("inf-key", null, false, true, false, true, no_auth, "/v1/settings"));
+    try t.expect(!sut.requestAuthorizedParsed("inf-key", null, true, true, false, true, no_auth, "/v1/settings"));
+
+    // Constant-time key comparison rejects length prefixes, extensions, and 1-bit flips.
+    const prefix_auth = try http_head.parse("GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer adm-ke\r\n\r\n");
+    const ext_auth = try http_head.parse("GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer adm-keyx\r\n\r\n");
+    const bitflip_auth = try http_head.parse("GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer adm-kez\r\n\r\n");
+    try t.expect(!sut.requestAuthorizedParsed(null, "adm-key", false, true, false, true, prefix_auth, "/v1/settings"));
+    try t.expect(!sut.requestAuthorizedParsed(null, "adm-key", false, true, false, true, ext_auth, "/v1/settings"));
+    try t.expect(!sut.requestAuthorizedParsed(null, "adm-key", false, true, false, true, bitflip_auth, "/v1/settings"));
+
+    // Both --api-key and --admin-key: non-admin routes accept either key on remote/strict peers (no WebUI conflict).
+    const models_no = try http_head.parse("GET /v1/models HTTP/1.1\r\nHost: 192.0.2.1:12345\r\n\r\n");
+    const models_api = try http_head.parse("GET /v1/models HTTP/1.1\r\nHost: 192.0.2.1:12345\r\nAuthorization: Bearer inf-key\r\n\r\n");
+    const models_adm = try http_head.parse("GET /v1/models HTTP/1.1\r\nHost: 192.0.2.1:12345\r\nAuthorization: Bearer adm-key\r\n\r\n");
+    for ([_]bool{ false, true }) |strict| {
+        const peer_lb = strict; // remote when !strict, loopback when strict
+        try t.expect(!sut.requestAuthorizedParsed("inf-key", "adm-key", strict, peer_lb, false, false, models_no, "/v1/models"));
+        try t.expect(sut.requestAuthorizedParsed("inf-key", "adm-key", strict, peer_lb, false, false, models_api, "/v1/models"));
+        try t.expect(sut.requestAuthorizedParsed("inf-key", "adm-key", strict, peer_lb, false, false, models_adm, "/v1/models"));
+    }
 }
 
 test "routeExists answers endpoint existence without consulting the model" {

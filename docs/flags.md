@@ -22,7 +22,7 @@ A launch flag exists for a real user tradeoff (`--kv-quant`, `--expert-pick-tole
 | `--fast-model <id>` | primary model | Optional model ID for background tasks (e.g. agent context compaction); autoloads only if RAM headroom fits without evicting the primary model. Pins `server.board.fast_model`. | keep |
 | `--api-key <token>` | none (non-empty) | Require auth on every request except `/health` (loopback exempt unless `--api-key-strict`). Empty value refused. | keep |
 | `--api-key-env <VAR>` | none | Read `--api-key` from env var `VAR` so argv does not expose it; unset/empty `VAR` refuses startup. | keep |
-| `--admin-key <token>` | none (non-empty) | Require auth on admin, settings, model-control, and download routes from non-loopback peers (unlocks remote downloads) while keeping inference keyless unless `--api-key` is set. Empty value refused. | keep |
+| `--admin-key <token>` | none (non-empty) | Require auth on admin, settings, model-control, and download routes from every peer including loopback (also unlocks remote downloads) while keeping inference keyless unless `--api-key` is set. Empty value refused. | keep |
 | `--admin-key-env <VAR>` | none | Read `--admin-key` from env var `VAR`; unset/empty `VAR` refuses startup. | keep |
 | `--api-key-strict` | off | Require the key from loopback too. Refused at startup unless `--api-key`, `--api-key-env`, `--admin-key`, or `--admin-key-env` is set. | keep |
 | `--no-metrics` | off (metrics on) | Disable `GET /metrics` and `/metrics.json` (`POST /metrics/enable` re-enables at runtime). | keep |

@@ -2499,6 +2499,32 @@ async function main() {
       const shown = await page.evaluate(() => ({ hidden: document.getElementById('keyOverlay').hidden, err: document.getElementById('keyError').textContent }));
       assert.equal(shown.hidden, true, `the key K is accepted, yet the overlay is back saying "${shown.err}"`);
     });
+    await scenario('issue #1645: --admin-key + --api-key split keeps Chat/Dashboard working and validates admin unlock cleanly', { path: '/chat', open: { storage: { 'sushi-api-key': 'sk-inf' } }, setup: (s) => {
+      const adminOnly = new Set(['/v1/settings', '/v1/prefix-cache', '/v1/downloads', '/v1/load-model', '/v1/tools', '/metrics/enable']);
+      const unauth = { status: 401, contentType: 'application/json', body: JSON.stringify({ error: { message: 'missing or invalid API key' } }) };
+      for (const p of ['/v1/models', '/props', '/metrics.json', ...adminOnly]) {
+        s.state.hooks[p] = () => {
+          const auth = s.calls.at(-1)?.auth;
+          if (adminOnly.has(p)) return auth === 'Bearer adm-boss' ? null : unauth;
+          return (auth === 'Bearer sk-inf' || auth === 'Bearer adm-boss') ? null : unauth;
+        };
+      }
+    } }, async ({ page, server }) => {
+      await settle(page, 4000);
+      assert.ok(server.count('/v1/tools') >= 1, 'startup /v1/tools probe ran');
+      assert.equal(await page.evaluate(() => document.getElementById('keyOverlay').hidden), true, 'startup /v1/tools 401 must not lock Chat or reject stored --api-key');
+      assert.equal(await page.evaluate(() => localStorage.getItem('sushi-api-key')), 'sk-inf', 'stored --api-key survives silent /v1/tools 401');
+      await page.click('#navSettings');
+      await page.waitForFunction(() => !document.getElementById('keyOverlay').hidden);
+      assert.match(await page.textContent('#keyError'), /not accepted/);
+      assert.equal(await page.evaluate(() => localStorage.getItem('sushi-api-key')), null, 'rejected --api-key is cleared from localStorage');
+      await page.fill('#keyInput', 'adm-boss');
+      await page.press('#keyInput', 'Enter');
+      await page.waitForFunction(() => document.getElementById('keyOverlay').hidden);
+      assert.equal(await page.evaluate(() => localStorage.getItem('sushi-api-key')), 'adm-boss', 'valid --admin-key persists in localStorage');
+      await settle(page, 300);
+      assert.equal(await page.evaluate(() => document.getElementById('settingsPanel').hidden), false, 'Settings renders after admin unlock');
+    });
     await scenario('Settings RAM cache size validates decimals, saves, and respects --prefix-cache-mem lock', { path: '/settings' }, async ({ page, server }) => {
       await page.waitForSelector('#cacheMemGb');
       assert.equal(await page.getAttribute('#cacheMemGb', 'placeholder'), 'Default (Off)');
