@@ -3197,10 +3197,19 @@ test "dropping a stacked affine projection returns its bytes" {
     mlx.engine.enabled = true;
     mlx.engine.setOwnWeights(true);
     defer {
+        model_weights_mod.cancelAndJoinAsyncPin();
+        mlx.engine.close();
+        mlx.engine.trim();
         mlx.engine.setOwnWeights(was_own);
         @import("test_support.zig").restoreEngine(was_enabled);
     }
-    var tmp = std.testing.tmpDir(.{});
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const hdr = "{\"model.layers.0.linear_attn.in_proj_z.weight\":{\"dtype\":\"U32\",\"shape\":[96,64],\"data_offsets\":[0,24576]}," ++
         "\"model.layers.0.linear_attn.out_proj.weight\":{\"dtype\":\"U32\",\"shape\":[64],\"data_offsets\":[24576,24832]}}";
@@ -3211,9 +3220,63 @@ test "dropping a stacked affine projection returns its bytes" {
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(dir_path);
 
-    var weights = try loadWeightsFromOpenDir(io, a, tmp.dir, dir_path, false);
-    defer weights.deinit();
-    const held = model.shared().owned_bytes.load(.monotonic);
-    weights.drop("model.layers.0.linear_attn.in_proj_z.weight");
-    try testing.expect(held -| model.shared().owned_bytes.load(.monotonic) >= 24576);
+    const regions0 = ownedRegionCount();
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
+
+    // 1. Catalog load (`loadWeightsFromOpenDir`): stacked U32 projection gets its own pinned region.
+    {
+        var weights = try loadWeightsFromOpenDir(io, a, tmp.dir, dir_path, false);
+        defer weights.deinit();
+        model_weights_mod.joinAndPinPending();
+        try testing.expectEqual(regions0 + 2, ownedRegionCount());
+        const held = model.shared().owned_bytes.load(.monotonic);
+        weights.drop("model.layers.0.linear_attn.in_proj_z.weight");
+        mlx.engine.close();
+        try testing.expectEqual(regions0 + 1, ownedRegionCount());
+        try testing.expect(held -| model.shared().owned_bytes.load(.monotonic) >= 24576);
+    }
+    mlx.engine.close();
+    try testing.expectEqual(regions0, ownedRegionCount());
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+
+    // 2. Single-file load (`loadSafetensorsFile`): matches catalog load symmetrically.
+    {
+        const file_path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir_path}, 0);
+        defer a.free(file_path);
+        var weights = Weights.init(a);
+        defer weights.deinit();
+        try loadSafetensorsFile(a, &weights, file_path.ptr, s, false);
+        model_weights_mod.joinAndPinPending();
+        try testing.expectEqual(regions0 + 2, ownedRegionCount());
+        const held = model.shared().owned_bytes.load(.monotonic);
+        weights.drop("model.layers.0.linear_attn.in_proj_z.weight");
+        mlx.engine.close();
+        try testing.expectEqual(regions0 + 1, ownedRegionCount());
+        try testing.expect(held -| model.shared().owned_bytes.load(.monotonic) >= 24576);
+    }
+    mlx.engine.close();
+    try testing.expectEqual(regions0, ownedRegionCount());
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+
+    // 3. Dense BF16 projection stays packed inside WeightArena beside out_proj (1 shared region).
+    {
+        var bf16_tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer bf16_tmp.cleanup();
+        const bf16_hdr = "{\"model.layers.0.linear_attn.in_proj_z.weight\":{\"dtype\":\"BF16\",\"shape\":[96,128],\"data_offsets\":[0,24576]}," ++
+            "\"model.layers.0.linear_attn.out_proj.weight\":{\"dtype\":\"BF16\",\"shape\":[128],\"data_offsets\":[24576,24832]}}";
+        var bf16_st: [8 + bf16_hdr.len + 24832]u8 = @splat(0);
+        std.mem.writeInt(u64, bf16_st[0..8], bf16_hdr.len, .little);
+        @memcpy(bf16_st[8..][0..bf16_hdr.len], bf16_hdr);
+        try bf16_tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &bf16_st });
+        const bf16_dir = try bf16_tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(bf16_dir);
+
+        var weights = try loadWeightsFromOpenDir(io, a, bf16_tmp.dir, bf16_dir, false);
+        defer weights.deinit();
+        model_weights_mod.joinAndPinPending();
+        try testing.expectEqual(regions0 + 1, ownedRegionCount());
+    }
+    mlx.engine.close();
+    try testing.expectEqual(regions0, ownedRegionCount());
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
 }
