@@ -1236,11 +1236,7 @@ fn downloadOneAttempt(
 fn failJob(job: *Job, message: []const u8) void {
     lock();
     defer unlock();
-    job.current_file = "";
-    job.pid = null;
-    job.state = .failed;
     job.setError(message);
-    job.running = false;
 }
 
 fn readStagedIdentity(allocator: Allocator, io: std.Io, staged_dir: []const u8, entry: *const loop_spec.CatalogEntry) ?loop_spec.ManifestIdentity {
@@ -1256,6 +1252,17 @@ fn readStagedIdentity(allocator: Allocator, io: std.Io, staged_dir: []const u8, 
 }
 
 fn workerRun(io: std.Io, job: *Job) void {
+    var installed = false;
+    // A retry can destroy the job and reuse its staging directory as soon as we publish completion.
+    defer {
+        lock();
+        defer unlock();
+        job.current_file = "";
+        job.pid = null;
+        job.state = if (installed) .idle else .failed;
+        job.running = false;
+    }
+
     const model_dir = std.mem.trimEnd(u8, job.model_path, "/");
     const staged_dir = std.fmt.allocPrint(gpa, "{s}/{s}", .{ model_dir, loop_spec.staged_subdir }) catch {
         failJob(job, "out of memory preparing loop adapter download");
@@ -1270,7 +1277,6 @@ fn workerRun(io: std.Io, job: *Job) void {
         return;
     };
 
-    var installed = false;
     defer if (!installed) loop_spec.removeStagedDir(io, job.model_path);
 
     var revision: ?[]u8 = null;
@@ -1402,12 +1408,6 @@ fn workerRun(io: std.Io, job: *Job) void {
         model_dir,
         loop_spec.baked_subdir,
     });
-    lock();
-    defer unlock();
-    job.state = .idle;
-    job.current_file = "";
-    job.setError("");
-    job.running = false;
 }
 
 pub const StartOutcome = enum { started, already_installed, already_downloading };
@@ -2847,4 +2847,35 @@ test "issue #1601: loop download and upstream manifest check retry anonymously o
         try testing.expect(st.error_msg != null and std.mem.indexOf(u8, st.error_msg.?, "HTTP 401") != null);
         try testing.expect(std.mem.indexOf(u8, st.error_msg.?, "token rejected or expired") != null);
     }
+}
+
+test "loop_download: a cancelled worker keeps the folder reserved through staging cleanup" {
+    const entry = loop_catalog.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    const folder = try FolderId.of(io, path);
+    const job = (try reserveDownloadJob(io, "cancel", path, folder, entry, false, false)).?;
+    defer dropReservedJob(job);
+
+    // Observe the real cleanup synchronously, without racing a polling thread.
+    const Probe = struct {
+        var reserved: ?bool = null;
+
+        fn deleteDir(ctx: ?*anyopaque, dir: std.Io.Dir, name: []const u8) std.Io.Dir.DeleteDirError!void {
+            if (std.mem.eql(u8, name, loop_spec.staged_subdir)) reserved = hasAnyActiveJob();
+            return testing.io.vtable.dirDeleteDir(ctx, dir, name);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirDeleteDir = Probe.deleteDir;
+    Probe.reserved = null;
+    job.cancel.store(true, .monotonic);
+    workerRun(.{ .userdata = io.userdata, .vtable = &vtable }, job);
+    try testing.expectEqual(@as(?bool, true), Probe.reserved);
+    try testing.expect(!hasActiveJobFor(io, &folder));
+    try testing.expectEqual(loop_spec.DownloadState.failed, job.state);
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
 }

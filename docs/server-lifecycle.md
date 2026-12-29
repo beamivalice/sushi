@@ -155,6 +155,7 @@ Pure-Zig macOS menu bar companion (`src/sushibar_main.zig`, `src/sushibar/`), li
 - <a id="threads"></a>**Threads & ownership**:
   - Per-connection threads detach immediately and drain before `scheduler.deinit` (up to `CONN_DRAIN_MS` = 35 s; if connections outlive shutdown, `serve` skips teardown and exits 1 with `ConnectionsOutliveShutdown`).
   - Downloads and catalog refreshes run on detached threads in `downloads.zig` guarded by `RegistryUse` (lint `detached-global-read`).
+  - A loop adapter worker keeps its model folder reserved until staging cleanup finishes, then publishes its final status and releases the reservation under the same lock.
   - Failed submits hand abandoned slots (`Scheduler.abandoned`) and encoded vision arrays (`Scheduler.orphan_vision`) to the inference thread via allocation-free intrusive/fixed lists so GPU resources never free off-thread.
   - Decode tick errors fail only the offending unit (`scheduler.tickUnit`), not unrelated slots.
 - **GPU warm window & idle wired pinning**:
