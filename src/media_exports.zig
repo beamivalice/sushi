@@ -175,7 +175,7 @@ pub const fns = struct {
         io: std.Io,
         vision_hooks: ms.VisionHooks,
         target: mt.EncodeTarget,
-        d: *const mt.DeferredMedia,
+        d: *mt.DeferredMedia,
         consumed_rows: usize,
         steps: mt.EncodeSteps,
     ) anyerror!*mt.MediaEncodeHandle {
