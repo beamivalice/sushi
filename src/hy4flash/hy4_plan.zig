@@ -385,8 +385,23 @@ pub noinline fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter:
         for (plan_host.cliffs.plainJoinedWidths(p.joined, hy4_config.max_concurrent_slots, &plain_buf)) |jw| {
             try measureProbe(m, p, .{ .rows = jw, .readout = ro_all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined });
             probes += 1;
+            if (deep > 1) {
+                // Also cover shallow `p0 < window` / `p0 < thr` (e.g. packed `joinedTail` on short prompts,
+                // where `all_past_pos == false` and `WaveBindings.empty` allocates host buffers).
+                try measureProbe(m, p, .{ .rows = jw, .readout = ro_all, .keep_hidden = m.keep_hidden, .kv = kv, .n = 1, .phase = .joined });
+                probes += 1;
+            }
             if (m.hasLmHead() and jw > @as(usize, @intCast(trellis.project_rows.PROJECT_ROWS_MAX)) and trellis.kernels.gemmNaxOn()) {
                 try measureProbe(m, p, .{ .rows = jw, .readout = ro_all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined, .lm_head_nax = true });
+                probes += 1;
+            }
+        }
+        if (deep > 0) {
+            const cold_jw = @min(p.joined, hy4_config.max_concurrent_slots);
+            try measureProbe(m, p, .{ .rows = cold_jw, .readout = ro_all, .keep_hidden = m.keep_hidden, .kv = kv, .n = 0, .phase = .joined });
+            probes += 1;
+            if (cold_jw > 2) {
+                try measureProbe(m, p, .{ .rows = 2, .readout = ro_all, .keep_hidden = m.keep_hidden, .kv = kv, .n = 0, .phase = .joined });
                 probes += 1;
             }
         }
@@ -563,11 +578,162 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
             }
         }
     }
+    if (@import("hy4_flags.zig").packedPrefillEnvOn()) {
+        try measurePackedWide(m, p, &most, rows);
+    }
     try p.wide_cache.put(p.gpa, rows, most);
     p.envelope_dirty = true;
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
     log.info("[plan] {d}-row prefill region: raw scratch {d} KB, host {d} KB; measured in {d} ms\n", .{ rows, most.scratch >> 10, most.host >> 10, ms });
     return most;
+}
+
+const PackedProbe = struct {
+    widths: []const usize,
+    ns: []const usize,
+    kv: KVQuantConfig,
+    keep_hidden: bool,
+    skip_lm_head: bool,
+};
+
+noinline fn recordPackedPass(
+    m: *Model,
+    gpa: std.mem.Allocator,
+    probe: PackedProbe,
+    reach: usize,
+    fill: core.Fill,
+    ids_kind: Ids,
+    driver: *plan.Driver,
+) !plan_trace.Trace {
+    const max_packed = @import("../prefill_job.zig").PACKED_GROUP_MAX_ROWS;
+    const n = probe.widths.len;
+    if (n < 2 or n > max_packed or probe.ns.len != n) return error.Hy4RowsWidth;
+    var total: usize = 0;
+    for (probe.widths) |w| total += w;
+    if (total == 0) return error.Hy4RowsWidth;
+    const own = m.lendOwn();
+    defer own.end();
+    const keep_was = m.keep_hidden;
+    defer m.keep_hidden = keep_was;
+    m.keep_hidden = probe.keep_hidden;
+    const held = m.logits_fixed;
+    const turn = m.logits_turn;
+    m.logits_fixed = .{ null, null };
+    defer {
+        m.freeLogitsBlocks();
+        m.logits_fixed = held;
+        m.logits_turn = turn;
+    }
+    const reqs = try gpa.alloc(hy4_model.Request, n);
+    defer gpa.free(reqs);
+    var made: usize = 0;
+    defer for (reqs[0..made]) |*r| r.deinit();
+    m.reset();
+    defer m.reset();
+    {
+        var rec = plan.Recorder.begin(gpa);
+        defer rec.deinit();
+        var state_driver: plan.Driver = .{ .gpa = gpa };
+        defer state_driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
+        defer core.endRecording() catch {};
+        for (0..n) |i| {
+            reqs[i] = try hy4_model.Request.init(gpa, 0);
+            made = i + 1;
+            reqs[i].kv = probe.kv;
+            const lent = m.lend(&reqs[i]);
+            defer lent.end();
+            try m.dryState(probe.ns[i], reach);
+            if (m.hasLmHead()) try m.makeRequestLogits(&reqs[i]);
+        }
+        if (held[0] != null) try m.makeLogitsBlocks();
+    }
+    const ids = try gpa.alloc(u32, total);
+    defer gpa.free(ids);
+    spreadIds(&m.config, ids, ids_kind);
+    var groups: [max_packed]hy4_joined.Group = undefined;
+    var at: usize = 0;
+    for (0..n) |i| {
+        const w = probe.widths[i];
+        groups[i] = .{ .request = &reqs[i], .ids = ids[at..][0..w] };
+        at += w;
+    }
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
+        defer core.endRecording() catch {};
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        try @import("hy4_packed_prefill.zig").runDryProbe(m, groups[0..n], ids, probe.skip_lm_head);
+    }
+    return rec.end() catch |e| {
+        if (e == error.PlanEscape) {
+            const ord = rec.escape.?;
+            log.err("[plan] an ask of {d} B outlives a packed prefill of {d} rows ({d} reqs, ordinal {d})\n", .{ rec.asks.items[ord].bytes, total, n, ord });
+        }
+        return e;
+    };
+}
+
+noinline fn measurePackedProbe(m: *Model, p: *const Plans, most: *plan.region.Need, probe: PackedProbe) !void {
+    const Seed = struct { fill: core.Fill, ids: Ids };
+    const Ctx = struct { m: *Model, probe: PackedProbe, reach: usize };
+    const runOne = struct {
+        fn f(c: Ctx, alloc: std.mem.Allocator, seed: Seed, driver: *plan.Driver) !plan_trace.Trace {
+            return recordPackedPass(c.m, alloc, c.probe, c.reach, seed.fill, seed.ids, driver);
+        }
+    }.f;
+    var mm: plan.probe.Mismatch = undefined;
+    var passes = plan.probe.recordChecked(
+        p.gpa,
+        Seed{ .fill = .zeros, .ids = .zeros },
+        Seed{ .fill = .ramp, .ids = .spread },
+        &mm,
+        Ctx{ .m = m, .probe = probe, .reach = p.reach },
+        runOne,
+    ) catch |e| switch (e) {
+        error.ProbeDataSteers => {
+            var total: usize = 0;
+            for (probe.widths) |w| total += w;
+            plan.probe.logDataSteers("[plan]", total, probe.ns[0], mm);
+            return error.Hy4PlanDataSteers;
+        },
+        else => return e,
+    };
+    defer passes.deinit();
+    try plan.probe.foldNeed(p.gpa, most, &passes, p.alignment, p.guard);
+}
+
+fn measurePackedWide(m: *Model, p: *const Plans, most: *plan.region.Need, rows: usize) !void {
+    const min_seg: usize = @as(usize, @intCast(fwd.verify_rows_max)) + 1;
+    if (rows < 2 * min_seg) return;
+    if (m.tp_shard != null or @import("../tp_types.zig").on() or m.tap != null or !m.hasLmHead()) return;
+    if (m.experts) |eng| if (!eng.allResident()) return;
+    const max_packed = @import("../prefill_job.zig").PACKED_GROUP_MAX_ROWS;
+    // 1. Asymmetric mixed-span probe: wide unnormed head (`> span`) + deep sparse tail (`<= gathered_span`),
+    //    exercising mixed `expandMixNorm` + `fwd.norm`, deep score sheets, and both readout/skip paths.
+    const tail_w = @max(min_seg, @min(@as(usize, @intCast(hy4_model.gathered_span)), rows / 2));
+    const head_w = rows - tail_w;
+    if (head_w >= min_seg and tail_w <= p.reach) {
+        const widths = [_]usize{ head_w, tail_w };
+        const ns = [_]usize{ 0, p.reach -| tail_w };
+        try measurePackedProbe(m, p, most, .{ .widths = &widths, .ns = &ns, .kv = p.kv, .keep_hidden = m.keep_hidden, .skip_lm_head = false });
+        try measurePackedProbe(m, p, most, .{ .widths = &widths, .ns = &ns, .kv = p.kv, .keep_hidden = m.keep_hidden, .skip_lm_head = true });
+    }
+    // 2. Max-fanout equal-segment probe: covers 8-way concat, per-request host-ring asks, and uniform `expandNormMixNorm`.
+    const k = @min(max_packed, rows / min_seg);
+    if (k >= 2) {
+        var widths: [max_packed]usize = undefined;
+        var ns: [max_packed]usize = undefined;
+        const base = rows / k;
+        const rem = rows % k;
+        for (0..k) |i| {
+            widths[i] = base + @intFromBool(i < rem);
+            ns[i] = p.reach -| widths[i];
+        }
+        try measurePackedProbe(m, p, most, .{ .widths = widths[0..k], .ns = ns[0..k], .kv = p.kv, .keep_hidden = m.keep_hidden, .skip_lm_head = false });
+    }
 }
 
 const ExecSpec = struct {
@@ -893,6 +1059,43 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     {
         try warmMacroOps(m, gpa, eng, @min(@max(chunk, 1), p.reach), keep_h);
     };
+    if (@import("hy4_flags.zig").packedPrefillEnvOn()) {
+        const wide_chunk: usize = @min(@max(chunk, 1), p.reach);
+        const min_seg: usize = @as(usize, @intCast(fwd.verify_rows_max)) + 1;
+        const res_ok = if (m.experts) |eng| eng.allResident() else true;
+        if (wide_chunk >= 2 * min_seg and res_ok and m.hasLmHead() and m.tap == null) {
+            const max_packed = @import("../prefill_job.zig").PACKED_GROUP_MAX_ROWS;
+            const Ctx = struct { m: *Model, probe: PackedProbe, reach: usize };
+            const runWarm = struct {
+                fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
+                    return recordPackedPass(c.m, alloc, c.probe, c.reach, .zeros, .spread, driver);
+                }
+            }.f;
+            const tail_w = @max(min_seg, @min(@as(usize, @intCast(hy4_model.gathered_span)), wide_chunk / 2));
+            const head_w = wide_chunk - tail_w;
+            if (head_w >= min_seg and tail_w <= p.reach) {
+                const widths = [_]usize{ head_w, tail_w };
+                const ns = [_]usize{ 0, p.reach -| tail_w };
+                var p1 = try plan.probe.recordPasses(gpa, Ctx{ .m = m, .probe = .{ .widths = &widths, .ns = &ns, .kv = p.kv, .keep_hidden = keep_h, .skip_lm_head = false }, .reach = p.reach }, runWarm);
+                passes_ran += p1.traces.len;
+                p1.deinit();
+            }
+            const k = @min(max_packed, wide_chunk / min_seg);
+            if (k >= 2) {
+                var widths: [max_packed]usize = undefined;
+                var ns: [max_packed]usize = undefined;
+                const base = wide_chunk / k;
+                const rem = wide_chunk % k;
+                for (0..k) |i| {
+                    widths[i] = base + @intFromBool(i < rem);
+                    ns[i] = p.reach -| widths[i];
+                }
+                var p2 = try plan.probe.recordPasses(gpa, Ctx{ .m = m, .probe = .{ .widths = widths[0..k], .ns = ns[0..k], .kv = p.kv, .keep_hidden = keep_h, .skip_lm_head = false }, .reach = p.reach }, runWarm);
+                passes_ran += p2.traces.len;
+                p2.deinit();
+            }
+        }
+    }
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
     log.info("[hy4-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ api.engine.pipelinesMade().count - made0, specs.len, passes_ran, ms });
     return true;
@@ -1332,6 +1535,7 @@ pub const EnvelopeKeyInput = struct {
     prefetch_lead_rows: u8 = 0,
     tp_size: u32 = 1,
     has_lm_head: bool = true,
+    packed_prefill: bool = false,
     trunk_rates_hash: [16]u8 = @splat('0'),
     expert_rates_hash: [16]u8 = @splat('0'),
 };
@@ -1552,6 +1756,7 @@ pub noinline fn envelopeKeyFor(
         .prefetch_lead_rows = m.prefetch_lead_rows,
         .tp_size = if (m.tp_shard) |sh| sh.size else 1,
         .has_lm_head = m.hasLmHead(),
+        .packed_prefill = @import("hy4_flags.zig").packedPrefillEnvOn(),
         .trunk_rates_hash = trunkRatesHash(m),
         .expert_rates_hash = expertRatesHash(m),
     });

@@ -38,11 +38,13 @@ pub fn writeGroupBlock(req: *Request, joined: Arr, start: c_int, stop: c_int, ro
 const engram = @import("../engram_types.zig");
 const config = @import("hy4_config.zig");
 
-fn transposeEngram(out: []u32, mixed: []const u32, total: usize, mods: usize, cols: usize) void {
+pub fn transposeEngram(out: []u32, mixed: []const u32, total: usize, mods: usize, cols: usize) void {
     for (0..total) |t| for (0..mods) |m| {
         @memcpy(out[(m * total + t) * cols ..][0..cols], mixed[(t * mods + m) * cols ..][0..cols]);
     };
 }
+
+pub const startMissingEngram = JoinedEngram.startMissing;
 
 // Both layouts are bounded by joined admission and the validated hash geometry.
 // Prefetch copies its spec before returning, so no worker borrows this frame.

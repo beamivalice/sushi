@@ -179,6 +179,35 @@ noinline fn warmJoinedBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig
             }
         }
     }
+    if (dry) {
+        // Also cover cold `p0 == 0` joinedTail and deep sparse `p0 >= thr` (where `w.selected >= 2`
+        // concatenates sparse picks/keep even on `--no-mtp` loads).
+        const thr: usize = @as(usize, self.config.indexer.group_topk) * self.config.indexer.group;
+        const depth_caps = [_]struct { n: usize, reach: usize }{
+            .{ .n = 0, .reach = @max(@as(usize, self.config.window) + 1, 512) },
+            .{ .n = thr + 1, .reach = thr + 64 },
+        };
+        for (depth_caps, 0..) |dc, di| {
+            if (di == 1 and (self.config.sparseCount() == 0 or thr == 0)) continue;
+            for (0..cap) |i| {
+                const lent = self.lend(&reqs[i]);
+                defer lent.end();
+                try self.dryState(dc.n, dc.reach);
+            }
+            const widths = [_]usize{ 2, cap };
+            for (widths, 0..) |dw, wi| {
+                if (wi > 0 and dw == widths[0]) continue;
+                for (0..dw) |i| segs[i] = .{ .request = &reqs[i], .id = 0 };
+                const scope = try GemmScope.begin();
+                defer scope.end();
+                const out = try hy4_joined.extendRows(self, segs[0..dw]);
+                if (out.ctx != null) {
+                    defer api.free(out);
+                    try api.eval(out);
+                }
+            }
+        }
+    }
 }
 
 noinline fn warmDrafterBody(self: *Model, drafter: ?*const hy4_dfly.Drafter, kv: kv_quant.KVQuantConfig) !void {
@@ -503,6 +532,44 @@ noinline fn warmKernelsBody(self: *Model, kv: kv_quant.KVQuantConfig) !void {
         try api.eval(streams);
     }
     try warmSpanTails(self, kv);
+    // Warm multi-way concat kernels across dtypes used by packed prefill (`y` f32/bf16) and joined
+    // sparse picks (`u32`/`bool`) so `ops.warmConcat` populates k=2,3,4,8,16 (+ packed w8) before seal.
+    for ([_]api.Dtype{ .float32, .bfloat16, .uint32, .bool_ }) |dt| {
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const a = try o.zeros(&.{ 1, 4 }, dt);
+        const b = try o.zeros(&.{ 1, 4 }, dt);
+        const joined_ab = try o.concat(&.{ a, b }, 0);
+        try api.eval(joined_ab);
+    }
+    // Warm standalone `fwd.norm` for BF16/F32 attention outputs against `attn.post_norm` (used when
+    // packed prefill mixes `t > span` unnormed segments with `t <= span` already-normed segments).
+    if (api.streamIsGpu(self.s) and self.config.layers > 0) {
+        const dim: c_int = @intCast(self.config.dim);
+        var seen_norm: [8]struct { dt: api.Dtype, eps: u32 } = undefined;
+        var seen_norm_n: usize = 0;
+        for (self.layers[0..self.config.layers]) |*layer| {
+            const wdt = api.dtype(layer.attn.post_norm);
+            const eps_bits: u32 = @bitCast(layer.geometry.eps);
+            var dup = false;
+            for (seen_norm[0..seen_norm_n]) |sn| if (sn.dt == wdt and sn.eps == eps_bits) {
+                dup = true;
+                break;
+            };
+            if (dup) continue;
+            if (seen_norm_n < seen_norm.len) {
+                seen_norm[seen_norm_n] = .{ .dt = wdt, .eps = eps_bits };
+                seen_norm_n += 1;
+            }
+            for ([_]api.Dtype{ .bfloat16, .float32 }) |xdt| {
+                var o: Ops = .{ .s = self.s };
+                defer o.deinit();
+                const x = try o.zeros(&.{ 1, dim }, xdt);
+                const yn = try fwd.norm(&o, x, layer.attn.post_norm, layer.geometry.eps);
+                try api.eval(yn);
+            }
+        }
+    }
     var size: c_int = 16;
     while (size <= 16384) : (size *= 2) {
         var o: Ops = .{ .s = self.s };

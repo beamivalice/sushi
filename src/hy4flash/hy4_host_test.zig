@@ -1703,3 +1703,73 @@ test "hy4flash coolerGap and parseConfig: admit Hy4.1 STQ/BF16 and refuse affine
         try testing.expectEqual(tc.want_gap, cooler_side.formatGap(&parsed_cfg) != null);
     }
 }
+
+test "hy4 packed prefill: boundedLiveMatchPos covers >1024 and >64K continuations and caps 1M-tok scan work" {
+    const packed_prefill = @import("hy4_packed_prefill.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const a = testing.allocator;
+
+    // 1. Envelope key differentiates `packed_prefill = false` vs `true`.
+    const mk: manifest.Key = .{ .scope = @splat('b'), .build = @splat('2') };
+    const env_off = hy4_plan.envelopeKey(.{ .manifest_key = mk, .reach = 8192, .joined = 16, .kv = kv_quant.KVQuantConfig.symI8(), .packed_prefill = false });
+    const env_on = hy4_plan.envelopeKey(.{ .manifest_key = mk, .reach = 8192, .joined = 16, .kv = kv_quant.KVQuantConfig.symI8(), .packed_prefill = true });
+    try testing.expect(!std.mem.eql(u8, &env_off, &env_on));
+
+    // 2. 2500-tok continuation over a 2400-tok parked live seat -> exact match at 2400 (delta = 100 <= 1024).
+    const p2500 = try a.alloc(u32, 2500);
+    defer a.free(p2500);
+    for (p2500, 0..) |*t, i| t.* = @intCast(i + 1);
+    const hit_2500 = packed_prefill.boundedLiveMatchPos(p2500[0..2400], 2400, &.{ 1024, 2048 }, p2500, 1024, packed_prefill.max_hint_scan_tokens);
+    try testing.expectEqual(@as(?usize, 2400), hit_2500.match_pos);
+    try testing.expectEqual(@as(usize, 100), p2500.len -| hit_2500.match_pos.?);
+
+    // 3. 70K-tok continuation over a 69_900-tok parked live seat -> match at 69_900 in O(1)+bounded work (<< 70K).
+    const p70k = try a.alloc(u32, 70_000);
+    defer a.free(p70k);
+    for (p70k, 0..) |*t, i| t.* = @intCast((i * 131) ^ 0x55aa);
+    const hit_70k = packed_prefill.boundedLiveMatchPos(p70k[0..69_900], 69_900, &.{ 65_536, 69_200 }, p70k, 1024, packed_prefill.max_hint_scan_tokens);
+    try testing.expectEqual(@as(?usize, 69_900), hit_70k.match_pos);
+    try testing.expect(hit_70k.scanned < 8192);
+
+    // 4. Divergence at 69_500 with rollback point at 69_200 -> falls back to exact rollback point 69_200 (delta 800 <= 1024).
+    const p70k_div = try a.dupe(u32, p70k);
+    defer a.free(p70k_div);
+    p70k_div[69_500] ^= 1;
+    const hit_rb = packed_prefill.boundedLiveMatchPos(p70k[0..69_900], 69_900, &.{ 65_536, 69_200 }, p70k_div, 1024, packed_prefill.max_hint_scan_tokens);
+    try testing.expectEqual(@as(?usize, 69_200), hit_rb.match_pos);
+    try testing.expectEqual(@as(usize, 800), p70k_div.len -| hit_rb.match_pos.?);
+
+    // 5. O(1) fast-reject on 1M-tok mismatched seat (divergent token at `min_pos - 1`) touches <= 6 tokens.
+    const p1m = try a.alloc(u32, 1_000_000);
+    defer a.free(p1m);
+    for (p1m, 0..) |*t, i| t.* = @intCast(i & 0x1ffff);
+    const seat_1m = try a.dupe(u32, p1m[0..999_900]);
+    defer a.free(seat_1m);
+    seat_1m[1_000_000 - 1024 - 1] ^= 0x1;
+    const miss_o1 = packed_prefill.boundedLiveMatchPos(seat_1m, 999_900, &.{}, p1m, 1024, packed_prefill.max_hint_scan_tokens);
+    try testing.expectEqual(@as(?usize, null), miss_o1.match_pos);
+    try testing.expect(miss_o1.scanned <= 8);
+
+    // 6. Adversarial 1M-tok seat matching all probes but differing at `min_pos - 100` stays strictly bounded (< 5K scans).
+    seat_1m[1_000_000 - 1024 - 1] ^= 0x1;
+    seat_1m[1_000_000 - 1024 - 100] ^= 0x1;
+    const miss_adv = packed_prefill.boundedLiveMatchPos(seat_1m, 999_900, &.{}, p1m, 1024, packed_prefill.max_hint_scan_tokens);
+    try testing.expectEqual(@as(?usize, null), miss_adv.match_pos);
+    try testing.expect(miss_adv.scanned <= 4096);
+
+    // 7. Budget-skip on an oversized seat charges only the O(1) probe checks, preserving budget for later seats,
+    //    and `bestLiveSeatDelta` picks the deepest matching seat (smallest delta) instead of stopping at the first match.
+    const over_budget = packed_prefill.boundedLiveMatchPos(p2500[0..2400], 2400, &.{}, p2500, 1024, 1000);
+    try testing.expectEqual(@as(?usize, null), over_budget.match_pos);
+    try testing.expect(over_budget.scanned <= 8);
+
+    const seats_multi = [_]packed_prefill.LiveSeatHint{
+        .{ .tokens = p2500[0..1700], .live_pos = 1700, .points = &.{} }, // delta 800
+        .{ .tokens = p2500[0..2400], .live_pos = 2400, .points = &.{} }, // delta 100 (deepest)
+        .{ .tokens = p2500[0..1800], .live_pos = 1800, .points = &.{} }, // shorter than best -> O(1) skip
+    };
+    try testing.expectEqual(@as(?usize, 100), packed_prefill.bestLiveSeatDelta(&seats_multi, p2500, 1024, packed_prefill.max_hint_scan_tokens));
+    // Budget exhausted while trying to improve on seat 1 still returns seat 0's valid delta (800).
+    try testing.expectEqual(@as(?usize, 800), packed_prefill.bestLiveSeatDelta(&seats_multi, p2500, 1024, 2000));
+}

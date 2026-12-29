@@ -1435,6 +1435,37 @@ test "queue_ops: syncParked keeps VisionEmbCache bytes on the ledger (parked_hos
     try testing.expectEqual(@as(u64, 0), l.of(.parked));
 }
 
+/// Picks the next unvisited queued prefill slot of `lead` whose estimated uncached width (from `tokensFn`,
+/// honoring arch-supplied `packed_tokens_hint` deltas for pre-restore prompts) fits within `max_tokens`.
+pub fn pickPackedRecruitSlot(
+    prefilling: []const *Slot,
+    lead: *const LoadedModel,
+    visited: []const *Slot,
+    group_n: usize,
+    chunk_tokens: usize,
+    max_tokens: usize,
+    comptime tokensFn: fn (*const Slot) ?usize,
+    comptime isMemberFn: fn (*const Slot, *const anyopaque) bool,
+    member_ctx: *const anyopaque,
+) ?*Slot {
+    for (prefilling) |slot| {
+        if (slot.model != lead) continue;
+        var seen = false;
+        for (visited) |v| {
+            if (v == slot) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        if (isMemberFn(slot, member_ctx)) continue;
+        const est_tok = tokensFn(slot) orelse continue;
+        if (max_tokens > 0 and group_n > 0 and chunk_tokens +| est_tok > max_tokens) continue;
+        return slot;
+    }
+    return null;
+}
+
 test "queue_ops: activeDecoderCount matches hasActiveDecoders across models and slot exclusions" {
     const testing = std.testing;
 
@@ -1511,4 +1542,135 @@ test "queue_ops: activeDecoderCount matches hasActiveDecoders across models and 
     s_active_b.finished = true;
     try testing.expectEqual(@as(u32, 0), activeDecoderCount(&sch));
     try testing.expect(!hasActiveDecoders(&sch));
+}
+
+test "queue_ops: pickPackedRecruitSlot honors packed_tokens_hint for >1024 and >64K restored prompts" {
+    const testing = std.testing;
+    const sched_types = @import("../arch/sched_types.zig");
+
+    var model = LoadedModel{
+        .allocator = testing.allocator,
+        .id = "hy4-packed-test",
+        .path = "/tmp/hy4-packed-test",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    var other_model = model;
+    other_model.id = "other-model";
+
+    const prompt_2500 = try testing.allocator.alloc(u32, 2500);
+    defer testing.allocator.free(prompt_2500);
+    @memset(prompt_2500, 7);
+    const prompt_70k = try testing.allocator.alloc(u32, 70_000);
+    defer testing.allocator.free(prompt_70k);
+    @memset(prompt_70k, 9);
+    const prompt_short = try testing.allocator.alloc(u32, 300);
+    defer testing.allocator.free(prompt_short);
+    @memset(prompt_short, 5);
+
+    var slot_2500 = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot_2500.full_prompt = prompt_2500;
+    slot_2500.cached_tokens = 0; // pre-restore
+
+    var slot_70k = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot_70k.full_prompt = prompt_70k;
+    slot_70k.cached_tokens = 0; // pre-restore
+
+    var slot_short = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot_short.full_prompt = prompt_short;
+    slot_short.cached_tokens = 0;
+
+    var slot_other = Slot.initForTest(testing.io, testing.allocator, &other_model);
+    slot_other.full_prompt = prompt_short;
+
+    // 1. Arch that writes `packed_tokens_hint` (like Hy4.1 live-seat precheck):
+    //    2500-tok prompt with 2400 cached -> delta 100; 70K-tok prompt with 69_800 cached -> delta 200.
+    const HintedArch = struct {
+        fn eligible(view: *const sched_types.SlotConstView) bool {
+            const rem = view.full_prompt.len -| view.cached_tokens;
+            const match_pos: usize = if (rem == 2500) 2400 else if (rem == 70_000) 69_800 else return rem <= 1024;
+            const delta = rem -| match_pos;
+            if (delta > 1024) return false;
+            if (view.packed_tokens_hint) |out| out.* = delta;
+            return true;
+        }
+        fn tokens(s: *const Slot) ?usize {
+            return sched.packedPrefillTokensWith(s, eligible);
+        }
+    };
+    const NoMember = struct {
+        fn isMember(_: *const Slot, _: *const anyopaque) bool {
+            return false;
+        }
+    };
+    var dummy: u8 = 0;
+
+    try testing.expectEqual(@as(?usize, 100), HintedArch.tokens(&slot_2500));
+    try testing.expectEqual(@as(?usize, 200), HintedArch.tokens(&slot_70k));
+
+    // With max_tokens = 1024 and group already holding 800 chunk tokens:
+    // - slot_other (wrong model) is skipped
+    // - slot_2500 (full_prompt.len=2500 > 1024, hinted delta=100, 800+100 <= 1024) IS recruited!
+    const prefilling = [_]*Slot{ &slot_other, &slot_2500, &slot_70k, &slot_short };
+    const picked1 = pickPackedRecruitSlot(&prefilling, &model, &.{}, 1, 800, 1024, HintedArch.tokens, NoMember.isMember, &dummy);
+    try testing.expectEqual(@as(?*Slot, &slot_2500), picked1);
+
+    // Once slot_2500 is visited (chunk_tokens now 824), slot_70k (full_prompt.len=70000 > 64K, hinted delta=200,
+    // 824+200 == 1024 <= 1024) IS recruited!
+    const visited1 = [_]*Slot{&slot_2500};
+    const picked2 = pickPackedRecruitSlot(&prefilling, &model, &visited1, 2, 824, 1024, HintedArch.tokens, NoMember.isMember, &dummy);
+    try testing.expectEqual(@as(?*Slot, &slot_70k), picked2);
+
+    // If chunk_tokens is 825, slot_70k (825+200 > 1024) and slot_short (825+300 > 1024) are both skipped.
+    const picked3 = pickPackedRecruitSlot(&prefilling, &model, &visited1, 2, 825, 1024, HintedArch.tokens, NoMember.isMember, &dummy);
+    try testing.expectEqual(@as(?*Slot, null), picked3);
+
+    // 2. Arch that does NOT write `packed_tokens_hint` (like DSv4.1): preserves default `full_prompt.len -| cached_tokens`.
+    const PlainArch = struct {
+        fn eligible(view: *const sched_types.SlotConstView) bool {
+            return (view.full_prompt.len -| view.cached_tokens) <= 1024;
+        }
+        fn tokens(s: *const Slot) ?usize {
+            return sched.packedPrefillTokensWith(s, eligible);
+        }
+    };
+    try testing.expectEqual(@as(?usize, null), PlainArch.tokens(&slot_2500));
+    try testing.expectEqual(@as(?usize, 300), PlainArch.tokens(&slot_short));
+    const picked_plain = pickPackedRecruitSlot(&prefilling, &model, &.{}, 1, 700, 1024, PlainArch.tokens, NoMember.isMember, &dummy);
+    try testing.expectEqual(@as(?*Slot, &slot_short), picked_plain);
+
+    // 3. Already-visited slots and group members skip `tokensFn`, and huge estimates saturate safely without overflow.
+    const GuardedTokens = struct {
+        var calls: usize = 0;
+        fn tokens(s: *const Slot) ?usize {
+            calls += 1;
+            if (s.full_prompt.len == 2500) return std.math.maxInt(usize);
+            return 300;
+        }
+    };
+    const MemberOfPtr = struct {
+        fn isMember(s: *const Slot, ctx: *const anyopaque) bool {
+            const target: *const Slot = @ptrCast(@alignCast(ctx));
+            return s == target;
+        }
+    };
+    GuardedTokens.calls = 0;
+    const visited_short = [_]*Slot{&slot_short};
+    const picked_guarded = pickPackedRecruitSlot(&prefilling, &model, &visited_short, 1, 800, 1024, GuardedTokens.tokens, MemberOfPtr.isMember, &slot_70k);
+    try testing.expectEqual(@as(?*Slot, null), picked_guarded);
+    try testing.expectEqual(@as(usize, 1), GuardedTokens.calls);
 }

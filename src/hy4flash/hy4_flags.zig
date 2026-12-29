@@ -7,7 +7,13 @@ const hy4_config = @import("hy4_config.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const arch_serve = @import("../arch/handle.zig");
+const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
+
+/// Whether `SUSHI_HY4_PACKED_PREFILL=1` is set in the process environment (stateless, safe across units).
+pub fn packedPrefillEnvOn() bool {
+    return io_util.diagEnvOn("SUSHI_HY4_PACKED_PREFILL");
+}
 
 pub fn cacheGeometry(config: *const model.ModelConfig) flags.CacheGeometry {
     const c = hy4_config.ofPtr(config) orelse return .{};

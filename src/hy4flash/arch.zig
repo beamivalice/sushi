@@ -261,6 +261,8 @@ pub fn drafterOn(config: *const Config) bool {
     return config.stream_mtp_head and c.dfly.layers > 0;
 }
 
+pub const resetColdRequest = HostSpec.resetColdRequest;
+
 const HostSpec = struct {
     pub const arch_field = "hy4flash";
     pub const Model = @import("hy4_model.zig").Model;
@@ -347,6 +349,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     }
     cooler_pipelines.addQuantConfigDigest(&d, config);
     cooler_pipelines.addRecipeEnv(&d);
+    if (flags.packedPrefillEnvOn()) d.addInt("packed prefill", 1);
     return d.hex();
 }
 
@@ -377,6 +380,7 @@ fn archWarmMarkerFor(
     }
     if (dfly_on) if (drafter_banks) |h| d.add("dfly banks", &h);
     if (trunk_rates) |h| d.add("trunk banks", &h);
+    d.addInt("packed prefill warm", 1);
     return d.hex();
 }
 

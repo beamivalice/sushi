@@ -1647,7 +1647,7 @@ pub const Model = struct {
     /// span read), in one batch with the forward's `logits` when it reads any: a graph keeps the chunk's inputs alive
     /// until something reads it, and the state is billed as its arrays alone (`hy4_ledger.stateBytes`). A submit, not a
     /// wait: the caller's read of the logits is the forward's one.
-    fn submitState(self: *Model, logits: ?Arr) !void {
+    pub fn submitState(self: *Model, logits: ?Arr) !void {
         const req_ = self.req();
         var pending: [1 + max_layers * hy4_kv.max_state_arrays]Arr = undefined;
         var n: usize = 0;
@@ -2209,6 +2209,10 @@ pub const Model = struct {
         defer exact.end();
         const front = try self.layerFrontWith(l, hs, pre, rows, t, n, p0, null, engram_pf);
         defer front.deinit();
+        return self.finishLayer(l, front, ahead);
+    }
+
+    pub fn finishLayer(self: *Model, l: usize, front: Front, ahead: bool) !Passed {
         const c = self.config;
         const next: ?fwd.NextMix = if (ahead) .{ .mix = self.layers[l + 1].mix_attn, .n = @intCast(c.hc_mult), .magnitude = c.hc_magnitude, .eps = c.hc_eps, .norm_eps = c.eps, .norm_w = self.layers[l + 1].input_norm } else null;
         const fy = try hy4_moe.ffnFor(self.moeCtx(), l, front.x, .{ .h = front.mid, .post = front.post, .next = next });
@@ -2267,6 +2271,18 @@ pub const Model = struct {
         return o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, null));
     }
 
+    pub const PackedAttn = struct {
+        y: Arr = api.none,
+        unnormed: bool = false,
+
+        pub fn deinit(self: *PackedAttn) void {
+            if (self.y.ctx != null) {
+                api.free(self.y);
+                self.y = api.none;
+            }
+        }
+    };
+
     pub const FrontIn = struct {
         h: Arr,
         post_a: Arr,
@@ -2278,7 +2294,7 @@ pub const Model = struct {
         gated: ?*Arr = null,
     };
 
-    const AttnMode = enum { sync, async_tp_local };
+    const AttnMode = enum { sync, async_tp_local, packed_wide };
 
     const EngramSlice = struct {
         table_rows: Arr,
@@ -2312,6 +2328,17 @@ pub const Model = struct {
     /// `layerFront` with `pre`, the attention mix and norm of `hs` the layer before ran (no Engram delta between).
     pub fn layerFrontWith(self: *Model, l: usize, hs: Arr, pre: ?fwd.Mixed, rows: ?EngramRows, t: c_int, n: c_int, p0: c_int, joined: ?FrontIn, engram_pf: ?*engram_mod.Prefetch) !Front {
         return self.layerFrontWithChunk(l, hs, pre, rows, t, n, p0, joined, engram_pf, @intCast(p0), 0, true);
+    }
+
+    /// Runs Phases 1 and 2 (attention + `W_o`) for one segment of a packed wide prefill, returning only
+    /// `[t, D]` `y` (`unnormed == true` when `post_proj_norm` is deferred for one whole-batch `expandNormMixNorm`,
+    /// false when already post-normed to f32). Avoids per-request `[t, HC, D]` expansion and 3-way front concats.
+    pub fn layerAttnPacked(self: *Model, l: usize, hs: Arr, pre: fwd.Mixed, t: c_int, n: c_int, p0: c_int) !PackedAttn {
+        var attn = try self.layerAttnPhase(l, hs, pre, null, t, n, p0, null, null, @intCast(p0), 0, .packed_wide, null, true);
+        defer attn.deinit();
+        const y = attn.y;
+        attn.y = api.none;
+        return .{ .y = y, .unnormed = attn.fuse_o_norm };
     }
 
     /// `layerFrontWith` with explicit Engram prefetch grid position `pf_at`, multi-span chunk index
@@ -2618,7 +2645,7 @@ pub const Model = struct {
             defer o.deinit();
             in.gate = if (joined) |j| j.gate else try attn_held.own(try o.result(try fwd.linearSpans(&o, x_bf orelse x, L.attn.gate, span)));
             in.kv_b32 = if (t > 1 and !fwd.absorbServes(self.s, L.attn.kv_b, L.geometry, t) and !((core_keys != null or direct_layer) and fwd.coreAbsorbServes(self.s, L.attn.kv_b, L.geometry, t))) try attn_held.own(try o.result(try o.cast(L.attn.kv_b, .float32))) else null;
-            in.whole = mode == .sync and t <= span;
+            in.whole = (mode == .sync or mode == .packed_wide) and t <= span;
             in.index = null;
             in.hw_pre = hw_pre;
             in.hold = if (joined) |j| j.gated else null;
@@ -2645,7 +2672,7 @@ pub const Model = struct {
             defer o.deinit();
             if (tp_mod.on()) {
                 if (api.streamIsGpu(self.s)) in.o_left = &o_left;
-            } else if (fwd.oPartsReady(&o, h, L.mix_ffn, L.attn)) {
+            } else if (mode == .sync and fwd.oPartsReady(&o, h, L.mix_ffn, L.attn)) {
                 in.o_left = &o_left;
             }
         }
