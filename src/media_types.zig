@@ -41,6 +41,7 @@ pub const VisionEncodeBillFn = ms.VisionEncodeBillFn;
 pub const VisionFitFaultFn = ms.VisionFitFaultFn;
 pub const DecodeGate = ms.DecodeGate;
 pub const KeyWindowGate = ms.KeyWindowGate;
+pub const RetainedDecodedBudget = ms.RetainedDecodedBudget;
 pub const SharedState = ms.SharedState;
 pub const state_cell = ms.state_cell;
 pub const shared = ms.shared;
@@ -501,6 +502,21 @@ pub fn freeDecodedImages(allocator: std.mem.Allocator, decoded: []?chat_mod.Imag
     if (decoded.len != 0) allocator.free(decoded);
 }
 
+/// Retained decoded pixels from keying plus their byte reservation in `retained_decoded_budget`.
+pub const RetainedDecoded = struct {
+    images: []?chat_mod.ImageData = &.{},
+    budget_bytes: u64 = 0,
+
+    pub fn deinit(self: *RetainedDecoded, allocator: std.mem.Allocator) void {
+        freeDecodedImages(allocator, self.images);
+        self.images = &.{};
+        if (self.budget_bytes != 0) {
+            ms.shared().retained_decoded_budget.release(self.budget_bytes);
+            self.budget_bytes = 0;
+        }
+    }
+};
+
 /// A request's media, encoded on the inference thread once prefix restore fixes which blocks remain.
 pub const DeferredMedia = struct {
     allocator: std.mem.Allocator,
@@ -509,11 +525,17 @@ pub const DeferredMedia = struct {
     blocks: []const MediaBlock,
     /// Decoded pixels kept from keying when the request's images fit one decode window; parallel to `images`.
     decoded: []?chat_mod.ImageData = &.{},
+    /// Bytes reserved against `media_state.shared().retained_decoded_budget` for `decoded`.
+    decoded_budget_bytes: u64 = 0,
     decode_ns: u64 = 0,
 
     pub fn releaseDecoded(self: *DeferredMedia) void {
         freeDecodedImages(self.allocator, self.decoded);
         self.decoded = &.{};
+        if (self.decoded_budget_bytes != 0) {
+            ms.shared().retained_decoded_budget.release(self.decoded_budget_bytes);
+            self.decoded_budget_bytes = 0;
+        }
     }
 
     pub fn deinit(self: *DeferredMedia) void {

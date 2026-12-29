@@ -637,6 +637,7 @@ test "an encode uses pixels retained from keying instead of decoding the files a
             return mlx.mlx_array_data_float32(arr).?[0 .. @as(usize, @intCast(shape[1])) * 4];
         }
     };
+    Probe.decodes.store(0, .monotonic);
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.io = testing.io;
     sch.allocator = testing.allocator;
@@ -667,6 +668,7 @@ test "an encode uses pixels retained from keying instead of decoding the files a
         decoded[i] = .{ .pixels = pixels, .width = width, .height = 1 };
     }
     var media = DeferredMedia{ .allocator = testing.allocator, .images = &files, .videos = &.{}, .blocks = &blocks, .decoded = decoded };
+    defer media.releaseDecoded();
     var refusal: ?MediaRefusal = null;
     const got = try encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal);
     defer _ = mlx.mlx_array_free(got.embeddings.?);
@@ -680,6 +682,149 @@ test "an encode uses pixels retained from keying instead of decoding the files a
             try testing.expectEqual(id, rows[at * 4]);
             try testing.expectEqual(@as(f32, @floatFromInt(r)), rows[at * 4 + 1]);
             at += 1;
+        }
+    }
+}
+
+test "mixed pre-decoded and retained undecoded images encode at exact indices and release retained budget" {
+    const Probe = struct {
+        var decodes = std.atomic.Value(usize).init(0);
+        fn decode(allocator: std.mem.Allocator, file: []const u8, _: *const ModelConfig) ?chat_mod.ImageData {
+            _ = decodes.fetchAdd(1, .monotonic);
+            const pixels = allocator.alloc(u8, 1) catch return null;
+            pixels[0] = file[0];
+            return .{ .pixels = pixels, .width = file[1], .height = 1 };
+        }
+        fn tower(img: VisionImagePixels) anyerror!mlx.mlx_array {
+            if (img.undecoded) return error.TowerGotAFile;
+            var data: [64]f32 = undefined;
+            const rows: usize = img.width;
+            for (0..rows) |r| {
+                data[r * 4 + 0] = @floatFromInt(img.pixels[0]);
+                data[r * 4 + 1] = @floatFromInt(r);
+                data[r * 4 + 2] = 0;
+                data[r * 4 + 3] = 0;
+            }
+            return mlx.mlx_array_new_data(&data, &[_]c_int{ 1, @intCast(rows), 4 }, 3, .float32);
+        }
+        fn available(_: *const ModelConfig) u64 {
+            return std.math.maxInt(u64);
+        }
+        fn rowsOf(arr: mlx.mlx_array) []const f32 {
+            _ = mlx.mlx_array_eval(arr);
+            const shape = mlx.getShape(arr);
+            return mlx.mlx_array_data_float32(arr).?[0 .. @as(usize, @intCast(shape[1])) * 4];
+        }
+    };
+    Probe.decodes.store(0, .monotonic);
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.io = testing.io;
+    sch.allocator = testing.allocator;
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.engine.stream() };
+    model.vision_encoder = &encoder;
+    vq.vision_block_test_hook = Probe.tower;
+    sch.services.vision.encode_available = media_state.VisionHooks.wrapEncodeAvailable(Probe.available);
+    sch.services.vision.image_decode = media_state.VisionHooks.wrapImageDecode(Probe.decode);
+    defer vq.vision_block_test_hook = null;
+
+    // 4 images: indices 0 & 2 pre-decoded (undecoded=false), indices 1 & 3 undecoded with retained pixels.
+    const n = 4;
+    var raw_files: [n][2]u8 = undefined;
+    var images: [n]chat_mod.ImageData = undefined;
+    var blocks: [n]MediaBlock = undefined;
+    const budget = &media_state.shared().retained_decoded_budget;
+    const base_used = budget.used();
+
+    const makeDecoded = struct {
+        fn run() !struct { decoded: []?chat_mod.ImageData, reserved: u64 } {
+            const d = try testing.allocator.alloc(?chat_mod.ImageData, n);
+            @memset(d, null);
+            errdefer mt.freeDecodedImages(testing.allocator, d);
+            for ([_]usize{ 1, 3 }) |idx| {
+                const px = try testing.allocator.alloc(u8, 1);
+                px[0] = @intCast(idx + 1);
+                d[idx] = .{ .pixels = px, .width = @intCast(idx + 1), .height = 1 };
+            }
+            const reserved: u64 = 2;
+            try testing.expect(media_state.shared().retained_decoded_budget.tryAcquire(reserved));
+            return .{ .decoded = d, .reserved = reserved };
+        }
+    };
+
+    for (0..n) |i| {
+        const id: u8 = @intCast(i + 1);
+        const width: u8 = @intCast(i + 1);
+        raw_files[i] = .{ id, width };
+        images[i] = if (i % 2 == 0)
+            .{ .pixels = raw_files[i][0..1], .width = width, .height = 1, .undecoded = false }
+        else
+            .{ .pixels = &raw_files[i], .width = width, .height = 1, .undecoded = true };
+        blocks[i] = .{ .kind = .image, .rows = width };
+    }
+
+    // Full encode: zero re-decodes, exact per-image ordering, and retained budget released on MediaEncode.end.
+    {
+        const kept = try makeDecoded.run();
+        var media = DeferredMedia{
+            .allocator = testing.allocator,
+            .images = &images,
+            .videos = &.{},
+            .blocks = &blocks,
+            .decoded = kept.decoded,
+            .decoded_budget_bytes = kept.reserved,
+        };
+        defer media.releaseDecoded();
+        try testing.expectEqual(base_used + kept.reserved, budget.used());
+        var refusal: ?MediaRefusal = null;
+        const got = try encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal);
+        defer _ = mlx.mlx_array_free(got.embeddings.?);
+        try testing.expectEqual(@as(usize, 0), Probe.decodes.load(.monotonic));
+        try testing.expectEqual(@as(usize, 0), media.decoded.len);
+        try testing.expectEqual(@as(u64, 0), media.decoded_budget_bytes);
+        try testing.expectEqual(base_used, budget.used());
+        const rows = Probe.rowsOf(got.embeddings.?);
+        var at: usize = 0;
+        for (0..n) |i| {
+            const id: f32 = @floatFromInt(i + 1);
+            for (0..i + 1) |r| {
+                try testing.expectEqual(id, rows[at * 4]);
+                try testing.expectEqual(@as(f32, @floatFromInt(r)), rows[at * 4 + 1]);
+                at += 1;
+            }
+        }
+    }
+
+    // Partial prefix restore skipping images 0 & 1 (rows = 1 + 2 = 3): encodes images 2 & 3 with 0 re-decodes.
+    {
+        const kept = try makeDecoded.run();
+        var media = DeferredMedia{
+            .allocator = testing.allocator,
+            .images = &images,
+            .videos = &.{},
+            .blocks = &blocks,
+            .decoded = kept.decoded,
+            .decoded_budget_bytes = kept.reserved,
+        };
+        defer media.releaseDecoded();
+        var refusal: ?MediaRefusal = null;
+        const got = try encodeMediaAfterRestore(&sch, &model, &media, 3, .{}, &refusal);
+        defer _ = mlx.mlx_array_free(got.embeddings.?);
+        try testing.expectEqual(@as(usize, 0), Probe.decodes.load(.monotonic));
+        try testing.expectEqual(@as(usize, 3), got.skipped_rows);
+        try testing.expectEqual(base_used, budget.used());
+        const rows = Probe.rowsOf(got.embeddings.?);
+        var at: usize = 0;
+        for (2..n) |i| {
+            const id: f32 = @floatFromInt(i + 1);
+            for (0..i + 1) |r| {
+                try testing.expectEqual(id, rows[at * 4]);
+                try testing.expectEqual(@as(f32, @floatFromInt(r)), rows[at * 4 + 1]);
+                at += 1;
+            }
         }
     }
 }
