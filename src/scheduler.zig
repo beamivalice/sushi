@@ -152,6 +152,7 @@ fn slotPrefixView(slot: *Slot) prefix_ops.PrefixSlot {
         .facts = slot.facts,
         .vision_key = slot.vision_key,
         .cache_key = slot.cache_key,
+        .no_store_prefix_cache = slot.no_store_prefix_cache,
         .media_start = slot.media_start,
         .has_tools = slot.has_tools,
         .restored_disk = &slot.restored_disk,

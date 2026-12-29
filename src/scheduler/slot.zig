@@ -1,6 +1,7 @@
 //! Concrete per-request `Slot` state, `SubmitParams`, the tagged `ExecPhase`
 //! lifecycle union, and the idempotent `runFinalizeOnce` finalization core.
 const std = @import("std");
+const request_parse = @import("../request_parse.zig");
 const arch_drafter = @import("../arch/drafter.zig");
 const arch_handle = @import("../arch/handle.zig");
 const arch_prefix = @import("../arch/prefix.zig");
@@ -574,6 +575,8 @@ pub const SubmitParams = struct {
     cache_key: u64 = 0,
     /// Client supplied token ids directly: never respelled by `respellPrompt`.
     keep_ids: bool = false,
+    /// Per-request prefix-cache policy override (null = inherit connection-thread mode).
+    prefix_cache_mode: ?request_parse.PrefixCacheMode = null,
     /// Interleaved M-RoPE table + decode delta; `mrope_pos` ownership transfers to slot.
     mrope_pos: ?[]const i32 = null,
     mrope_total: usize = 0,
@@ -663,6 +666,8 @@ pub const Slot = struct {
     forward_refusal: ?forward_refusal_mod.Text = null,
     vision_key: u64,
     cache_key: u64 = 0,
+    /// True when the request asked not to persist its KV/SSM state (`read-only` or `bypass`).
+    no_store_prefix_cache: bool = false,
     /// Hot-cache entry restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     /// True when `restored_entry` was restored whole so reservation covers `e.tokens.len`.
@@ -810,6 +815,7 @@ pub const Slot = struct {
         const eos_owned = try allocator.dupe(u32, params.eos_token_ids);
         errdefer allocator.free(eos_owned);
 
+        const cache_mode = params.prefix_cache_mode orelse request_parse.current_prefix_cache_mode;
         slot.* = .{
             .allocator = allocator,
             .io = io,
@@ -823,6 +829,7 @@ pub const Slot = struct {
             .deferred_media = params.deferred_media,
             .vision_key = params.vision_key,
             .cache_key = params.cache_key,
+            .no_store_prefix_cache = cache_mode != .read_write,
             .may_continue = params.may_continue,
             .continuation_of = params.continuation_of,
             .media_start = media_start,
@@ -851,7 +858,7 @@ pub const Slot = struct {
                 .drafter_block_size = params.drafter_block_size,
                 .mtp_depth = params.mtp_depth,
             },
-            .exec_phase = .{ .pending = .{ .keep_ids = params.keep_ids } },
+            .exec_phase = .{ .pending = .{ .keep_ids = params.keep_ids, .skip_prefix_cache = cache_mode == .bypass } },
             .cached_tokens = params.cached_tokens,
             .state = .pending_prefill,
             .out_mu = .init,

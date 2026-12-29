@@ -1452,6 +1452,9 @@ pub fn handleConnection(
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
     stream.served_model = if (lm.config) |cfg| request_policy.servedModelId(lm, cfg) else if (lm.id.len > 0) lm.id else null;
     defer stream.served_model = null;
+    const prev_prefix_cache_mode = request_parse.current_prefix_cache_mode;
+    request_parse.current_prefix_cache_mode = request_parse.resolvePrefixCacheMode(headers, request_body);
+    defer request_parse.current_prefix_cache_mode = prev_prefix_cache_mode;
 
     const text_gen_reject: ?[]const u8 = textGenRejectReason(textGenTargetOf(lm));
     if (is_text_gen and is_post) {

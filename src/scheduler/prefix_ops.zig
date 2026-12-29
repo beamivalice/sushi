@@ -67,6 +67,7 @@ pub const PrefixSlot = struct {
     facts: slot_mod.Facts = .{},
     vision_key: u64 = 0,
     cache_key: u64 = 0,
+    no_store_prefix_cache: bool = false,
     media_start: ?usize = null,
     has_tools: bool = false,
     restored_disk: *?kv_disk_cache.RestoredRows,
@@ -362,6 +363,7 @@ var write_through_span_declined_logged = std.atomic.Value(bool).init(false);
 /// The one gate for the write-through: SSD-first + a live writer + a disk tier + a new span
 /// worth at least one chunk.
 pub fn writeThroughArmed(slot: *const PrefixSlot, new_span: usize) bool {
+    if (slot.no_store_prefix_cache) return false;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return false;
     if (!hc.ssd_first) return false;
     const d = if (hc.disk) |*dd| dd else return false;
@@ -583,6 +585,7 @@ pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod
 /// Called from the inference thread BEFORE `markFinished` broadcasts, or at cull/cleanup on cancelled paths.
 /// Skipped for pad-only generations, errored slots, and unreadable Metal error latches.
 pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
+    if (slot.no_store_prefix_cache) return;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
     if (slot.error_code.* != null) return;
     if (mlx.errorPending()) return;
@@ -724,6 +727,7 @@ const StubSlot = struct {
     prefill_progress: slot_mod.PrefillProgress = .{},
     vision_key: u64 = 0,
     cache_key: u64 = 0,
+    no_store_prefix_cache: bool = false,
     media_start: ?usize = null,
     has_tools: bool = false,
     restored_disk: ?kv_disk_cache.RestoredRows = null,
@@ -1000,6 +1004,9 @@ test "prefix_ops: writeThroughArmed and prefillWriteThroughCb gate and dispatch"
     }
     try testing.expect(!writeThroughArmed(&pv, 200));
     try testing.expect(writeThroughArmed(&pv, 256));
+    var pv_no_store = pv;
+    pv_no_store.no_store_prefix_cache = true;
+    try testing.expect(!writeThroughArmed(&pv_no_store, 256));
     const hooks = stubHooks();
     var wt_ctx = WriteThroughCtx{
         .slot = @ptrCast(&pslot),

@@ -1,6 +1,7 @@
 //! Reading a request: query parameters, sampling and budget fields, cache key,
 //! content parts and tool definitions. Pure functions of the bytes, so the host tier tests them.
 const chat_mod = @import("text_chat.zig").chat;
+const http_head = @import("http_head.zig");
 const log = @import("log.zig");
 const std = @import("std");
 const json_text = @import("text/json_text.zig");
@@ -12,6 +13,109 @@ const testing = std.testing;
 pub const MAX_INPUT_ITEMS: usize = 8192;
 /// Hard cap on the number of declared function tools in a single request (including namespace members).
 pub const MAX_TOOLS: usize = 512;
+
+/// Per-request prefix-cache policy for inference routes.
+/// - `read_write`: default — restore from and commit to RAM/SSD prefix cache.
+/// - `read_only`: restore shared prefixes from cache, but skip write-through and end-of-request commit.
+/// - `bypass`: skip both prefix-cache lookup and commit (llama.cpp `"cache_prompt": false` semantics).
+pub const PrefixCacheMode = enum {
+    read_write,
+    read_only,
+    bypass,
+};
+
+/// Connection-thread default populated by `server.handleConnection` from HTTP headers + body;
+/// `SubmitParams.prefix_cache_mode` overrides it when explicitly set.
+pub threadlocal var current_prefix_cache_mode: PrefixCacheMode = .read_write;
+
+/// Parses `X-Sushi-Prefix-Cache: read-write | read-only | no-store | bypass | off`.
+pub fn parsePrefixCacheHeader(raw_headers: []const u8) ?PrefixCacheMode {
+    const raw = http_head.value(raw_headers, "x-sushi-prefix-cache") orelse return null;
+    const v = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(v, "read-only") or std.ascii.eqlIgnoreCase(v, "no-store")) return .read_only;
+    if (std.ascii.eqlIgnoreCase(v, "bypass") or std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false")) return .bypass;
+    if (std.ascii.eqlIgnoreCase(v, "read-write") or std.ascii.eqlIgnoreCase(v, "default") or std.ascii.eqlIgnoreCase(v, "on") or std.ascii.eqlIgnoreCase(v, "true")) return .read_write;
+    return null;
+}
+
+fn skipJsonSpace(body: []const u8, from: usize) usize {
+    var pos = from;
+    while (pos < body.len and std.ascii.isWhitespace(body[pos])) pos += 1;
+    return pos;
+}
+
+fn skipJsonString(body: []const u8, from: usize) ?usize {
+    if (from >= body.len or body[from] != '"') return null;
+    var pos = from + 1;
+    while (pos < body.len) : (pos += 1) {
+        switch (body[pos]) {
+            '\\' => pos += 1,
+            '"' => return pos + 1,
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn skipJsonValue(body: []const u8, from: usize) ?usize {
+    if (from >= body.len) return null;
+    var depth: usize = 0;
+    var pos = from;
+    while (pos < body.len) {
+        switch (body[pos]) {
+            '"' => pos = skipJsonString(body, pos) orelse return null,
+            '{', '[' => {
+                depth += 1;
+                pos += 1;
+            },
+            '}', ']' => {
+                if (depth == 0) return pos;
+                depth -= 1;
+                pos += 1;
+            },
+            ',' => {
+                if (depth == 0) return pos;
+                pos += 1;
+            },
+            else => pos += 1,
+        }
+        if (depth == 0 and pos > from and (body[from] == '{' or body[from] == '[' or body[from] == '"')) return pos;
+    }
+    return if (depth == 0) pos else null;
+}
+
+/// Top-level `"cache_prompt"` boolean of a JSON object body (llama.cpp convention); null when absent or non-boolean.
+pub fn parseCachePromptFromBody(body: []const u8) ?bool {
+    var pos = skipJsonSpace(body, 0);
+    if (pos >= body.len or body[pos] != '{') return null;
+    pos = skipJsonSpace(body, pos + 1);
+    while (pos < body.len and body[pos] != '}') {
+        const key_end = skipJsonString(body, pos) orelse return null;
+        const key = body[pos + 1 .. key_end - 1];
+        pos = skipJsonSpace(body, key_end);
+        if (pos >= body.len or body[pos] != ':') return null;
+        pos = skipJsonSpace(body, pos + 1);
+        if (std.mem.eql(u8, key, "cache_prompt")) {
+            const val_end = skipJsonValue(body, pos) orelse return null;
+            const raw = std.mem.trim(u8, body[pos..val_end], " \t\r\n");
+            if (std.mem.eql(u8, raw, "false")) return false;
+            if (std.mem.eql(u8, raw, "true")) return true;
+            return null;
+        }
+        pos = skipJsonSpace(body, skipJsonValue(body, pos) orelse return null);
+        if (pos < body.len and body[pos] == ',') pos = skipJsonSpace(body, pos + 1) else break;
+    }
+    return null;
+}
+
+/// Resolves the effective per-request prefix-cache mode from headers and body.
+/// Body `"cache_prompt": false` always forces `.bypass`; otherwise `X-Sushi-Prefix-Cache` applies.
+pub fn resolvePrefixCacheMode(raw_headers: []const u8, body: []const u8) PrefixCacheMode {
+    if (parseCachePromptFromBody(body)) |cp| {
+        if (!cp) return .bypass;
+    }
+    return parsePrefixCacheHeader(raw_headers) orelse .read_write;
+}
 
 pub const QueryModel = union(enum) {
     absent,
@@ -847,6 +951,17 @@ test "?model= is percent-decoded out of a bodiless GET, distinguishes absent vs 
     @memcpy(long_path[0..13], "/props?model=");
     @memset(long_path[13..], 'a');
     try testing.expect(queryModel(&buf, &long_path) == .too_long);
+}
+
+test "prefix cache mode parses X-Sushi-Prefix-Cache header and cache_prompt body field" {
+    try testing.expectEqual(PrefixCacheMode.read_write, resolvePrefixCacheMode("", "{}"));
+    try testing.expectEqual(PrefixCacheMode.read_only, resolvePrefixCacheMode("X-Sushi-Prefix-Cache: read-only\r\n", "{}"));
+    try testing.expectEqual(PrefixCacheMode.read_only, resolvePrefixCacheMode("x-sushi-prefix-cache: no-store\r\n", "{}"));
+    try testing.expectEqual(PrefixCacheMode.bypass, resolvePrefixCacheMode("X-Sushi-Prefix-Cache: bypass\r\n", "{}"));
+    try testing.expectEqual(PrefixCacheMode.bypass, resolvePrefixCacheMode("", "{\"model\":\"m\",\"cache_prompt\":false}"));
+    try testing.expectEqual(PrefixCacheMode.read_write, resolvePrefixCacheMode("", "{\"model\":\"m\",\"cache_prompt\":true}"));
+    try testing.expectEqual(PrefixCacheMode.bypass, resolvePrefixCacheMode("X-Sushi-Prefix-Cache: read-only\r\n", "{\"cache_prompt\":false}"));
+    try testing.expectEqual(PrefixCacheMode.read_only, resolvePrefixCacheMode("X-Sushi-Prefix-Cache: read-only\r\n", "{\"metadata\":{\"cache_prompt\":false}}"));
 }
 
 test "a cancel id is a number or a numeric string" {
