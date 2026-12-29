@@ -3291,6 +3291,64 @@ pub const engram_gate = struct {
         \\out_sq[at] = v * v;
     ;
 
+    pub const value_f16_source: [:0]const u8 =
+        \\#pragma clang fp contract(off)
+        \\uint i = thread_position_in_grid.x;
+        \\uint t = thread_position_in_grid.y;
+        \\size_t at = (size_t)t * (size_t)threads_per_grid.x + i;
+        \\float v = static_cast<float>(lin[at]) + static_cast<float>(b[i]);
+        \\out_v[at] = v;
+        \\out_sq[at] = v * v;
+    ;
+
+    pub const key_rms_f16_source: [:0]const u8 =
+        \\constexpr int N_READS = 4;
+        \\constexpr int SIMD_SIZE = 32;
+        \\uint gid = threadgroup_position_in_grid.x;
+        \\uint lid = thread_position_in_threadgroup.x;
+        \\uint simd_lane_id = thread_index_in_simdgroup;
+        \\uint simd_group_id = simdgroup_index_in_threadgroup;
+        \\const uint axis_size = uint(D);
+        \\const uint c0 = lid * N_READS;
+        \\threadgroup float local_sums[SIMD_SIZE];
+        \\float4 vx = float4(0.0f);
+        \\const size_t row_off = (size_t)gid * (size_t)axis_size;
+        \\if (c0 + 4u <= axis_size) {
+        \\  const half4 hx = *reinterpret_cast<const device half4*>(x + row_off + c0);
+        \\  vx = float4(hx) + float4(
+        \\      static_cast<float>(y[c0 + 0u]), static_cast<float>(y[c0 + 1u]),
+        \\      static_cast<float>(y[c0 + 2u]), static_cast<float>(y[c0 + 3u]));
+        \\} else {
+        \\  if (c0 + 0u < axis_size) vx.x = static_cast<float>(x[row_off + c0 + 0u]) + static_cast<float>(y[c0 + 0u]);
+        \\  if (c0 + 1u < axis_size) vx.y = static_cast<float>(x[row_off + c0 + 1u]) + static_cast<float>(y[c0 + 1u]);
+        \\  if (c0 + 2u < axis_size) vx.z = static_cast<float>(x[row_off + c0 + 2u]) + static_cast<float>(y[c0 + 2u]);
+        \\  if (c0 + 3u < axis_size) vx.w = static_cast<float>(x[row_off + c0 + 3u]) + static_cast<float>(y[c0 + 3u]);
+        \\}
+        \\float acc = metal::dot(vx, vx);
+        \\acc = metal::simd_sum(acc);
+        \\if (simd_group_id == 0) local_sums[simd_lane_id] = 0.0f;
+        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\if (simd_lane_id == 0) local_sums[simd_group_id] = acc;
+        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\if (simd_group_id == 0) {
+        \\  acc = metal::simd_sum(local_sums[simd_lane_id]);
+        \\  if (simd_lane_id == 0) local_sums[0] = metal::precise::rsqrt(acc / float(D) + as_type<float>(EPS));
+        \\}
+        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\float rs = local_sums[0];
+        \\if (c0 + 4u <= axis_size) {
+        \\  float4 vw = float4(
+        \\      static_cast<float>(w[c0 + 0u]), static_cast<float>(w[c0 + 1u]),
+        \\      static_cast<float>(w[c0 + 2u]), static_cast<float>(w[c0 + 3u]));
+        \\  *reinterpret_cast<device float4*>(out + row_off + c0) = vx * rs * vw;
+        \\} else {
+        \\  if (c0 + 0u < axis_size) out[row_off + c0 + 0u] = vx.x * rs * static_cast<float>(w[c0 + 0u]);
+        \\  if (c0 + 1u < axis_size) out[row_off + c0 + 1u] = vx.y * rs * static_cast<float>(w[c0 + 1u]);
+        \\  if (c0 + 2u < axis_size) out[row_off + c0 + 2u] = vx.z * rs * static_cast<float>(w[c0 + 2u]);
+        \\  if (c0 + 3u < axis_size) out[row_off + c0 + 3u] = vx.w * rs * static_cast<float>(w[c0 + 3u]);
+        \\}
+    ;
+
     /// The delta's body (no contraction) after the stream's sum and scale pointers (`ds`, `sc`) are chosen: `INV_N` is
     /// `1 / D` as the mean takes it (in f64, stored f32), `INV_SQRT_D` the f32 `1 / √D`, both f32 bits.
     pub const delta_body =

@@ -162,6 +162,11 @@ const SchedSpec = struct {
 
 const Kit = cooler_kit.CoolerSched(SchedSpec);
 
+const packed_prefill = @import("hy4_packed_prefill.zig");
+pub const packedMaxTokens = packed_prefill.packedMaxTokens;
+pub const packedPrefillEligible = packed_prefill.packedPrefillEligible;
+pub const forwardPrefillRows = packed_prefill.forwardPrefillRows;
+
 pub const facts = Kit.facts;
 pub const writeThrough = Kit.writeThrough;
 pub const flushResident = Kit.flushResident;

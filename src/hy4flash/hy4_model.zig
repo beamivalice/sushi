@@ -423,6 +423,7 @@ pub const Model = struct {
     engram_ahead_used: u64 = 0,
     /// Transient borrowed slice of next-chunk token ids scoped by `arch.forward` from `ctx.ahead_ids`.
     pending_ahead_ids: []const i32 = &.{},
+    ane: ?@import("hy4_ane.zig").Session = null,
     own: Request = .{},
     bound: ?*Request = null,
     own_lent: bool = false,
@@ -816,7 +817,22 @@ pub const Model = struct {
             defer host.end();
             m.placeholder = try api.newData(&[_]u8{0}, &.{1}, .uint8);
         }
+        if (src.served and src.tp_shard == null and src.dir != null and m.hash != null and api.streamIsGpu(s)) {
+            m.ane = @import("hy4_ane.zig").Session.init(m, src.dir.?);
+            if (m.ane == null and std.c.getenv("SUSHI_HY4_ANE_DIR") != null)
+                @import("../log.zig").warn("[hy4-ane] incompatible or unavailable, keeping GPU path\n", .{});
+        }
         return m;
+    }
+
+    pub fn projectionObserver(self: *Model, n: usize) ?engram_mod.RawObserver {
+        if (self.ane) |*a| return a.observer(n);
+        return null;
+    }
+
+    pub fn projectionObserverAhead(self: *Model, n: usize) ?engram_mod.RawObserver {
+        if (self.ane) |*a| return a.observerAhead(n);
+        return null;
     }
 
     pub fn freeDecodeEye(self: *Model) void {
@@ -844,6 +860,7 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         self.dropAhead();
+        if (self.ane) |*a| a.deinit();
         self.freeDecodeEye();
         hy4_weights.freePrefetchBias(self.gpa, &self.router_bias_host);
         if (self.recorded) |p| {
@@ -1107,6 +1124,15 @@ pub const Model = struct {
             api.core_mod.poolLimit(),
         ) else 0;
         for (0..self.config.layers) |l| {
+            // Submit preceding layers to the GPU before consulting ANE banks 1..3 so
+            // GPU execution overlaps ANE compute and the wide host ring resets cleanly.
+            if (self.ane) |*a| if (self.layers[l].engram) |e| if (e.module > 0 and a.willTake(@intCast(t))) {
+                if (ahead) |ah| {
+                    try api.evalAll(&.{ hs, ah.post, ah.x });
+                } else {
+                    try api.eval(hs);
+                }
+            };
             const next = try self.passLayerAhead(l, hs, ahead, rows, t, p0 + t, p0, engram_pf);
             hy4_kv.freeMixed(ahead);
             ahead = next.next;
@@ -1565,12 +1591,18 @@ pub const Model = struct {
     }
 
     pub fn startEngramPrefetchAt(self: *Model, at: usize, pf_ids: []const u32, total: usize) ?*engram_mod.Prefetch {
-        if (total == 0 or api.engine.dryOn() or plan.current().mode != .off) return null;
+        if (total == 0 or api.engine.dryOn()) return null;
+        const obs = self.projectionObserver(total);
+        if (plan.current().mode != .off and obs == null) return null;
+        return self.startEngramPrefetchWithObs(at, pf_ids, total, obs);
+    }
+
+    fn startEngramPrefetchWithObs(self: *Model, at: usize, pf_ids: []const u32, total: usize, obs: ?engram_mod.RawObserver) ?*engram_mod.Prefetch {
         var tables_buf: [16]*const engram_mod.Table = undefined;
         const mods = self.collectDiskEngramTables(&tables_buf) orelse return null;
         const cols = self.hash.?.cols();
-        if (allEngramCached(tables_buf[0..mods], pf_ids, total, cols)) return null;
-        const spec = [_]engram_mod.Prefetch.Spec{.{ .at = at, .len = total, .ids = pf_ids }};
+        if (obs == null and allEngramCached(tables_buf[0..mods], pf_ids, total, cols)) return null;
+        const spec = [_]engram_mod.Prefetch.Spec{.{ .at = at, .len = total, .ids = pf_ids, .observer = obs }};
         // Priority jumps ahead of any queued normal-priority `engram_ahead` job on `engram_pool`
         // and enables parallel NVMe fan-out (`imminent = true`) for Table 0 / narrow decode ticks.
         return engram_mod.Prefetch.startPriority(self.engram_pool, self.gpa, tables_buf[0..mods], &spec, cols, total) catch null;
@@ -1583,8 +1615,13 @@ pub const Model = struct {
     /// untouched (avoiding a blocking `pf.finish()` stall and keeping concurrent prefill lookahead
     /// alive) and launch their own priority prefetch ahead of it on `engram_pool`.
     pub fn adoptOrStartEngramPrefetch(self: *Model, at: usize, pf_ids: []const u32, total: usize, allow_adopt: bool) ?*engram_mod.Prefetch {
-        if (total == 0 or api.engine.dryOn() or plan.current().mode != .off) return null;
+        if (total == 0 or api.engine.dryOn()) return null;
         const ahead_ok = self.tap == null and self.tp_shard == null and !tp_mod.on();
+        if (plan.current().mode != .off) {
+            if (!ahead_ok) return null;
+            const obs = self.projectionObserver(total) orelse return null;
+            return self.startEngramPrefetchWithObs(at, pf_ids, total, obs);
+        }
         if (allow_adopt and ahead_ok) {
             if (self.engram_ahead) |pf| if (!pf.isSharded() and pf.spanLen() >= total and pf.matches(at, pf_ids)) {
                 self.engram_ahead = null;
@@ -1599,7 +1636,10 @@ pub const Model = struct {
     fn startAheadEngramForCurrent(self: *Model, cur_pos: usize, pre_hist: []const u32, cur_ids: []const u32, ahead_ids: []const i32) void {
         var tail_buf: [engram_mod.max_ngram]u32 = undefined;
         const post_hist = postChunkHistoryTail(self.kvEnv(), pre_hist, cur_ids, &tail_buf);
-        self.startAheadEngramAt(cur_pos + cur_ids.len, post_hist, ahead_ids, ahead_ids.len, false);
+        // Under adaptive interleave (.wide), match the current chunk width so the next chunk's
+        // ANE ahead keys match its actual length (e.g. 512 instead of un-interleaved 1024).
+        const use_ids = if (plan.current().mode != .off and ahead_ids.len > cur_ids.len) ahead_ids[0..cur_ids.len] else ahead_ids;
+        self.startAheadEngramAt(cur_pos + cur_ids.len, post_hist, use_ids, use_ids.len, false);
     }
 
     /// Launches async background Engram prefetch on `self.engram_pool` for `ahead_ids` starting at
@@ -1615,7 +1655,9 @@ pub const Model = struct {
     ) void {
         if (ahead_ids.len == 0 or span == 0) return;
         const pool = self.engram_pool orelse return;
-        if (api.engine.dryOn() or plan.current().mode != .off) return;
+        if (api.engine.dryOn()) return;
+        const obs = if (layer_major) null else self.projectionObserverAhead(ahead_ids.len);
+        if (plan.current().mode != .off and obs == null) return;
         if (self.tap != null or self.tp_shard != null or tp_mod.on()) return;
         if (self.reqConst().verify != null) return;
         var tables_buf: [16]*const engram_mod.Table = undefined;
@@ -1634,8 +1676,8 @@ pub const Model = struct {
         defer self.gpa.free(pf_ids);
         hash.rows(post_hist, comp, pf_ids);
         self.dropAhead();
-        if (allEngramCached(tables_buf[0..mods], pf_ids, ahead_ids.len, cols)) return;
-        const spec = [_]engram_mod.Prefetch.Spec{.{ .at = next_pos, .len = ahead_ids.len, .ids = pf_ids }};
+        if (obs == null and allEngramCached(tables_buf[0..mods], pf_ids, ahead_ids.len, cols)) return;
+        const spec = [_]engram_mod.Prefetch.Spec{.{ .at = next_pos, .len = ahead_ids.len, .ids = pf_ids, .observer = obs }};
         const eff_span = @min(ahead_ids.len, span);
         self.engram_ahead = if (layer_major)
             engram_mod.Prefetch.startLayerMajor(pool, self.gpa, tables_buf[0..mods], &spec, cols, eff_span, false) catch null
@@ -1647,7 +1689,7 @@ pub const Model = struct {
     /// span read), in one batch with the forward's `logits` when it reads any: a graph keeps the chunk's inputs alive
     /// until something reads it, and the state is billed as its arrays alone (`hy4_ledger.stateBytes`). A submit, not a
     /// wait: the caller's read of the logits is the forward's one.
-    fn submitState(self: *Model, logits: ?Arr) !void {
+    pub fn submitState(self: *Model, logits: ?Arr) !void {
         const req_ = self.req();
         var pending: [1 + max_layers * hy4_kv.max_state_arrays]Arr = undefined;
         var n: usize = 0;
@@ -2209,6 +2251,10 @@ pub const Model = struct {
         defer exact.end();
         const front = try self.layerFrontWith(l, hs, pre, rows, t, n, p0, null, engram_pf);
         defer front.deinit();
+        return self.finishLayer(l, front, ahead);
+    }
+
+    pub fn finishLayer(self: *Model, l: usize, front: Front, ahead: bool) !Passed {
         const c = self.config;
         const next: ?fwd.NextMix = if (ahead) .{ .mix = self.layers[l + 1].mix_attn, .n = @intCast(c.hc_mult), .magnitude = c.hc_magnitude, .eps = c.hc_eps, .norm_eps = c.eps, .norm_w = self.layers[l + 1].input_norm } else null;
         const fy = try hy4_moe.ffnFor(self.moeCtx(), l, front.x, .{ .h = front.mid, .post = front.post, .next = next });
@@ -2258,13 +2304,18 @@ pub const Model = struct {
         const cols: c_int = @intCast(self.hash.?.cols());
         const n_ids: usize = @intCast(t * cols);
         const mine = r.ids[e.module * n_ids ..][0..n_ids];
-        const gathered = if (e.disk) |*d|
-            try o.own(try self.gatherDiskEngramAt(d, 0, e.module, 0, mine, pf))
-        else
-            try o.take(e.table, try o.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
-        const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(self.config.engram.head_dim) });
+        var weights = e.tensors;
+        if (self.ane) |*a| weights.projected = a.take(e.module, mine, @intCast(t));
+        defer if (weights.projected) |ptr| std.c.free(@ptrCast(ptr));
+        const table_rows = if (weights.projected != null) api.none else blk: {
+            const gathered = if (e.disk) |*d|
+                try o.own(try self.gatherDiskEngramAt(d, 0, e.module, 0, mine, pf))
+            else
+                try o.take(e.table, try o.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
+            break :blk try o.reshape(gathered, &.{ t, cols, @intCast(self.config.engram.head_dim) });
+        };
         const live = try o.own(try api.newData(r.live.ptr, &.{t}, .float32));
-        return o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, null));
+        return o.result(try fwd.engramAdd(&o, hs, table_rows, live, weights, null));
     }
 
     pub const FrontIn = struct {
@@ -2407,13 +2458,18 @@ pub const Model = struct {
                 const cols: c_int = @intCast(self.hash.?.cols());
                 const n_ids: usize = @intCast(t * cols);
                 const mine = r.ids[e.module * n_ids ..][0..n_ids];
-                const gathered = if (e.disk) |*d|
-                    try o.own(try self.gatherDiskEngramAt(d, pf_at, e.module, pf_chunk, mine, engram_pf))
-                else
-                    try o.take(e.table, try o.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
-                const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) });
+                var weights = e.tensors;
+                if (self.ane) |*a| weights.projected = a.take(e.module, mine, @intCast(t));
+                defer if (weights.projected) |ptr| std.c.free(@ptrCast(ptr));
+                const table_rows = if (weights.projected != null) api.none else blk: {
+                    const gathered = if (e.disk) |*d|
+                        try o.own(try self.gatherDiskEngramAt(d, pf_at, e.module, pf_chunk, mine, engram_pf))
+                    else
+                        try o.take(e.table, try o.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
+                    break :blk try o.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) });
+                };
                 const live = try o.own(try api.newData(r.live.ptr, &.{t}, .float32));
-                with_engram = try keep.own(try o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, at)));
+                with_engram = try keep.own(try o.result(try fwd.engramAdd(&o, hs, table_rows, live, weights, at)));
             }
         };
         {

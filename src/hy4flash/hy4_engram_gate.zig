@@ -16,12 +16,16 @@ const msl = @import("msl.zig").engram_gate;
 pub const header = msl.header;
 pub const heads_body = msl.heads_body;
 pub const value_source = msl.value_source;
+pub const value_f16_source = msl.value_f16_source;
+pub const key_rms_f16_source = msl.key_rms_f16_source;
 pub const delta_body = msl.delta_body;
 
 const Made = struct { n: usize = 0, kernel: ?api.Kernel = null };
 var heads_kernels: [max_heads + 1]Made = @splat(.{});
 var delta_kernels: [max_streams + 1]Made = @splat(.{});
 var value_kernel: ?api.Kernel = null;
+var value_f16_kernel: ?api.Kernel = null;
+var key_rms_f16_kernel: ?api.Kernel = null;
 
 fn newKernel(name: []const u8, ins: []const []const u8, outs: []const []const u8, src: []const u8) !api.Kernel {
     return api.createKernel(name, ins, outs, src, header, false, false);
@@ -29,7 +33,7 @@ fn newKernel(name: []const u8, ins: []const []const u8, outs: []const []const u8
 
 const gpa = std.heap.c_allocator;
 
-const Kind = enum { heads, value, delta };
+const Kind = enum { heads, value, key_rms_f16, delta };
 /// `a`, `b`, `c` the shape (rows, heads or streams, width), `dt` the rows' dtype, `f` ε's bits.
 const Key = struct { kind: Kind, a: c_int, b: c_int, c: c_int = 0, dt: api.Dtype = .float32, f: c_int = 0 };
 var cfgs: kcfg.Cache(Key) = .{};
@@ -52,6 +56,14 @@ fn build(k: Key) !kcfg.Config {
             for (0..2) |_| try cfg.addOutput(&.{ k.a, k.b }, .float32);
             cfg.grid = .{ k.b, k.a, 1 };
             cfg.group = .{ @min(k.b, 256), 1, 1 };
+        },
+        .key_rms_f16 => {
+            const group = 32 * @divFloor(@divFloor(k.b + 3, 4) + 31, 32);
+            try cfg.addOutput(&.{ k.a, k.b }, .float32);
+            cfg.grid = .{ k.a * group, 1, 1 };
+            cfg.group = .{ group, 1, 1 };
+            try cfg.addTemplate("D", .{ .int = k.b });
+            try cfg.addTemplate("EPS", .{ .int = k.f });
         },
         .delta => {
             try cfg.addOutput(&.{ k.a, k.b, k.c }, .float32);
@@ -121,13 +133,32 @@ pub fn headNorms(_: api.Stream, rows: Arr, weights: []const Arr, eps: f32) !Arr 
     return api.launch1(k, ins[0 .. 1 + nh], cfg);
 }
 
+pub const ValueSq = struct { v: Arr, sq: Arr };
+
 /// `v = lin + b` and `v · v`, `lin` [T, D] f32, `b` [D].
-pub fn valueSq(_: api.Stream, lin: Arr, b: Arr) !struct { v: Arr, sq: Arr } {
+pub fn valueSq(_: api.Stream, lin: Arr, b: Arr) !ValueSq {
     if (value_kernel == null) value_kernel = try newKernel("sushi_hy4_engram_value", &.{ "lin", "b" }, &.{ "out_v", "out_sq" }, value_source);
     const sh = api.getShape(lin);
     const cfg = try cfgs.get(.{ .kind = .value, .a = sh[0], .b = sh[1] }, build);
     const out = try api.launch2(value_kernel.?, &.{ lin, b }, cfg);
     return .{ .v = out[0], .sq = out[1] };
+}
+
+/// `v = lin + b` and `v · v`, `lin` [T, D] f16, `b` [D] (avoids a separate f16→f32 cast kernel).
+pub fn valueSqF16(_: api.Stream, lin: Arr, b: Arr) !ValueSq {
+    if (value_f16_kernel == null) value_f16_kernel = try newKernel("sushi_hy4_engram_value_f16", &.{ "lin", "b" }, &.{ "out_v", "out_sq" }, value_f16_source);
+    const sh = api.getShape(lin);
+    const cfg = try cfgs.get(.{ .kind = .value, .a = sh[0], .b = sh[1] }, build);
+    const out = try api.launch2(value_f16_kernel.?, &.{ lin, b }, cfg);
+    return .{ .v = out[0], .sq = out[1] };
+}
+
+/// `RMSNorm_w(x + y)` reading `x` [T, D] f16 directly with 1-row bias `y` [1, D] and weight `w` [D].
+pub fn keyRmsF16(_: api.Stream, x: Arr, y: Arr, w: Arr, eps: f32) !Arr {
+    if (key_rms_f16_kernel == null) key_rms_f16_kernel = try newKernel("sushi_hy4_engram_key_rms_f16", &.{ "x", "y", "w" }, &.{"out"}, key_rms_f16_source);
+    const sh = api.getShape(x);
+    const cfg = try cfgs.get(.{ .kind = .key_rms_f16, .a = sh[0], .b = sh[1], .f = kcfg.bits(eps) }, build);
+    return api.launch1(key_rms_f16_kernel.?, &.{ x, y, w }, cfg);
 }
 
 /// The streams after Engram: `h + live · (σ(sign(d_c)·√max(|d_c|, 1e-6)) + σ_c) · γ ⊙ v·rsqrt(mean(v²) + ε)` with

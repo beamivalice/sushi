@@ -864,6 +864,41 @@ const base_specs: []const KernelSpec = &.{
         },
     },
     .{
+        .name = "sushi_hy4_engram_value_f16",
+        .header = if (custom.is_codegen) hy4_engram_gate.header else "",
+        .source = if (custom.is_codegen) hy4_engram_gate.value_f16_source else "",
+        .inputs = &.{
+            .{ .name = "lin", .ty = .{ .fixed = .float16 } },
+            .{ .name = "b", .ty = .{ .param = "TB" } },
+        },
+        .outputs = &.{
+            .{ .name = "out_v", .ty = .{ .fixed = .float32 } },
+            .{ .name = "out_sq", .ty = .{ .fixed = .float32 } },
+        },
+        .params = &.{
+            .{ .name = "TB", .kind = .io_dtype, .dtypes = f32_bf16 },
+        },
+    },
+    .{
+        .name = "sushi_hy4_engram_key_rms_f16",
+        .header = if (custom.is_codegen) hy4_engram_gate.header else "",
+        .source = if (custom.is_codegen) hy4_engram_gate.key_rms_f16_source else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .fixed = .float16 } },
+            .{ .name = "y", .ty = .{ .param = "TY" } },
+            .{ .name = "w", .ty = .{ .param = "TW" } },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = .{ .fixed = .float32 } },
+        },
+        .params = &.{
+            .{ .name = "TY", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "EPS", .kind = .fc_int },
+        },
+    },
+    .{
         .name = "sushi_hy4_engram_delta",
         .disambig = "nc4",
         .header = if (custom.is_codegen) hy4_engram_gate.header else "",

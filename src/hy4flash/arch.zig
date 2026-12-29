@@ -261,6 +261,8 @@ pub fn drafterOn(config: *const Config) bool {
     return config.stream_mtp_head and c.dfly.layers > 0;
 }
 
+pub const resetColdRequest = HostSpec.resetColdRequest;
+
 const HostSpec = struct {
     pub const arch_field = "hy4flash";
     pub const Model = @import("hy4_model.zig").Model;
@@ -868,6 +870,16 @@ pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i
     return api.none;
 }
 
+pub fn setSidePass(xfm: Model, on: bool) void {
+    if (hy4_state.of(xfm).model) |m| {
+        if (m.ane) |*a| {
+            a.pass_active = on;
+            if (std.c.getenv("SUSHI_HY4_ANE_TRACE") != null)
+                @import("../log.zig").info("[hy4-ane] pass {s}\n", .{if (on) "on" else "off"});
+        }
+    }
+}
+
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
     if (ctx.vision_embeddings != null and tp_mod.on()) {
         @import("../log.zig").err("hy_v4_flash: multimodal vision splice is not yet supported under TP2\n", .{});
@@ -1006,6 +1018,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .macro_prefill_chunk_max = macroPrefillChunkMax,
     .forward_macro_prefill_ids = forwardMacroPrefillIds,
     .macro_prefill_captures = true,
+    .side_pass_set = setSidePass,
     .serve_load_lines = flags.serve.loadLines,
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,

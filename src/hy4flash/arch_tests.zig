@@ -11,6 +11,7 @@ pub const tests = .{
     @import("hy4_state.zig"),
     @import("hy4_prefix.zig"),
     @import("hy4_macro.zig"),
+    @import("hy4_packed_prefill.zig"),
     @import("hy4_load.zig"),
     @import("hy4_contract.zig"),
     @import("hy4_ledger.zig"),

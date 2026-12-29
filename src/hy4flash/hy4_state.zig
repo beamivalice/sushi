@@ -204,6 +204,7 @@ test "hy4 M-RoPE follows the slot across a restored seat and cold reset, never t
     seat.* = .{ .req = .{ .pos = 2 } };
     m.seat_clock = 0;
     m.bound = null;
+    m.engram_ahead = null;
     const r = try a.create(hy4_model.Request);
     defer a.destroy(r);
     r.* = try hy4_model.Request.init(a, 0);

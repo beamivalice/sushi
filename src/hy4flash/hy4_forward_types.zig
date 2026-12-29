@@ -245,6 +245,8 @@ pub const Recall = struct { groups: Arr, logits: Arr };
 pub const Recalled = struct { rows: Arr, keep: Arr };
 
 pub const Engram = struct {
+    /// Optional, host-owned [5,t,3072] f16 bits, copied by newData before returning.
+    projected: ?[*]u16 = null,
     head_norms: []const Arr,
     key_w: []const Arr,
     key_b: []const Arr,
