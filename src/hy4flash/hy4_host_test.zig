@@ -797,6 +797,95 @@ test "hy4 kernel_contracts: Chain, Absorb, and HcMixNorm fits agree 1:1 with met
             .{ .name = "LAT", .value = .{ .int = g.lat } },
         };
         try testing.expectEqual(prep_sg_ok, catalog.resolve("sushi_hy4_absorb_v_sg_prepared_into", &abs_prep_ins, &.{.float16}, &prep_targs, &res));
+
+        // BF16 NAX absorb kernels (`q_nax_bf16`, `v_nax_gated_bf16`, `v_nax_prepared_into_bf16`).
+        const sg_q_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "ROWS", .value = .{ .int = g.nope + g.v } },
+            .{ .name = "NOPE", .value = .{ .int = g.nope } },
+            .{ .name = "LAT", .value = .{ .int = g.lat } },
+        };
+        try testing.expectEqual(nax_ok, catalog.resolve("sushi_hy4_absorb_q_nax_bf16", &abs_q_ins, &.{.bfloat16}, &sg_q_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_hy4_absorb_q_nax_bf16", &abs_q_ins, &.{.float32}, &sg_q_targs, &res));
+
+        const abs_gated_bf16_ins = [_]catalog.RuntimeInput{
+            .{ .name = "kvb", .dtype = .bfloat16 },
+            .{ .name = "u", .dtype = .bfloat16 },
+            .{ .name = "gate", .dtype = .bfloat16 },
+            .{ .name = "row0", .dtype = .int32 },
+        };
+        const abs_gated_f32_ins = [_]catalog.RuntimeInput{
+            .{ .name = "kvb", .dtype = .bfloat16 },
+            .{ .name = "u", .dtype = .float32 },
+            .{ .name = "gate", .dtype = .bfloat16 },
+            .{ .name = "row0", .dtype = .int32 },
+        };
+        for ([_]catalog.Dtype{ .float32, .bfloat16 }) |odt| {
+            const gated_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "OT", .value = .{ .dtype = odt } },
+                .{ .name = "HEADS", .value = .{ .int = g.heads } },
+                .{ .name = "ROWS", .value = .{ .int = g.nope + g.v } },
+                .{ .name = "NOPE", .value = .{ .int = g.nope } },
+                .{ .name = "VDIM", .value = .{ .int = g.v } },
+                .{ .name = "LAT", .value = .{ .int = g.lat } },
+            };
+            try testing.expectEqual(nax_ok, catalog.resolve("sushi_hy4_absorb_v_nax_gated_bf16", &abs_gated_bf16_ins, &.{odt}, &gated_targs, &res));
+            try testing.expect(!catalog.resolve("sushi_hy4_absorb_v_nax_gated_bf16", &abs_gated_f32_ins, &.{odt}, &gated_targs, &res));
+        }
+
+        const abs_prep_bf16_ins = [_]catalog.RuntimeInput{
+            .{ .name = "kvb", .dtype = .bfloat16 },
+            .{ .name = "u", .dtype = .bfloat16 },
+            .{ .name = "gate", .dtype = .bfloat16 },
+            .{ .name = "suh", .dtype = .float16 },
+            .{ .name = "row0", .dtype = .int32 },
+        };
+        const prep_nax_ok = kc.Absorb.fits(.{ .heads = g.heads, .nope = g.nope, .v = g.v, .latent = g.lat, .mode = .nax, .prepared_into = true });
+        try testing.expectEqual(prep_nax_ok, catalog.resolve("sushi_hy4_absorb_v_nax_prepared_into_bf16", &abs_prep_bf16_ins, &.{.float16}, &prep_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_hy4_absorb_v_nax_prepared_into_bf16", &abs_prep_ins, &.{.float16}, &prep_targs, &res));
+    }
+
+    // 2b. NAX BF16 range attention (`sushi_hy4_attn_range_bf16`, L=512, R=64, HB=16, KT=16, NSG=9, BQ=2).
+    const attn_bf16_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "L", .value = .{ .int = 512 } },
+        .{ .name = "R", .value = .{ .int = 64 } },
+        .{ .name = "HB", .value = .{ .int = 16 } },
+        .{ .name = "KT", .value = .{ .int = 16 } },
+        .{ .name = "NSG", .value = .{ .int = 9 } },
+        .{ .name = "BQ", .value = .{ .int = 2 } },
+    };
+    for ([_]catalog.Dtype{ .float32, .bfloat16 }) |sink_dt| {
+        const attn_bf16_ins = [_]catalog.RuntimeInput{
+            .{ .name = "ql", .dtype = .bfloat16 },
+            .{ .name = "qp", .dtype = .float32 },
+            .{ .name = "kc", .dtype = .bfloat16 },
+            .{ .name = "kp", .dtype = .bfloat16 },
+            .{ .name = "sink", .dtype = sink_dt },
+            .{ .name = "meta", .dtype = .int32 },
+        };
+        try testing.expect(catalog.resolve("sushi_hy4_attn_range_bf16", &attn_bf16_ins, &.{.bfloat16}, &attn_bf16_targs, &res));
+        try testing.expect(!catalog.resolve("sushi_hy4_attn_range_bf16", &attn_bf16_ins, &.{.float32}, &attn_bf16_targs, &res));
+        var bad_ql = attn_bf16_ins;
+        bad_ql[0].dtype = .float32;
+        try testing.expect(!catalog.resolve("sushi_hy4_attn_range_bf16", &bad_ql, &.{.bfloat16}, &attn_bf16_targs, &res));
+    }
+    const attn_bf16_ins_f32s = [_]catalog.RuntimeInput{
+        .{ .name = "ql", .dtype = .bfloat16 },
+        .{ .name = "qp", .dtype = .float32 },
+        .{ .name = "kc", .dtype = .bfloat16 },
+        .{ .name = "kp", .dtype = .bfloat16 },
+        .{ .name = "sink", .dtype = .float32 },
+        .{ .name = "meta", .dtype = .int32 },
+    };
+    for ([_]struct { idx: usize, val: i32 }{
+        .{ .idx = 0, .val = 256 }, // L != 512
+        .{ .idx = 1, .val = 32 }, // R != 64
+        .{ .idx = 3, .val = 32 }, // KT != 16
+        .{ .idx = 4, .val = 5 }, // NSG != 9
+        .{ .idx = 5, .val = 1 }, // BQ != 2
+    }) |bad| {
+        var t = attn_bf16_targs;
+        t[bad.idx].value = .{ .int = bad.val };
+        try testing.expect(!catalog.resolve("sushi_hy4_attn_range_bf16", &attn_bf16_ins_f32s, &.{.bfloat16}, &t, &res));
     }
 
     // 3. HcMixNorm: all 7 narrow/wide forms + hc_ident_mix_expand parity.

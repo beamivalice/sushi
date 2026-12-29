@@ -380,6 +380,26 @@ fn absorbNax(comptime sg: KernelSpec, comptime name: []const u8, comptime body: 
     return spec;
 }
 
+fn absorbNaxBf16Out(comptime sg: KernelSpec, comptime name: []const u8, comptime body: []const u8, comptime kind: kernel_contracts.Absorb.FcKind) KernelSpec {
+    var spec = absorbNax(sg, name, body, kind);
+    spec.outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }};
+    return spec;
+}
+
+fn absorbNaxBf16In(comptime sg: KernelSpec, comptime name: []const u8, comptime body: []const u8, comptime kind: kernel_contracts.Absorb.FcKind) KernelSpec {
+    var spec = absorbNax(sg, name, body, kind);
+    const Holder = struct {
+        const ins = blk: {
+            var arr = sg.inputs[0..sg.inputs.len].*;
+            if (!std.mem.eql(u8, arr[1].name, "u")) @compileError("absorbNaxBf16In expects input[1] to be 'u'");
+            arr[1] = .{ .name = "u", .ty = .{ .fixed = .bfloat16 } };
+            break :blk arr;
+        };
+    };
+    spec.inputs = &Holder.ins;
+    return spec;
+}
+
 const absorb_q_sg: KernelSpec = .{
     .name = "sushi_hy4_absorb_q_sg",
     .source = if (custom.is_codegen) hy4_absorb.q_sg_source else "",
@@ -513,6 +533,30 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "KT", .kind = .ct_int, .ints = &.{32} },
             .{ .name = "NSG", .kind = .ct_int, .ints = &.{ 2, 3, 5, 9 } },
             .{ .name = "BQ", .kind = .ct_int, .ints = &.{ 1, 2 } },
+            .{ .name = "TSINK", .kind = .io_dtype, .dtypes = f32_bf16 },
+        },
+    },
+    .{
+        .name = "sushi_hy4_attn_range_bf16",
+        .nax = true,
+        .header = if (custom.is_codegen) hy4_attn.header else "",
+        .source = if (custom.is_codegen) hy4_attn.range_bf16_source else "",
+        .inputs = &.{
+            .{ .name = "ql", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "qp", .ty = .{ .fixed = .float32 } },
+            .{ .name = "kc", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "kp", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "sink", .ty = .{ .param = "TSINK" } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }},
+        .params = &.{
+            .{ .name = "L", .kind = .fc_int, .ints = &.{512} },
+            .{ .name = "R", .kind = .fc_int, .ints = &.{64} },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{9} },
+            .{ .name = "BQ", .kind = .ct_int, .ints = &.{2} },
             .{ .name = "TSINK", .kind = .io_dtype, .dtypes = f32_bf16 },
         },
     },
@@ -807,12 +851,15 @@ const base_specs: []const KernelSpec = &.{
     },
     absorb_q_sg,
     absorbNax(absorb_q_sg, "sushi_hy4_absorb_q_nax", "q", .nax_q),
+    absorbNaxBf16Out(absorb_q_sg, "sushi_hy4_absorb_q_nax_bf16", "q_bf16", .nax_q),
     absorb_v_sg,
     absorbNax(absorb_v_sg, "sushi_hy4_absorb_v_nax", "v", .nax_v),
     absorb_gated_sg,
     absorbNax(absorb_gated_sg, "sushi_hy4_absorb_v_nax_gated", "gated", .nax_gated),
+    absorbNaxBf16In(absorb_gated_sg, "sushi_hy4_absorb_v_nax_gated_bf16", "gated_bf16", .nax_gated),
     absorb_prepared_sg,
     absorbNax(absorb_prepared_sg, "sushi_hy4_absorb_v_nax_prepared_into", "prepared", .nax_prepared),
+    absorbNaxBf16In(absorb_prepared_sg, "sushi_hy4_absorb_v_nax_prepared_into_bf16", "prepared_bf16", .nax_prepared),
 
     // ── hy4_engram_gate ─────────────────────────────────────────────────────────
     .{

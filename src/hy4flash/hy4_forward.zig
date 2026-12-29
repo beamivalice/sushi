@@ -2168,7 +2168,7 @@ pub fn attendDirectGated(o: *Ops, in: SpanIn, q: Arr, keys: hy4_chain.DirectKeys
         const ql = try absorbQueryRows(o, in.q_raw.?, w, g);
         s = try o.own(try hy4_chain.steelDirectScores(o.s, ql, q, keys, false));
     } else {
-        const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true);
+        const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true, false);
         s = try o.own(try hy4_chain.steelDirectScores(o.s, ab.q_lat, ab.q_pe, keys, true));
         w_v = ab.w_v;
     }
@@ -2204,17 +2204,61 @@ pub fn coreAbsorbServes(s: api.Stream, kv_b: Arr, g: AttnGeometry, rows: c_int) 
     return core_kernel_on and rows > verify_rows_max and hy4_absorb.wideSgApplies(s, kv_b, absorbGeometry(g), rows);
 }
 
+/// Warms the 4 NAX BF16 wide-range prefill kernels (`sushi_hy4_absorb_q_nax_bf16`,
+/// `sushi_hy4_attn_range_bf16`, `sushi_hy4_absorb_v_nax_gated_bf16`, and
+/// `sushi_hy4_absorb_v_nax_prepared_into_bf16`) ahead of Cooler `seal(true)`.
+pub fn warmRangeBf16(s: api.Stream, kv_b: Arr, sinks: Arr, g: AttnGeometry, gate_dt: api.Dtype, o_in_dt: api.Dtype, suh: ?Arr) !void {
+    const rows: c_int = 64;
+    const ag = absorbGeometry(g);
+    if (g.latent != 512 or g.rope != 64 or !hy4_absorb.wideSgApplies(s, kv_b, ag, rows) or !hy4_absorb.useWideNax(ag, rows)) return;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const q_nope = try o.zeros(&.{ g.heads, rows, g.nope }, .float32);
+    const q_lat = try o.own(try hy4_absorb.queryLatentWideSgBf16(s, q_nope, kv_b, ag));
+    try api.eval(q_lat);
+    const q_pe = try o.zeros(&.{ g.heads, rows, g.rope }, .float32);
+    const keys: hy4_attn.Keys = .{
+        .c = try o.zeros(&.{ 1, g.latent }, .bfloat16),
+        .k_pe = try o.zeros(&.{ 1, g.rope }, .bfloat16),
+    };
+    const u_lat = if (hy4_attn.applies(s, .{ .lat = q_lat, .pe = q_pe }, keys, sinks)) blk: {
+        const u = try o.own(try hy4_attn.range(s, .{ .lat = q_lat, .pe = q_pe }, keys, sinks, scaleOf(g), 0, 1, 0, rows));
+        try api.eval(u);
+        break :blk u;
+    } else try o.zeros(&.{ g.heads, rows, g.latent }, .bfloat16);
+    const gw = try o.zeros(&.{ rows, g.heads * g.v }, gate_dt);
+    const dstw = try o.slot();
+    try api.check(api.engine.freshArray(dstw, &.{ rows, g.heads * g.v }, o_in_dt));
+    if (hy4_absorb.wideSgGatedApplies(s, u_lat, kv_b, ag, gw, dstw.*)) {
+        try hy4_absorb.valueOutWideSgGatedInto(s, u_lat, kv_b, ag, gw, dstw.*, 0);
+        try api.eval(dstw.*);
+    }
+    if (hy4_absorb.wideSgGatedApplies(s, u_lat, kv_b, ag, gw, null)) {
+        const out = try o.own(try hy4_absorb.valueOutWideSgGated(s, u_lat, kv_b, ag, gw));
+        try api.eval(out);
+    }
+    if (suh) |sh| if (@rem(g.heads * g.v, 128) == 0) {
+        const dst_pw = try o.slot();
+        try api.check(api.engine.freshArray(dst_pw, &.{ rows, g.heads * g.v }, .float16));
+        if (hy4_absorb.wideSgPreparedIntoApplies(s, u_lat, kv_b, ag, gw, sh, dst_pw.*)) {
+            try hy4_absorb.valueOutWideSgPreparedInto(s, u_lat, kv_b, ag, gw, sh, dst_pw.*, 0);
+            try api.eval(dst_pw.*);
+        }
+    };
+}
+
 /// `attendGated` with the core as `hy4_attn`'s launch over `core`'s keys.
 pub fn attendCoreGated(o: *Ops, in: SpanIn, q: Arr, core: CoreKeys, w: Attn, g: AttnGeometry, at: ?At) !Arr {
-    const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true);
+    const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true, core == .range and at == null);
     const u_lat = try coreLatent(o, ab, core, w, g);
     return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
 }
 
 /// The attended latent [H, T, latent] of the absorbed query `ab` over `core`.
 fn coreLatent(o: *Ops, ab: Absorbed, core: CoreKeys, w: Attn, g: AttnGeometry) !Arr {
-    const q: hy4_attn.Query = .{ .lat = ab.q_lat, .pe = ab.q_pe };
-    const t = api.getShape(ab.q_lat)[1];
+    const q_lat = if (api.dtype(ab.q_lat) == .bfloat16 and core != .range) try o.cast(ab.q_lat, .float32) else ab.q_lat;
+    const q: hy4_attn.Query = .{ .lat = q_lat, .pe = ab.q_pe };
+    const t = api.getShape(q_lat)[1];
     const scale = scaleOf(g);
     switch (core) {
         inline .range, .picks => |c| if (!hy4_attn.applies(o.s, q, c.keys, w.sinks)) return error.Hy4CoreRefused,
@@ -2246,10 +2290,10 @@ const Absorbed = struct { q_lat: Arr, q_pe: Arr, w_v: ?Arr };
 /// `q` [H, T, qk] split: its nope part taken into the latent through `W_k` [H, nope, latent], its rope part kept; and
 /// `W_v` [H, v, latent], both from `kv_b` [H·(nope+v), latent] widened to f32 (`kv_b32` when the caller widened it).
 fn absorb(o: *Ops, q: Arr, w: Attn, g: AttnGeometry, kv_b32: ?Arr, rows_as: ?c_int, q_raw: ?Arr) !Absorbed {
-    return absorbWith(o, q, w, g, kv_b32, rows_as, q_raw, false);
+    return absorbWith(o, q, w, g, kv_b32, rows_as, q_raw, false, false);
 }
 
-fn absorbWith(o: *Ops, q: Arr, w: Attn, g: AttnGeometry, kv_b32: ?Arr, rows_as: ?c_int, q_raw: ?Arr, allow_wide_sg: bool) !Absorbed {
+fn absorbWith(o: *Ops, q: Arr, w: Attn, g: AttnGeometry, kv_b32: ?Arr, rows_as: ?c_int, q_raw: ?Arr, allow_wide_sg: bool, range_bf16: bool) !Absorbed {
     const rows = api.getShape(q)[1];
     if (absorbServes(o.s, w.kv_b, g, rows)) {
         // The absorb kernel reads the query's nope part in place.
@@ -2258,7 +2302,12 @@ fn absorbWith(o: *Ops, q: Arr, w: Attn, g: AttnGeometry, kv_b32: ?Arr, rows_as: 
     }
     if (allow_wide_sg and coreAbsorbServes(o.s, w.kv_b, g, rows)) {
         const q32 = try o.cast(q, .float32);
-        return .{ .q_lat = try o.own(try hy4_absorb.queryLatentWideSg(o.s, q32, w.kv_b, absorbGeometry(g))), .q_pe = try o.slice(q32, 2, g.nope, g.nope + g.rope), .w_v = null };
+        const ag = absorbGeometry(g);
+        const q_lat = if (range_bf16 and rows >= 64 and g.latent == 512 and g.rope == 64 and hy4_absorb.useWideNax(ag, rows))
+            try o.own(try hy4_absorb.queryLatentWideSgBf16(o.s, q32, w.kv_b, ag))
+        else
+            try o.own(try hy4_absorb.queryLatentWideSg(o.s, q32, w.kv_b, ag));
+        return .{ .q_lat = q_lat, .q_pe = try o.slice(q32, 2, g.nope, g.nope + g.rope), .w_v = null };
     }
     const kvb = try o.reshape(kv_b32 orelse try o.cast(w.kv_b, .float32), &.{ g.heads, g.nope + g.v, g.latent });
     const w_k = try o.slice(kvb, 1, 0, g.nope);
@@ -2342,8 +2391,9 @@ fn gatedOutWith(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: Attn
     };
     const wide_joined = wide_sg and dst == null and at == null and hy4_absorb.wideSgGatedApplies(o.s, u_lat, w.kv_b, ag, gate_rows, null);
     // A span that writes into its chunk's block keeps that write; the joined launch returns rows only.
-    const joined = dst == null and w_v == null and hy4_absorb.valueOutGatedApplies(o.s, u_lat, w.kv_b, ag, gate_rows);
-    const u = if (joined or wide_joined) u_lat else if (w_v) |wv| try mmHeadsAs(o, u_lat, try o.transpose(wv, &.{ 0, 2, 1 }), rows_as) else if (wide_sg) try o.own(try hy4_absorb.valueOutWideSg(o.s, u_lat, w.kv_b, ag)) else try o.own(try hy4_absorb.valueOut(o.s, u_lat, w.kv_b, ag)); // [H, T, v]
+    const u_f32 = if (!wide_joined and api.dtype(u_lat) == .bfloat16) try o.cast(u_lat, .float32) else u_lat;
+    const joined = dst == null and w_v == null and hy4_absorb.valueOutGatedApplies(o.s, u_f32, w.kv_b, ag, gate_rows);
+    const u = if (joined or wide_joined) u_f32 else if (w_v) |wv| try mmHeadsAs(o, u_f32, try o.transpose(wv, &.{ 0, 2, 1 }), rows_as) else if (wide_sg) try o.own(try hy4_absorb.valueOutWideSg(o.s, u_f32, w.kv_b, ag)) else try o.own(try hy4_absorb.valueOut(o.s, u_f32, w.kv_b, ag)); // [H, T, v]
     if (!joined and !wide_joined and at == null and !whole) if (dst) |d| {
         if (d.suh) |suh| if (hy4_chain.gatedPreparedIntoApplies(o.s, u, gate_rows, suh, d.block)) {
             try hy4_chain.gatedPreparedInto(o.s, u, gate_rows, suh, d.block, d.row);
@@ -2354,7 +2404,7 @@ fn gatedOutWith(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: Attn
             return api.none;
         }
     };
-    const gated = if (wide_joined) try o.own(try hy4_absorb.valueOutWideSgGated(o.s, u_lat, w.kv_b, ag, gate_rows)) else if (joined) try o.own(try hy4_absorb.valueOutGated(o.s, u_lat, w.kv_b, ag, gate_rows)) else if (hy4_chain.gatedApplies(o.s, u, gate_rows)) try o.own(try hy4_chain.gated(o.s, u, gate_rows)) else blk: {
+    const gated = if (wide_joined) try o.own(try hy4_absorb.valueOutWideSgGated(o.s, u_lat, w.kv_b, ag, gate_rows)) else if (joined) try o.own(try hy4_absorb.valueOutGated(o.s, u_f32, w.kv_b, ag, gate_rows)) else if (hy4_chain.gatedApplies(o.s, u, gate_rows)) try o.own(try hy4_chain.gated(o.s, u, gate_rows)) else blk: {
         const gate = try o.unary(.sigmoid, try o.transpose(try o.reshape(try o.cast(gate_rows, .float32), &.{ t, g.heads, g.v }), &.{ 1, 0, 2 }));
         break :blk try o.reshape(try o.transpose(try o.binary(.mul, u, gate), &.{ 1, 0, 2 }), &.{ t, g.heads * g.v });
     };

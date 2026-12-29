@@ -1414,3 +1414,134 @@ test "prefix/store: Rec union(Tag) wireSize matches encodeRec/decodeRec and reje
 
     for (seen_tags) |seen| try testing.expect(seen);
 }
+
+test "prefix/store: readRunStaged matches readRun across unaligned offsets, multi-window stages, and empty slices" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    const s = try Store.open(ta, tio, root, .{});
+    defer s.close();
+
+    // Write 192 KiB starting at an intentionally unaligned offset (+513 bytes)
+    const payload_len: usize = 192 * 1024;
+    const pad_data = try ta.alloc(u8, 513);
+    defer ta.free(pad_data);
+    @memset(pad_data, 0xaa);
+    const data = try ta.alloc(u8, payload_len);
+    defer ta.free(data);
+    var prng = std.Random.DefaultPrng.init(0x57a9ed);
+    prng.random().bytes(data);
+
+    try s.mkdirp("e1");
+    try s.writeBytes("e1/pad", .meta, pad_data);
+    try s.writeBytes("e1/big", .kv, data);
+
+    const pf = try s.pinFile(ta, "e1/big");
+    defer s.unpinFile(ta, pf, &.{});
+    try testing.expect(pf.placed.len >= 1);
+    const pack = pf.placed[0].pack;
+    const off = pf.placed[0].off;
+
+    // Build scattered destinations (including empty slices) totalling payload_len
+    const sizes = [_]usize{ 0, 32 * 1024, 0, 16 * 1024, 48 * 1024, 32 * 1024, 16 * 1024, 48 * 1024, 0 };
+    var dst_bufs: [sizes.len][]u8 = undefined;
+    var ref_bufs: [sizes.len][]u8 = undefined;
+    var allocated: usize = 0;
+    defer for (0..allocated) |i| {
+        ta.free(dst_bufs[i]);
+        ta.free(ref_bufs[i]);
+    };
+    for (sizes, 0..) |sz, i| {
+        dst_bufs[i] = try ta.alloc(u8, sz);
+        ref_bufs[i] = try ta.alloc(u8, sz);
+        allocated += 1;
+        @memset(dst_bufs[i], 0x55);
+        @memset(ref_bufs[i], 0x00);
+    }
+
+    // Use a small 64 KiB page-aligned stage to force multiple aligned windows over 192 KiB.
+    const stage = try std.heap.page_allocator.alloc(u8, 64 * 1024);
+    defer std.heap.page_allocator.free(stage);
+
+    try s.readRun(pack, off, &ref_bufs);
+    try s.readRunStaged(pack, off, &dst_bufs, stage);
+    for (ref_bufs, dst_bufs) |r, d| {
+        try testing.expectEqualSlices(u8, r, d);
+    }
+    var cur: usize = 0;
+    for (dst_bufs) |d| {
+        try testing.expectEqualSlices(u8, data[cur .. cur + d.len], d);
+        cur += d.len;
+    }
+    try testing.expectEqual(payload_len, cur);
+
+    // Unaligned stage pointer (`stage[1..]`) and undersized stage (`< 32 KiB`) fall back cleanly to `readRun`,
+    // while non-multiple-of-16KiB stage lengths clamp cleanly across multi-window reads.
+    for ([_][]u8{ stage[1..], stage[0 .. 16 * 1024], stage[0 .. 48 * 1024 + 777] }) |alt_stage| {
+        for (dst_bufs) |d| @memset(d, 0x33);
+        try s.readRunStaged(pack, off, &dst_bufs, alt_stage);
+        for (ref_bufs, dst_bufs) |r, d| {
+            try testing.expectEqualSlices(u8, r, d);
+        }
+    }
+}
+
+test "prefix/store: readRunStaged handles exact 64 KiB boundary, unaligned pack EOF, off_t overflow, and truncated EOF" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    const s = try Store.open(ta, tio, root, .{});
+    defer s.close();
+
+    // Exact 64 KiB + 333 bytes at pack end (unaligned EOF where aligned_need > pack file size).
+    const exact_len: usize = 64 * 1024;
+    const tail_len: usize = exact_len + 333;
+    const data = try ta.alloc(u8, tail_len);
+    defer ta.free(data);
+    var prng = std.Random.DefaultPrng.init(0x64b0_e0f1);
+    prng.random().bytes(data);
+
+    try s.mkdirp("e1");
+    try s.writeBytes("e1/pad", .meta, "12345");
+    try s.writeBytes("e1/exact", .kv, data);
+
+    const pf = try s.pinFile(ta, "e1/exact");
+    defer s.unpinFile(ta, pf, &.{});
+    const pack = pf.placed[0].pack;
+    const off = pf.placed[0].off;
+
+    const stage = try std.heap.page_allocator.alloc(u8, 128 * 1024);
+    defer std.heap.page_allocator.free(stage);
+
+    // 1. Exact 64 KiB threshold (staged) and 64 KiB - 1 (fallback), plus unaligned-EOF read to exact pack end.
+    const half_a = try ta.alloc(u8, 32 * 1024);
+    defer ta.free(half_a);
+    const half_b = try ta.alloc(u8, 32 * 1024 + 333);
+    defer ta.free(half_b);
+    for ([_]usize{ exact_len - 1, exact_len, tail_len }) |want_len| {
+        const b_len = want_len - half_a.len;
+        @memset(half_a, 0xaa);
+        @memset(half_b[0..b_len], 0xbb);
+        const dsts = [_][]u8{ half_a, half_b[0..b_len] };
+        try s.readRunStaged(pack, off, &dsts, stage);
+        try testing.expectEqualSlices(u8, data[0..half_a.len], half_a);
+        try testing.expectEqualSlices(u8, data[half_a.len..want_len], half_b[0..b_len]);
+    }
+
+    // 2. off_t overflow is rejected as VfsCorrupt without bumping pinned_reads.
+    const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
+    const reads_ov = s.pinned_reads.load(.monotonic);
+    const ov_dsts = [_][]u8{ half_a, half_b[0 .. 32 * 1024] };
+    try expectError(error.VfsCorrupt, s.readRunStaged(pack, max_off - 4, &ov_dsts, stage));
+    try testing.expectEqual(reads_ov, s.pinned_reads.load(.monotonic));
+
+    // 3. Past-EOF read returns VfsCorrupt cleanly.
+    const big = try ta.alloc(u8, 64 * 1024);
+    defer ta.free(big);
+    const past_dsts = [_][]u8{ half_a, big };
+    try expectError(error.VfsCorrupt, s.readRunStaged(pack, off, &past_dsts, stage));
+}

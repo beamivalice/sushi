@@ -1331,6 +1331,17 @@ test "Reader parallel: parseRestoreWorkers clamps invalid, zero, negative, valid
     try testing.expectEqual(@as(usize, 32), vt.Reader.parseRestoreWorkers("999999999999999999999999999"));
 }
 
+test "Reader parallel: stageLenFor returns 0 below 64 KiB, aligns to 16 KiB, and caps at MAX_STAGE_BYTES (2 MiB)" {
+    try testing.expectEqual(@as(usize, 0), vt.Reader.stageLenFor(0));
+    try testing.expectEqual(@as(usize, 0), vt.Reader.stageLenFor(64 * 1024 - 1));
+    try testing.expectEqual(@as(usize, 96 * 1024), vt.Reader.stageLenFor(64 * 1024));
+    try testing.expectEqual(@as(usize, 128 * 1024), vt.Reader.stageLenFor(86_400));
+    try testing.expectEqual(@as(usize, 2 << 20), vt.Reader.stageLenFor(2 << 20));
+    try testing.expectEqual(@as(usize, 2 << 20), vt.Reader.stageLenFor(8 << 20));
+    try testing.expectEqual(@as(usize, 2 << 20), vt.Reader.stageLenFor(std.math.maxInt(u64)));
+    try testing.expectEqual(@as(usize, 0), vt.Reader.stageLenFor(100_000) % 16384);
+}
+
 test "Reader parallel: multi-file multi-run restore across >256 tensors and >16 packs matches serial bit-exact" {
     var env: Env = undefined;
     try env.init();

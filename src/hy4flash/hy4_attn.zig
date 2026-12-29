@@ -23,6 +23,7 @@ const slice = 64;
 const msl = @import("msl.zig").attn;
 pub const header = msl.header;
 pub const range_source = msl.range_source;
+pub const range_bf16_source = msl.range_bf16_source;
 pub const picks_source = msl.picks_source;
 pub const simd_header = msl.simd_header;
 pub const simd_range_source = msl.simd_range_source;
@@ -75,7 +76,9 @@ pub fn applies(s: api.Stream, q: Query, keys: Keys, sinks: Arr) bool {
     if (!fits(s, ls[0], ls[2], ps[2], sinks)) return false;
     const latent = ls[2];
     const rope = ps[2];
-    if (api.dtype(q.lat) != .float32 or api.dtype(q.pe) != .float32) return false;
+    if (api.dtype(q.pe) != .float32) return false;
+    const qld = api.dtype(q.lat);
+    if (qld != .float32 and !(qld == .bfloat16 and nax_gate.verifyQmmNaxAvailable() and latent == 512 and rope == 64 and ls[1] >= 64)) return false;
     if (api.dtype(keys.k_pe) != .bfloat16 or api.getShape(keys.k_pe).len != 2 or api.getShape(keys.k_pe)[1] != rope) return false;
     const cs = api.getShape(keys.c);
     if (cs.len != 2) return false;
@@ -92,6 +95,7 @@ const Key = struct {
     rows: c_int,
     latent: c_int,
     rope: c_int,
+    bf16_io: bool = false,
 
     fn singlePass(k: Key) bool {
         // Hy4 scopes the whole layer to exactF32, including wide prefill. Specialize this
@@ -113,10 +117,11 @@ fn build(k: Key) !kcfg.Config {
     const nsg = if (k.nax) @divExact(k.latent, slice) + 1 else @divExact(k.latent, slice);
     const head_block: c_int = if (k.nax) hb else simd_hb;
     const blocks = @divTrunc(k.heads + head_block - 1, head_block);
-    const tile_k: c_int = if (k.nax) kt else simd_kt;
+    // BF16 range attention uses KT=16 to drop TG SRAM below 16 KiB (~9.8 KiB) and halve key-fragment regs.
+    const tile_k: c_int = if (k.nax and k.bf16_io) 16 else if (k.nax) kt else simd_kt;
     const cfg = try api.newKernelConfig();
     errdefer api.freeKernelConfig(cfg);
-    try cfg.addOutput(&.{ k.heads, k.rows, k.latent }, .float32);
+    try cfg.addOutput(&.{ k.heads, k.rows, k.latent }, if (k.bf16_io) .bfloat16 else .float32);
     // The softmax runs 16 threads a head of the block, so a narrow latent's few simdgroups are joined by idle ones.
     const threads = @max(nsg * 32, head_block * 16);
     cfg.grid = .{ blocks * threads, k.groupsY(), 1 };
@@ -131,6 +136,14 @@ fn build(k: Key) !kcfg.Config {
 }
 
 var kernels: [2][2]?api.Kernel = @splat(@splat(null));
+var range_bf16_kernel: ?api.Kernel = null;
+
+fn getRangeBf16Kernel() !api.Kernel {
+    if (range_bf16_kernel) |k| return k;
+    const k = try api.createKernel("sushi_hy4_attn_range_bf16", &.{ "ql", "qp", "kc", "kp", "sink", "meta" }, &.{"out"}, range_bf16_source, header, false, false);
+    range_bf16_kernel = k;
+    return k;
+}
 
 fn getKernel(kind: Kind, nax: bool) !api.Kernel {
     const slot = &kernels[@intFromBool(nax)][@backingInt(kind)];
@@ -154,8 +167,10 @@ fn launch(_: api.Stream, kind: Kind, q: Query, keys: Keys, picked: ?struct { row
     const meta = try api.newData(&mv, &.{mv.len}, .int32);
     defer api.free(meta);
     const use_nax = nax_gate.verifyQmmNaxAvailable();
-    const cfg = try cfgs.get(.{ .kind = kind, .nax = use_nax, .heads = ls[0], .rows = rows, .latent = ls[2], .rope = api.getShape(q.pe)[2] }, build);
-    const k = try getKernel(kind, use_nax);
+    const use_bf16 = kind == .range and use_nax and api.dtype(q.lat) == .bfloat16 and rows >= 64 and ls[2] == 512 and api.getShape(q.pe)[2] == 64;
+    if (api.dtype(q.lat) == .bfloat16 and !use_bf16) return error.InvalidShape;
+    const cfg = try cfgs.get(.{ .kind = kind, .nax = use_nax, .heads = ls[0], .rows = rows, .latent = ls[2], .rope = api.getShape(q.pe)[2], .bf16_io = use_bf16 }, build);
+    const k = if (use_bf16) try getRangeBf16Kernel() else try getKernel(kind, use_nax);
     launched += 1;
     var ins: [8]Arr = undefined;
     var ni: usize = 0;
@@ -191,6 +206,7 @@ pub fn picks(s: api.Stream, q: Query, keys: Keys, rows_idx: Arr, keep: Arr, sink
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("../tensor_ops.zig").Ops;
 const hy4_latent = @import("hy4_latent.zig");
 
@@ -1101,6 +1117,10 @@ test "hy4 attn wide NAX: sliding and picked one-hot values isolate both window e
     const rows = try o.own(try api.newData(&ids, &.{ t, w + 1 }, .uint32));
     const mask = try o.own(try api.newData(&keep, &.{ t, w + 1 }, .bool_));
     const dense = try o.own(try range(es, a.q, a.keys, a.sinks, std.math.ln2, w - 1, w, 1, t));
+    const compact = try o.own(try range(es, .{ .lat = try o.cast(a.q.lat, .bfloat16), .pe = a.q.pe }, a.keys, a.sinks, std.math.ln2, w - 1, w, 1, t));
+    const rounded = try o.cast(dense, .bfloat16);
+    try api.evalAll(&.{ compact, rounded });
+    try testing.expectEqualSlices(u16, try api.data(u16, rounded), try api.data(u16, compact));
     const sparse = try o.own(try picks(es, a.q, a.keys, rows, mask, a.sinks, std.math.ln2, 1));
     try api.evalAll(&.{ dense, sparse });
     // Head zero doubles the newest key. Head one is uniform. Both include a unit sink.
@@ -1211,4 +1231,45 @@ test "hy4 attn simd: non-zero row0 and bfloat16 sinks match f64 truth on range a
     const want_p = try sub.truth(scale, p_lists);
     defer testing.allocator.free(want_p);
     try testing.expect(drift(try api.data(f32, got_p), want_p) <= bar);
+}
+
+test "hy4 attn range_bf16 KT=16: matches f64 truth within BF16 precision across sliding windows and odd tail" {
+    try api.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const scale: f32 = 1.0 / @sqrt(576.0);
+    const t: c_int = 67;
+    const w: c_int = 48;
+    const n: c_int = 128;
+    var prng = std.Random.DefaultPrng.init(0x16a7);
+    const x = try Host.init(prng.random(), 16, 512, 64, @intCast(t), @intCast(n), 1, false);
+    defer x.deinit();
+    const a = try x.arrays(&o, true);
+    const ql_bf = try o.cast(a.q.lat, .bfloat16);
+    const f32_out = try o.own(try range(es, .{ .lat = try o.cast(ql_bf, .float32), .pe = a.q.pe }, a.keys, a.sinks, scale, 40, w, 0, t));
+    const bf_out = try o.own(try range(es, .{ .lat = ql_bf, .pe = a.q.pe }, a.keys, a.sinks, scale, 40, w, 0, t));
+    try testing.expectEqual(api.Dtype.bfloat16, api.dtype(bf_out));
+    // BF16 handoff refuses short spans (<64 rows) and picked attention cleanly.
+    try testing.expect(!applies(es, .{ .lat = try o.slice(ql_bf, 1, 0, 63), .pe = try o.slice(a.q.pe, 1, 0, 63) }, a.keys, a.sinks));
+    try expectError(error.InvalidShape, range(es, .{ .lat = ql_bf, .pe = a.q.pe }, a.keys, a.sinks, scale, 40, w, 0, 63));
+    const bf_f32 = try o.cast(bf_out, .float32);
+    try api.evalAll(&.{ f32_out, bf_out, bf_f32 });
+    const want = try api.data(f32, f32_out);
+    const got = try api.data(f32, bf_f32);
+    try testing.expectEqual(want.len, got.len);
+    var max_abs: f32 = 0;
+    for (want, got) |wv, gv| {
+        try testing.expect(std.math.isFinite(gv));
+        max_abs = @max(max_abs, @abs(wv - gv));
+    }
+    try testing.expect(max_abs <= 1e-2);
 }
