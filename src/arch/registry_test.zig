@@ -59,6 +59,11 @@ test "every enabled arch exposes typed BillingTraits, KernelTraits, RuntimeTrait
         try testing.expectEqual(rt.serve_install != null, rt.serve_uninstall != null);
         try testing.expectEqual(rt.serve_enter_vision != null, rt.serve_leave_vision != null);
         try testing.expectEqual(rt.macro_prefill_chunk_max != null, rt.forward_macro_prefill_ids != null);
+        if (rt.macro_prefill_captures) try testing.expect(rt.macro_prefill_chunk_max != null);
+        if (rt.macro_prefill_windowless) try testing.expect(rt.macro_prefill_chunk_max != null);
+        if (comptime @hasField(Tag, "mistral5")) if (t == .mistral5) try testing.expect(rt.macro_prefill_windowless);
+        if (comptime @hasField(Tag, "hy4flash")) if (t == .hy4flash) try testing.expect(!rt.macro_prefill_windowless);
+        if (comptime @hasField(Tag, "dsv41")) if (t == .dsv41) try testing.expect(!rt.macro_prefill_windowless);
 
         try testing.expectEqual(PT.CacheState != void, M.prefix_traits.live_record != null);
 

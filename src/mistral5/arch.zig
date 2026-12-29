@@ -1297,7 +1297,14 @@ test "mistral5 grouped prefill keeps a short tail in the group instead of a seco
     xfm.config = .{};
     xfm.arch = .mistral5;
     try parseConfig(&xfm.config, parsed.value.object, parsed.value.object);
+    try std.testing.expect(xfm.config.has_sliding_window);
+    const window = @import("../arch/handle.zig").macroPrefillWindow(&xfm);
+    try std.testing.expectEqual(@as(usize, 0), window);
     const macro_math = @import("../macro_prefill_math.zig");
-    const floor = macro_math.minTailRows(@import("../arch/handle.zig").macroPrefillWindow(&xfm), 16);
+    const floor = macro_math.minTailRows(window, 16);
+    try std.testing.expectEqual(@as(usize, 16), floor);
+    try std.testing.expectEqual(@as(usize, 6144), macro_math.clampMacroTail(0, 6160, 2048, floor));
+    try std.testing.expectEqual(@as(usize, 6161), macro_math.clampMacroTail(0, 6161, 2048, floor));
     try std.testing.expectEqual(@as(usize, 6660), macro_math.clampMacroTail(0, 6660, 2048, floor));
+    try std.testing.expectEqual(@as(usize, 7168), macro_math.clampMacroTail(0, 7168, 2048, floor));
 }
