@@ -1115,3 +1115,82 @@ test "mistral5_stream collectGroupedHitsFirst deduplicates across chunks with ca
     const bad = [_]u32{ 1, 8 };
     try expectError(error.ExpertOutOfRange, stream_mod.collectGroupedHitsFirst(&.{ &c0, &bad }, 8, &cached, &seen, &out));
 }
+
+test "mistral5 macro prefill pickGroup, K=16 boundary, resolveMacroWidth, and narrowed checkpoint grid" {
+    const t = std.testing;
+    const macro = @import("mistral5_macro.zig");
+    const macro_math = @import("../macro_prefill_math.zig");
+
+    // `pickGroup` clamps `at.chunks` to MAX_CHUNKS, handles base_step=0 and max_rows caps,
+    // and keeps `rows` a multiple of `base_step` with `base_step % sub == 0`.
+    const Uncapped = struct {
+        k: usize,
+        pub fn chunks(self: @This(), _: usize) usize {
+            return self.k;
+        }
+    };
+    try t.expectEqual(macro.Group{ .sub = 0, .rows = 0 }, macro.pickGroup(0, 16384, Uncapped{ .k = 16 }));
+    // Uncapped fake returning 32 must still clamp to MAX_CHUNKS (16): 16 * 1024 = 16384 (not 32768).
+    const TightExcept1024 = struct {
+        pub fn chunks(_: @This(), sub: usize) usize {
+            return if (sub == 1024) 32 else 1;
+        }
+    };
+    try t.expectEqual(macro.Group{ .sub = 1024, .rows = 16384 }, macro.pickGroup(4096, 32768, TightExcept1024{}));
+    // `base_step = 8192`: halves down to 2048 (16 * 2048 = 32768) or 1024 (16 * 1024 = 16384).
+    try t.expectEqual(macro.Group{ .sub = 1024, .rows = 16384 }, macro.pickGroup(8192, 32768, TightExcept1024{}));
+    // `max_rows` (e.g. SUSHI_MISTRAL5_MACRO_MAX_ROWS=8192) caps rows cleanly; max_rows == base_step disables grouping.
+    try t.expectEqual(macro.Group{ .sub = 1024, .rows = 8192 }, macro.pickGroup(4096, 8192, TightExcept1024{}));
+    try t.expectEqual(macro.Group{ .sub = 4096, .rows = 4096 }, macro.pickGroup(4096, 4096, TightExcept1024{}));
+    // `base_step = 512` never halves below NARROW_SUB (1024).
+    try t.expectEqual(macro.Group{ .sub = 512, .rows = 2048 }, macro.pickGroup(512, 2048, Uncapped{ .k = 16 }));
+
+    // `resolveMacroWidth` handles 0, exact K=16 (16384 @ 1024), partial K=7 (6660 @ 1024), and > MAX_CHUNKS fallback.
+    try t.expectEqual(@as(usize, 0), macro.resolveMacroWidth(0, 1024));
+    try t.expectEqual(@as(usize, 1024), macro.resolveMacroWidth(16384, 1024));
+    try t.expectEqual(@as(usize, 1024), macro.resolveMacroWidth(6660, 1024));
+    try t.expectEqual(@as(usize, 1025), macro.resolveMacroWidth(16385, 1024));
+
+    // Exact K=16 (16384 @ sub=1024) with cp_grid=4096 and cp_grid=8192: interior `is_point` fires
+    // ONLY on exact grid boundaries (never dropped, never duplicated on final span).
+    var buf: [macro.MAX_CHUNKS]macro_math.ChunkSpan = undefined;
+    {
+        const spans = try macro_math.partitionChunks(16384, 1024, 0, 4096, macro.MAX_CHUNKS, &buf);
+        try t.expectEqual(@as(usize, 16), spans.len);
+        var pts: [4]usize = undefined;
+        var n_pts: usize = 0;
+        for (spans) |sp| {
+            if (sp.is_point) {
+                pts[n_pts] = sp.absEnd();
+                n_pts += 1;
+            }
+        }
+        try t.expectEqualSlices(usize, &.{ 4096, 8192, 12288 }, pts[0..n_pts]);
+        try t.expect(!spans[15].is_point and spans[15].is_last);
+    }
+    {
+        const spans = try macro_math.partitionChunks(16384, 1024, 0, 8192, macro.MAX_CHUNKS, &buf);
+        try t.expectEqual(@as(usize, 16), spans.len);
+        var pts: [4]usize = undefined;
+        var n_pts: usize = 0;
+        for (spans) |sp| {
+            if (sp.is_point) {
+                pts[n_pts] = sp.absEnd();
+                n_pts += 1;
+            }
+        }
+        try t.expectEqualSlices(usize, &.{8192}, pts[0..n_pts]);
+    }
+    // Partial prompt 6660 with sub=1024, cp_grid=4096 -> 6 x 1024 + 516 (K=7), single interior point at 4096.
+    {
+        const spans = try macro_math.partitionChunks(6660, 1024, 0, 4096, macro.MAX_CHUNKS, &buf);
+        try t.expectEqual(@as(usize, 7), spans.len);
+        try t.expectEqual(@as(usize, 516), spans[6].len);
+        try t.expect(spans[3].is_point and spans[3].absEnd() == 4096);
+        for (spans, 0..) |sp, k| {
+            if (k != 3) try t.expect(!sp.is_point);
+        }
+    }
+    // K=17 overflows MAX_CHUNKS cleanly.
+    try expectError(error.TooManyChunks, macro_math.partitionChunks(16385, 1024, 0, 4096, macro.MAX_CHUNKS, &buf));
+}

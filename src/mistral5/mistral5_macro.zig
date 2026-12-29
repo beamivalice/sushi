@@ -120,10 +120,11 @@ pub const Group = struct { sub: usize, rows: usize };
 /// Every forward reads each routed expert again, so take the widest group: halve the sub-chunk from `base_step` while
 /// that holds more rows. `rows` stays a multiple of `base_step`; `base_step` itself means no group.
 pub fn pickGroup(base_step: usize, max_rows: usize, at: anytype) Group {
+    if (base_step == 0) return .{ .sub = 0, .rows = 0 };
     var best: Group = .{ .sub = base_step, .rows = base_step };
     var sub = base_step;
     while (true) {
-        const rows = @min(at.chunks(sub) *| sub, max_rows) / base_step * base_step;
+        const rows = @min(@min(at.chunks(sub), MAX_CHUNKS) *| sub, max_rows) / base_step * base_step;
         if (rows > best.rows) best = .{ .sub = sub, .rows = rows };
         if (sub % 2 != 0 or sub / 2 < NARROW_SUB) return best;
         sub /= 2;
@@ -148,11 +149,17 @@ pub fn chunkMaxFor(xfm: *Trunk, ctx: *const ForwardCtx, base_step: usize) usize 
     if (base_step < MIN_BASE_STEP) return base_step;
     const m = model.of(xfm) catch return base_step;
     const r = m.request(ctx);
-    if (!eligible(xfm, m, r, ctx)) return base_step;
-    const widest = base_step * GROUP_WIDTHS;
+    if (!eligible(xfm, m, r, ctx)) {
+        m.macro_base_step = 0;
+        return base_step;
+    }
+    const widest = base_step *| GROUP_WIDTHS;
     const max_rows = macro_math.envMaxRows("SUSHI_MISTRAL5_MACRO_MAX_ROWS", widest, base_step, widest);
     const group = pickGroup(base_step, max_rows, LiveChunks{ .xfm = xfm, .m = m, .cache_pos = r.cache.pos });
-    if (group.rows == base_step) return base_step;
+    if (group.rows == base_step) {
+        m.macro_base_step = 0;
+        return base_step;
+    }
     m.macro_base_step = group.sub;
     return group.rows;
 }
@@ -574,18 +581,27 @@ pub fn forwardWithWidth(xfm: *Trunk, m: *model.Model, r: *state.Request, ctx: *F
     core.close();
 }
 
+/// Resolves the sub-chunk width for `total` grouped rows given the last `pickGroup` width `stored_sub`,
+/// keeping `ceil(total / width) <= MAX_CHUNKS`.
+pub fn resolveMacroWidth(total: usize, stored_sub: usize) usize {
+    if (total == 0) return 0;
+    var width = if (stored_sub > 0 and stored_sub < total)
+        stored_sub
+    else
+        @max(@as(usize, 1), (total + MAX_CHUNKS - 1) / MAX_CHUNKS);
+    if ((total - 1) / width + 1 > MAX_CHUNKS) {
+        width = (total + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    }
+    return width;
+}
+
 /// Trunk prefill entry point wired into `RuntimeTraits.forward_macro_prefill_ids`.
 pub fn forwardTrunkIds(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
     if (tp.isLost()) return error.TpLost;
+    if (ids.len == 0) return error.InvalidMistral5Input;
     const m = try model.of(xfm);
     const r = m.request(ctx);
-    var width = if (m.macro_base_step > 0 and m.macro_base_step < ids.len)
-        m.macro_base_step
-    else
-        @max(@as(usize, 1), (ids.len + MAX_CHUNKS - 1) / MAX_CHUNKS);
-    if ((ids.len - 1) / width + 1 > MAX_CHUNKS) {
-        width = (ids.len + MAX_CHUNKS - 1) / MAX_CHUNKS;
-    }
+    const width = resolveMacroWidth(ids.len, m.macro_base_step);
     try forwardWithWidth(xfm, m, r, ctx, ids, width);
 }
 
