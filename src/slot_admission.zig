@@ -520,7 +520,7 @@ fn resolveCapVerdictsLocked(
             const retained = if (kv_cap) retainedTokensForWithLiveSet(s.model, live_ids.get(sch.allocator, sch, s.model)) else 0;
             var own: u64 = 0;
             var own_id: u64 = 0;
-            if (kv_cap) if (s.model.prefix_cache) |*cache| {
+            if (kv_cap and !s.skipPrefixCache()) if (s.model.prefix_cache) |*cache| {
                 const match = candMatchNow(cache, &matches[i], eviction_gen);
                 if (match.id != 0 and !hasLiveEntryId(sch, model, match.id)) {
                     own = match.tokens;
@@ -559,7 +559,7 @@ fn resolveCapVerdictsLocked(
             protect.addLive(sch.allocator, sch, model_id) catch continue;
             var credited: EntryIdSet = .{};
             defer credited.deinit(sch.allocator);
-            const match = candMatchNow(hc, &matches[i], eviction_gen);
+            const match = if (s.skipPrefixCache()) RestoreMatch{} else candMatchNow(hc, &matches[i], eviction_gen);
             // `own` subtracts only entries actually counted in `retainedTokensFor` (`!hasLiveEntryId`), even when
             // `protect` also shields a partially-restored entry whose buffers a live slot still shares.
             const own = if (match.id != 0 and !hasLiveEntryId(sch, model_id, match.id)) match.tokens else 0;
@@ -572,7 +572,7 @@ fn resolveCapVerdictsLocked(
             for (sch.pending.items[0..n_cands], verdicts[0..n_cands], 0..) |o, ov, j| {
                 if (ov != .admit or o.model != s.model) continue;
                 sib_reserved += slotReservationExact(o);
-                const m = candMatchNow(hc, &matches[j], eviction_gen);
+                const m = if (o.skipPrefixCache()) RestoreMatch{} else candMatchNow(hc, &matches[j], eviction_gen);
                 if (m.id == 0) continue;
                 if (!hasLiveEntryId(sch, model_id, m.id) and !credited.contains(m.id)) {
                     sib_own +|= m.tokens;
@@ -1777,6 +1777,50 @@ test "the candidate's own restore match is the last entry evicted, never the fir
     try testing.expectEqual(@as(usize, 1), tick.admits);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expectEqual(@as(u32, 1), hc.entries.items[0].tokens[0]);
+}
+
+test "issue #1656: bypass slot gets no own_retained admission credit and submit sets mode flags cleanly" {
+    const a = testing.allocator;
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0 };
+    cfg.max_kv_tokens = 150;
+    var model: model_registry_mod.LoadedModel = undefined;
+    const hc = kvCapModel(&cfg, &model);
+    defer model.prefix_cache.?.deinit();
+    var own: [100]u32 = undefined;
+    for (&own, 0..) |*t, i| t.* = @intCast(i + 1);
+    try hc.entries.append(a, try admissionTestEntry(a, &own, 1));
+    hc.entries.items[0].id = 1;
+
+    var sch = submitTestScheduler(a, 8);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+
+    // Verify SubmitParams.prefix_cache_mode maps directly onto Slot flags without ambient TLS.
+    const slot_ro = try sch.submit(.{ .model = &model, .prompt_ids = &own, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 10, .prefix_cache_mode = .read_only });
+    defer {
+        sch.complete(slot_ro);
+        sch.deinitCleanupQueueForTest();
+    }
+    try testing.expect(slot_ro.no_store_prefix_cache);
+    try testing.expect(!slot_ro.skipPrefixCache());
+    _ = sch.pending.pop();
+
+    // A bypass slot matching the 100-token retained entry (100 + 40 = 140 <= 150) cannot credit
+    // the retained entry (100 + 140 = 240 > 150), so admission must reclaim it rather than double-book.
+    const slot_bp = try sch.submit(.{ .model = &model, .prompt_ids = &own, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 40, .prefix_cache_mode = .bypass });
+    defer {
+        sch.complete(slot_bp);
+        sch.deinitCleanupQueueForTest();
+    }
+    try testing.expect(slot_bp.no_store_prefix_cache);
+    try testing.expect(slot_bp.skipPrefixCache());
+    var planned: [16]*Slot = undefined;
+    var refused: [16]*Slot = undefined;
+    const tick = admitWithinCaps(&sch, &planned, &refused);
+    try testing.expectEqual(@as(usize, 1), tick.admits);
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
 }
 
 test "a later candidate's reclaim never evicts the entry a candidate admitted in the same tick restores from" {

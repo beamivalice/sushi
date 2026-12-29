@@ -2442,7 +2442,8 @@ pub fn CoolerSched(comptime Spec: type) type {
             const m = st.model orelse return null;
             if (m.serves_requests) {
                 std.debug.assert(m.bound == null);
-                if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |hc| {
+                // `read-only` / `bypass` requests run unseated so they never capture, roll back, or evict an interactive live seat.
+                if (!slot.no_store_prefix_cache) if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |hc| {
                     const rule: pc.MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
                     Spec.prefix_mod.seatRequest(hc, m, r, slot.cache.config, slot.full_prompt, slot.has_tools, rule.limits(), slot.request_id);
                 };

@@ -1,7 +1,9 @@
 //! Reading a request: query parameters, sampling and budget fields, cache key,
 //! content parts and tool definitions. Pure functions of the bytes, so the host tier tests them.
 const chat_mod = @import("text_chat.zig").chat;
+const http_head = @import("http_head.zig");
 const log = @import("log.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const std = @import("std");
 const json_text = @import("text/json_text.zig");
 const trunk = @import("trunk.zig");
@@ -12,6 +14,26 @@ const testing = std.testing;
 pub const MAX_INPUT_ITEMS: usize = 8192;
 /// Hard cap on the number of declared function tools in a single request (including namespace members).
 pub const MAX_TOOLS: usize = 512;
+
+pub const PrefixCacheMode = prefix_policy.PrefixCacheMode;
+pub const effectivePrefixCacheMode = prefix_policy.effectivePrefixCacheMode;
+
+/// Parses a single `X-Sushi-Prefix-Cache` header value:
+/// `read-write | default | on | true`, `read-only | no-store`, or `bypass | off | false`.
+/// Returns null on empty or unrecognized values so callers can fail closed with 400.
+pub fn parsePrefixCacheHeaderValue(raw: []const u8) ?PrefixCacheMode {
+    const v = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(v, "read-only") or std.ascii.eqlIgnoreCase(v, "no-store")) return .read_only;
+    if (std.ascii.eqlIgnoreCase(v, "bypass") or std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false")) return .bypass;
+    if (std.ascii.eqlIgnoreCase(v, "read-write") or std.ascii.eqlIgnoreCase(v, "default") or std.ascii.eqlIgnoreCase(v, "on") or std.ascii.eqlIgnoreCase(v, "true")) return .read_write;
+    return null;
+}
+
+/// Parses `X-Sushi-Prefix-Cache` out of raw HTTP headers; null when absent or invalid.
+pub fn parsePrefixCacheHeader(raw_headers: []const u8) ?PrefixCacheMode {
+    const raw = http_head.value(raw_headers, "x-sushi-prefix-cache") orelse return null;
+    return parsePrefixCacheHeaderValue(raw);
+}
 
 pub const QueryModel = union(enum) {
     absent,
@@ -847,6 +869,32 @@ test "?model= is percent-decoded out of a bodiless GET, distinguishes absent vs 
     @memcpy(long_path[0..13], "/props?model=");
     @memset(long_path[13..], 'a');
     try testing.expect(queryModel(&buf, &long_path) == .too_long);
+}
+
+test "prefix cache mode parses X-Sushi-Prefix-Cache header strictly and combines with cache_prompt" {
+    try testing.expectEqual(@as(?PrefixCacheMode, null), parsePrefixCacheHeader(""));
+    try testing.expectEqual(@as(?PrefixCacheMode, .read_only), parsePrefixCacheHeader("X-Sushi-Prefix-Cache: read-only\r\n"));
+    try testing.expectEqual(@as(?PrefixCacheMode, .read_only), parsePrefixCacheHeader("x-sushi-prefix-cache:  NO-STORE \r\n"));
+    try testing.expectEqual(@as(?PrefixCacheMode, .bypass), parsePrefixCacheHeader("X-Sushi-Prefix-Cache: bypass\r\n"));
+    try testing.expectEqual(@as(?PrefixCacheMode, .bypass), parsePrefixCacheHeaderValue("off"));
+    try testing.expectEqual(@as(?PrefixCacheMode, .bypass), parsePrefixCacheHeaderValue("false"));
+    try testing.expectEqual(@as(?PrefixCacheMode, .read_write), parsePrefixCacheHeaderValue("read-write"));
+    try testing.expectEqual(@as(?PrefixCacheMode, .read_write), parsePrefixCacheHeaderValue("default"));
+    try testing.expectEqual(@as(?PrefixCacheMode, .read_write), parsePrefixCacheHeaderValue("on"));
+    try testing.expectEqual(@as(?PrefixCacheMode, .read_write), parsePrefixCacheHeaderValue("true"));
+    // Typos and empty values return null so HTTP ingress fails closed with 400.
+    try testing.expectEqual(@as(?PrefixCacheMode, null), parsePrefixCacheHeaderValue(""));
+    try testing.expectEqual(@as(?PrefixCacheMode, null), parsePrefixCacheHeaderValue("readonly"));
+    try testing.expectEqual(@as(?PrefixCacheMode, null), parsePrefixCacheHeaderValue("nostore"));
+    // Effective mode: cache_prompt=false always bypasses; cache_prompt=true never weakens a stricter header.
+    try testing.expectEqual(PrefixCacheMode.read_write, effectivePrefixCacheMode(.read_write, null));
+    try testing.expectEqual(PrefixCacheMode.read_write, effectivePrefixCacheMode(.read_write, true));
+    try testing.expectEqual(PrefixCacheMode.bypass, effectivePrefixCacheMode(.read_write, false));
+    try testing.expectEqual(PrefixCacheMode.read_only, effectivePrefixCacheMode(.read_only, null));
+    try testing.expectEqual(PrefixCacheMode.read_only, effectivePrefixCacheMode(.read_only, true));
+    try testing.expectEqual(PrefixCacheMode.bypass, effectivePrefixCacheMode(.read_only, false));
+    try testing.expectEqual(PrefixCacheMode.bypass, effectivePrefixCacheMode(.bypass, true));
+    try testing.expectEqual(PrefixCacheMode.bypass, effectivePrefixCacheMode(.bypass, false));
 }
 
 test "a cancel id is a number or a numeric string" {

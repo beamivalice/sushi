@@ -367,6 +367,7 @@ pub const SocketWriter = struct {
 /// reader/writer buffers. Replaces `std.net.Stream` in 0.16 — methods that took
 /// a bare stream now take `*Conn` so the IO interface and buffers travel together.
 const ablation_mod = @import("ablation.zig");
+const prefix_policy = @import("prefix_policy.zig");
 
 pub const Conn = struct {
     ablation_key: ?[]const u8 = null,
@@ -374,6 +375,7 @@ pub const Conn = struct {
     ablation: ?ablation_mod.Active = null,
     ablation_selected: ?ablation_mod.Selected = null,
     session_tag: [32]u8 = @splat(0),
+    prefix_cache_mode: prefix_policy.PrefixCacheMode = .read_write,
     stream: std.Io.net.Stream,
     io: std.Io,
     write_buf: [16 * 1024]u8,
@@ -458,6 +460,7 @@ pub const Conn = struct {
         c.ablation = null;
         c.ablation_selected = null;
         c.session_tag = @splat(0);
+        c.prefix_cache_mode = .read_write;
         c.peer_gone = false;
         c.fin_probed = false;
         c.fin_probe_next_ms = 0;

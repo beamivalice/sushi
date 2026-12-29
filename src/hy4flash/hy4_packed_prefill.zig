@@ -205,6 +205,13 @@ pub fn bestLiveSeatDelta(seats: []const LiveSeatHint, prompt: []const u32, limit
     return best_delta;
 }
 
+/// Whether a >limit prompt may use parked live seats to estimate a packable delta.
+/// `bypass` and `read-only` slots run unseated and never claim a parked seat.
+pub fn liveSeatHintEligible(slot: *const sched.SlotConstView) bool {
+    return !slot.skip_prefix_cache and !slot.no_store_prefix_cache and
+        slot.full_prompt.len <= max_hint_prompt_tokens and slot.cached_tokens == 0;
+}
+
 pub fn packedPrefillEligible(slot: *const sched.SlotConstView) bool {
     if (!isEnabled()) return false;
     const xfm = slot.model.trunk orelse return false;
@@ -219,7 +226,7 @@ pub fn packedPrefillEligible(slot: *const sched.SlotConstView) bool {
     if (remaining > limit) {
         // Before lookup only a RAM hint is available. Bound work under the queue lock while
         // covering long contexts (>64K..1M); PackedGroup.arrive rechecks actual post-restore spans.
-        if (slot.full_prompt.len > max_hint_prompt_tokens or slot.cached_tokens != 0) return false;
+        if (!liveSeatHintEligible(slot)) return false;
         const cache = slot.model.prefix_cache orelse return false;
         const m = state.ofConst(xfm).model orelse return false;
         const hy4_prefix = @import("hy4_prefix.zig");

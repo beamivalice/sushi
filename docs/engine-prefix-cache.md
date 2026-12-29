@@ -32,6 +32,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-k
 Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) are host-tier (`zig build test-host`).
 
 - **RAM entry cap**: equals the model's resolved `max_concurrent` (default 1; `--prefix-cache-entries` is removed and refused). `setMaxEntries` evicts immediately on shrink, sparing checked-out and live-restored entries. When `max_kv_tokens` is set, retained entries share that token pool and evict oldest-first; live/restored entries count once via `sched_policy.heldTokensFor`.
+- **Per-request cache policy (`prefix_policy.PrefixCacheMode`, `SubmitParams.prefix_cache_mode`)**: `.read_write` (default), `.read_only` (`X-Sushi-Prefix-Cache: read-only|no-store`: restores shared prefixes without checkout/donation or seated live-seat capture and skips checkpointing, write-through, and commit), and `.bypass` (`bypass|off|false` or `"cache_prompt": false`: also skips lookup, prompt respelling, admission credit, and live-seat packed-prefill hints).
 - **Manifest versions (`META_VERSION_MAX = 13`, `src/disk_format.zig`)**: `metaVersionFor` stamps the lowest version describing the entry so older binaries only drop records using unsupported features:
   - `v4`: base chunks + SSM checkpoints + `spec.safetensors` (`d{layer}.*` / `m{layer}.*`)
   - `v5`: MTP head QSA aux metadata (`SpecHeadMeta`)

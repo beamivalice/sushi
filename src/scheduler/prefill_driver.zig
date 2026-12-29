@@ -100,6 +100,7 @@ pub const PrefillSlot = struct {
     vision_embeddings: *?mlx.mlx_array,
     deferred_media: ?*anyopaque = null,
     vision_key: u64 = 0,
+    no_store_prefix_cache: bool = false,
     media_start: ?usize = null,
     media_chain: []const prefix_policy.MediaSpan = &.{},
     ring_cps: *prefix_cache_mod.SlotRingCps,
@@ -681,6 +682,19 @@ pub fn interleaveCap(host: *const PrefillHost, slot: *const PrefillSlot) usize {
     return adaptiveInterleaveCap(base_cap, decoders);
 }
 
+/// Checkout slot identity handed to `HotPrefixCache.lookupImpl`: null when `no_store_prefix_cache`
+/// is set (`read-only` / `bypass`) so a read-only hit restores as a shared view instead of checking
+/// out and donating (destroying) the shared RAM entry on exit.
+pub fn restoreCheckoutSlotId(slot: *const PrefillSlot) ?usize {
+    return if (slot.no_store_prefix_cache) null else @intFromPtr(slot.raw);
+}
+
+/// Effective SSM/GDP/DSA checkpoint stride for `slot`: 0 when `no_store_prefix_cache` is set so
+/// neither `read-only` nor `bypass` captures checkpoints, bills them in admission, or arms decode points.
+pub fn effectiveCheckpointStride(slot: *const PrefillSlot) u32 {
+    return if (slot.no_store_prefix_cache) 0 else walkCheckpointStride(slot.model);
+}
+
 /// Runs `HotPrefixCache.lookupImpl` into `lk`, shielding any entries whose buffers live siblings still share.
 pub fn restoreLookup(
     host: *const PrefillHost,
@@ -716,7 +730,7 @@ pub fn restoreLookup(
             .head_arch = if (mtp_head) |h| h.arch else null,
             .head_ptr = if (mtp_head) |h| h.toOpaque() else null,
         } else null) else null,
-        @intFromPtr(slot.raw),
+        restoreCheckoutSlotId(slot),
         slot.skipPrefixCache(),
         live_shared.items,
         disk_arm,
@@ -1230,7 +1244,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 slot.restored_disk.* = lookup.disk_restore;
             }
             publishRestoredPrefill(host, slot, hot_matched, if (hot_matched > 0) hc.lastRestoredTier() else .hot, watch_prefill);
-            if (hot_matched >= prefix_cache_mod.RING_RESTORE_MIN_TOKENS and !lookup.full_match and slot.ring_cps.fork == null) {
+            if (!slot.no_store_prefix_cache and hot_matched >= prefix_cache_mod.RING_RESTORE_MIN_TOKENS and !lookup.full_match and slot.ring_cps.fork == null) {
                 slot.ring_cps.fork = slot.cache.ringCheckpoint(hot_matched, xfm_ptr.s) catch |err| blk: {
                     log.warn("[hot-cache] ring checkpoint at the restore failed: {s}\n", .{mlx.settledErrorName(err)});
                     break :blk null;
@@ -1308,8 +1322,8 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             var hot_checked_out = sp.hot_checked_out;
             const prefill_tokens: []const u32 = slot.full_prompt[hot_matched..];
             if (slot.model.prefix_cache) |*hc| hc.setLastRestored(sp.restored);
-            var cp_stride: u32 = walkCheckpointStride(slot.model);
-            var cp_max: u32 = slot.model.ssm_checkpoint_max;
+            var cp_stride: u32 = effectiveCheckpointStride(slot);
+            var cp_max: u32 = if (slot.no_store_prefix_cache) 0 else slot.model.ssm_checkpoint_max;
 
             var admitted_prefill_chunk: u32 = 0;
             var evicted_live_bytes: u64 = 0;
@@ -1358,12 +1372,12 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     var fits = Probe.call(&probe);
                     var live_shared: std.ArrayList(u64) = .empty;
                     defer live_shared.deinit(host.allocator);
-                    if (!fits and !hot_checked_out and hot_matched > 0) {
+                    if (!fits and !hot_checked_out and hot_matched > 0 and !slot.no_store_prefix_cache) {
                         host.queue_mu.lockUncancelable(host.io);
                         defer host.queue_mu.unlock(host.io);
                         try host.hooks.add_live_shared(host.allocator, host.raw, @intFromPtr(slot.model), slot.raw, &live_shared);
                     }
-                    if (!fits and !hot_checked_out and hot_matched > 0) if (slot.model.prefix_cache) |*hc| {
+                    if (!fits and !hot_checked_out and hot_matched > 0 and !slot.no_store_prefix_cache) if (slot.model.prefix_cache) |*hc| {
                         if (hc.checkoutRestored(@intFromPtr(slot.raw), false, live_shared.items)) {
                             hot_checked_out = true;
                             probe.warm_will_donate = true;
@@ -1387,7 +1401,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                             hc.evictLruToAdmitProtecting(slot.full_prompt.len, &probe, Probe.call, protect.items)
                         else
                             prefix_cache_mod.EvictionReport{ .admitted = false };
-                        if (!report.admitted and !hot_checked_out and hot_matched > 0) if (slot.model.prefix_cache) |*hc| {
+                        if (!report.admitted and !hot_checked_out and hot_matched > 0 and !slot.no_store_prefix_cache) if (slot.model.prefix_cache) |*hc| {
                             if (hc.checkoutRestored(@intFromPtr(slot.raw), true, live_shared.items)) {
                                 hot_checked_out = true;
                                 probe.warm_will_donate = true;
@@ -1476,7 +1490,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 .hc = if (slot.model.prefix_cache) |*p| p else null,
             };
 
-            if (slot.model.prefix_cache != null and slot.cache.swa_ring_window > 0) {
+            if (!slot.no_store_prefix_cache and slot.model.prefix_cache != null and slot.cache.swa_ring_window > 0) {
                 var at: [prefix_cache_mod.RING_MARKS_MAX]usize = undefined;
                 const positions = if (slot.model.tokenizer.?.specialTokenId(prefix_cache_mod.RING_MARK_TOKEN)) |im_start|
                     prefix_cache_mod.ringMarkPositions(slot.full_prompt, hot_matched, im_start, &at)
@@ -1605,7 +1619,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 slot.pushToken(t1);
                 slot.handover_token.* = t1;
             }
-            if (slot.model.prefix_cache != null and slot.ring_cps.prompt_end == null) {
+            if (!slot.no_store_prefix_cache and slot.model.prefix_cache != null and slot.ring_cps.prompt_end == null) {
                 slot.ring_cps.prompt_end = slot.cache.ringCheckpoint(slot.full_prompt.len, xfm_ptr.s) catch |err| blk: {
                     log.warn("[hot-cache] ring checkpoint failed: {s}; the entry restores at its end only\n", .{mlx.settledErrorName(err)});
                     break :blk null;
@@ -2745,4 +2759,73 @@ test "prefill_driver: interleaveCap enforces single lock, adaptive toggle, decod
     try testing.expectEqual(@as(usize, 128), interleaveCap(&host, &slot));
     try testing.expectEqual(@as(usize, 0), probe.has_calls);
     try testing.expectEqual(@as(usize, 1), probe.count_calls);
+}
+
+test "issue #1656: no_store_prefix_cache suppresses RAM checkout identity and checkpoint stride" {
+    var model: LoadedModel = undefined;
+    model.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer model.prefix_cache.?.deinit();
+    model.ssm_checkpoint_stride = 4096;
+
+    var dummy: u8 = 0;
+    var kv: KVCache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense };
+    var moe_off: usize = 0;
+    var ctx: model_handle.ForwardCtx = undefined;
+    var gen: ?Generator = null;
+    var mrope: slot_mod.MropeSpec = .{};
+    var adm: slot_mod.AdmissionHold = .{};
+    var ve: ?mlx.mlx_array = null;
+    var ring: prefix_cache_mod.SlotRingCps = .{};
+    var re: u64 = 0;
+    var rw: bool = false;
+    var rd: ?kv_disk_cache.RestoredRows = null;
+    var pc: u32 = 0;
+    var ct: u32 = 0;
+    var pt: u32 = 0;
+    var rns: ?u64 = null;
+    var prog: slot_mod.PrefillProgress = .{};
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var st: sched_policy.SlotState = .pending_prefill;
+    var ho: ?u32 = null;
+    var mref: ?services_mod.MediaRefusal = null;
+    var memref: ?model_registry_mod.MemoryContextRefusal = null;
+    const prefixView = struct {
+        fn call(_: *SlotOpaque) prefix_ops.PrefixSlot {
+            unreachable;
+        }
+    }.call;
+
+    var slot = PrefillSlot.forTest(.{
+        .raw = @as(*SlotOpaque, @ptrCast(&dummy)),
+        .allocator = testing.allocator,
+        .model = &model,
+        .cache = &kv,
+        .moe_seq_offset = &moe_off,
+        .ctx = &ctx,
+        .decode_state = &gen,
+        .mrope = &mrope,
+        .admission = &adm,
+        .vision_embeddings = &ve,
+        .ring_cps = &ring,
+        .restored_entry = &re,
+        .restored_whole = &rw,
+        .restored_disk = &rd,
+        .prefill_computed = &pc,
+        .cached_tokens = &ct,
+        .prompt_tokens = &pt,
+        .restore_ns = &rns,
+        .prefill_progress = &prog,
+        .cancelled = &cancelled,
+        .state = &st,
+        .handover_token = &ho,
+        .media_refusal = &mref,
+        .memory_context_refusal = &memref,
+        .prefix_view = prefixView,
+    });
+    try testing.expectEqual(@as(?usize, @intFromPtr(&dummy)), restoreCheckoutSlotId(&slot));
+    try testing.expectEqual(@as(u32, 4096), effectiveCheckpointStride(&slot));
+
+    slot.no_store_prefix_cache = true;
+    try testing.expectEqual(@as(?usize, null), restoreCheckoutSlotId(&slot));
+    try testing.expectEqual(@as(u32, 0), effectiveCheckpointStride(&slot));
 }

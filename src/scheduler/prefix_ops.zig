@@ -67,6 +67,7 @@ pub const PrefixSlot = struct {
     facts: slot_mod.Facts = .{},
     vision_key: u64 = 0,
     cache_key: u64 = 0,
+    no_store_prefix_cache: bool = false,
     media_start: ?usize = null,
     has_tools: bool = false,
     restored_disk: *?kv_disk_cache.RestoredRows,
@@ -362,6 +363,7 @@ var write_through_span_declined_logged = std.atomic.Value(bool).init(false);
 /// The one gate for the write-through: SSD-first + a live writer + a disk tier + a new span
 /// worth at least one chunk.
 pub fn writeThroughArmed(slot: *const PrefixSlot, new_span: usize) bool {
+    if (slot.no_store_prefix_cache) return false;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return false;
     if (!hc.ssd_first) return false;
     const d = if (hc.disk) |*dd| dd else return false;
@@ -400,6 +402,7 @@ fn prefillWriteThroughImpl(
     cps: []trunk.SSMCheckpoint,
     prompt_end: bool,
 ) void {
+    if (slot.no_store_prefix_cache) return;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
     if (!hc.ssd_first) return;
     const d = if (hc.disk) |*dd| dd else return;
@@ -517,6 +520,7 @@ pub fn settleThoughtPoint(slot: *const PrefixSlot, gen: *Generator) void {
 /// that ran was a real forward — so the next request sharing this prefix
 /// skips exactly those chunks.
 pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod.HotPrefixCache, hooks: *const PrefixHooks) void {
+    if (slot.no_store_prefix_cache) return;
     const salvage = slot.cancelled_salvage orelse return;
     if (slot.ssm_entries != null and salvage.checkpoints.len == 0) {
         log.debug("[hot-cache] cancelled prefill carried no stride checkpoints — a hybrid entry would restore as a miss; not committed\n", .{});
@@ -583,6 +587,7 @@ pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod
 /// Called from the inference thread BEFORE `markFinished` broadcasts, or at cull/cleanup on cancelled paths.
 /// Skipped for pad-only generations, errored slots, and unreadable Metal error latches.
 pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
+    if (slot.no_store_prefix_cache) return;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
     if (slot.error_code.* != null) return;
     if (mlx.errorPending()) return;
@@ -724,6 +729,7 @@ const StubSlot = struct {
     prefill_progress: slot_mod.PrefillProgress = .{},
     vision_key: u64 = 0,
     cache_key: u64 = 0,
+    no_store_prefix_cache: bool = false,
     media_start: ?usize = null,
     has_tools: bool = false,
     restored_disk: ?kv_disk_cache.RestoredRows = null,
@@ -812,6 +818,7 @@ const StubSlot = struct {
             .facts = self.facts,
             .vision_key = self.vision_key,
             .cache_key = self.cache_key,
+            .no_store_prefix_cache = self.no_store_prefix_cache,
             .media_start = self.media_start,
             .has_tools = self.has_tools,
             .restored_disk = &self.restored_disk,
@@ -847,11 +854,13 @@ const StubOpsState = struct {
     var write_through_calls: usize = 0;
     var write_through_handled: bool = false;
     var write_through_last_len: usize = 0;
+    var commit_own_calls: usize = 0;
 
     fn reset() void {
         write_through_calls = 0;
         write_through_handled = false;
         write_through_last_len = 0;
+        commit_own_calls = 0;
     }
 };
 
@@ -871,11 +880,24 @@ const StubOps = struct {
         entry_id.* = 42;
         return StubOpsState.write_through_handled;
     }
+
+    fn commitOwn(
+        _: *prefix_cache_mod.HotPrefixCache,
+        _: *SlotOpaque,
+        _: ?*Generator,
+        _: []const u32,
+        _: ?[]trunk.SSMCheckpoint,
+        _: usize,
+    ) bool {
+        StubOpsState.commit_own_calls += 1;
+        return true;
+    }
 };
 
 fn stubHooks() PrefixHooks {
     return PrefixHooks.forTest(.{
         .write_through = StubOps.writeThrough,
+        .commit_own = StubOps.commitOwn,
     });
 }
 
@@ -1000,6 +1022,9 @@ test "prefix_ops: writeThroughArmed and prefillWriteThroughCb gate and dispatch"
     }
     try testing.expect(!writeThroughArmed(&pv, 200));
     try testing.expect(writeThroughArmed(&pv, 256));
+    var pv_no_store = pv;
+    pv_no_store.no_store_prefix_cache = true;
+    try testing.expect(!writeThroughArmed(&pv_no_store, 256));
     const hooks = stubHooks();
     var wt_ctx = WriteThroughCtx{
         .slot = @ptrCast(&pslot),
@@ -1012,6 +1037,29 @@ test "prefix_ops: writeThroughArmed and prefillWriteThroughCb gate and dispatch"
     try testing.expectEqual(@as(usize, 1), StubOpsState.write_through_calls);
     try testing.expectEqual(@as(usize, 256), StubOpsState.write_through_last_len);
     try testing.expectEqual(@as(?u64, 42), wt_ctx.entry_id);
+
+    // `no_store_prefix_cache` blocks write-through dispatch, cancelled-prefill commit, and normal commit.
+    pslot.no_store_prefix_cache = true;
+    prefillWriteThroughCb(&wt_ctx, 256, &.{}, false);
+    try testing.expectEqual(@as(u32, 1), wt_ctx.chunks);
+    try testing.expectEqual(@as(usize, 1), StubOpsState.write_through_calls);
+    pslot.cancelled_prefill.forwarded = 256;
+    const pv_cancelled = pslot.view();
+    commitCancelledPrefillSlot(&pv_cancelled, &m_gpu.prefix_cache.?, &hooks);
+    try testing.expectEqual(@as(usize, 0), StubOpsState.commit_own_calls);
+    try testing.expectEqual(@as(usize, 0), m_gpu.prefix_cache.?.entries.items.len);
+    var queue_mu: std.Io.Mutex = .init;
+    var sch_dummy: u8 = 0;
+    const host: PrefixHost = .{
+        .raw = @ptrCast(&sch_dummy),
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .queue_mu = &queue_mu,
+        .hooks = &hooks,
+    };
+    commitSlotIfApplicable(host, &pv_cancelled);
+    try testing.expectEqual(@as(usize, 0), StubOpsState.commit_own_calls);
+    try testing.expectEqual(@as(usize, 0), m_gpu.prefix_cache.?.entries.items.len);
 }
 
 test "prefix_ops: SlotOpaque and SchedOpaque are distinct and hooks have zero production defaults" {

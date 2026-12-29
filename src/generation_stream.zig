@@ -16,6 +16,7 @@ const stop_seq_mod = @import("text_chat.zig").stop_sequences;
 const expert_plan = @import("expert_plan_types.zig");
 const log = @import("log.zig");
 const prefix_cache_mod = @import("prefix_cache_client.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const scheduler_mod = @import("scheduler/state.zig");
 const slot_outcome = @import("slot_outcome.zig");
 const streaming_budget = @import("billing/budget.zig");
@@ -419,6 +420,8 @@ const StopSpec = struct {
     keep_ids: bool = false,
     /// Per-token top-k logprobs requested (`/v1/completions` `logprobs`); null = disabled.
     top_logprobs: ?u32 = null,
+    /// Per-request prefix-cache policy override (null = inherit `conn.prefix_cache_mode` or `.read_write`).
+    prefix_cache_mode: ?prefix_policy.PrefixCacheMode = null,
 };
 
 /// Feeds the stream path's `Gate` token by token. The answer is still cut by `stop_sequences.earliest`
@@ -722,6 +725,7 @@ pub fn nonStreamingViaScheduler(
         .session_tag = if (conn) |c| c.session_tag else @splat(0),
         .ablation = if (conn) |c| c.ablation else null,
         .cache_key = cache_key,
+        .prefix_cache_mode = stop.prefix_cache_mode orelse (if (conn) |c| c.prefix_cache_mode else .read_write),
         .kv_quant_config = kv_quant_override,
         .may_continue = thought != null and server_state.continueAfterThought(),
         .top_logprobs = stop.top_logprobs,

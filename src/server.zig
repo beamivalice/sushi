@@ -1091,6 +1091,14 @@ pub fn handleConnection(
         if (session.len == 0 or parsed_head.x_session_key_multi) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Expected one nonempty X-Session-Key", 400);
         std.crypto.hash.sha2.Sha256.hash(session, &stream.session_tag, .{});
     }
+    if (parsed_head.x_sushi_prefix_cache) |raw_mode| {
+        if (parsed_head.x_sushi_prefix_cache_multi) {
+            return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Duplicate X-Sushi-Prefix-Cache header", 400);
+        }
+        stream.prefix_cache_mode = request_parse.parsePrefixCacheHeaderValue(raw_mode) orelse {
+            return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid X-Sushi-Prefix-Cache header (expected read-write, read-only, no-store, bypass, or off)", 400);
+        };
+    }
 
     // Phase 2: caller is authorized (or peer/route is exempt) — read the full request body.
     const raw = switch (try http_conn.readBodyWithin(allocator, stream, req_head, http_conn.REQUEST_READ_LIMIT_MS)) {

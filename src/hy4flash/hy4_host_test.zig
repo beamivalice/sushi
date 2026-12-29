@@ -1772,4 +1772,28 @@ test "hy4 packed prefill: boundedLiveMatchPos covers >1024 and >64K continuation
     try testing.expectEqual(@as(?usize, 100), packed_prefill.bestLiveSeatDelta(&seats_multi, p2500, 1024, packed_prefill.max_hint_scan_tokens));
     // Budget exhausted while trying to improve on seat 1 still returns seat 0's valid delta (800).
     try testing.expectEqual(@as(?usize, 800), packed_prefill.bestLiveSeatDelta(&seats_multi, p2500, 1024, 2000));
+
+    // 8. `bypass` and `read-only` slots never claim parked live seats, so >limit live-seat hinting is declined.
+    const sched_types = @import("../arch/sched_types.zig");
+    var kv_stub: @import("../trunk.zig").KVCache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense };
+    var moe_off: usize = 0;
+    var req_stub: ?sched_types.NativeRequest = null;
+    var ctx_stub: @import("../trunk.zig").ForwardCtx = undefined;
+    var gen_stub: ?@import("../generate.zig").Generator = null;
+    var cancelled_stub = std.atomic.Value(bool).init(false);
+    var sv: sched_types.SlotConstView = .{
+        .cache = &kv_stub,
+        .moe_seq_offset = &moe_off,
+        .request = &req_stub,
+        .ctx = &ctx_stub,
+        .legacy_gen = &gen_stub,
+        .full_prompt = p2500,
+        .cancelled = &cancelled_stub,
+    };
+    try testing.expect(packed_prefill.liveSeatHintEligible(&sv));
+    sv.no_store_prefix_cache = true;
+    try testing.expect(!packed_prefill.liveSeatHintEligible(&sv));
+    sv.no_store_prefix_cache = false;
+    sv.skip_prefix_cache = true;
+    try testing.expect(!packed_prefill.liveSeatHintEligible(&sv));
 }
