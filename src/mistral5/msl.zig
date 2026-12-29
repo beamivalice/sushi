@@ -1318,7 +1318,8 @@ pub const wide_res = struct {
         \\  metal::simd_broadcast(g1, ushort(0)),
         \\  metal::simd_broadcast(g2, ushort(0)),
         \\};
-        \\const uint threads = ((D & 3) == 0) ? (D <= 1024 ? 256u : (D <= 2048 ? 512u : 768u)) : (D > 4096 ? 512u : 256u);
+        \\const uint default_threads = ((D & 3) == 0) ? (D <= 1024 ? 256u : (D <= 2048 ? 512u : 768u)) : (D > 4096 ? 512u : 256u);
+        \\const uint threads = ((D & 3) == 0 && D <= 3072) ? default_threads : threads_per_threadgroup.x;
         \\constexpr bool quant = sizeof(*out) == 1;
         \\const bool extra0 = (!quant) && ((ROT_EXTRA & 1) != 0);
         \\const bool extra1 = (!quant) && DUAL && ((ROT_EXTRA & 2) != 0);
@@ -1341,7 +1342,7 @@ pub const wide_res = struct {
         \\  const device float4* s4 = reinterpret_cast<const device float4*>(streams);
         \\  const uint d4_u = uint(d4);
         \\  const size_t row_base4 = (3u * row) * size_t(d4_u);
-        \\  if (d4_u <= threads) {
+        \\  if (d4_u <= 768u && d4_u <= threads) {
         \\    bfloat4 mx0 = bfloat4(bfloat16_t(0.f)), my0 = bfloat4(bfloat16_t(0.f));
         \\    if (tid < d4_u) {
         \\      const size_t col = row_base4 + tid;

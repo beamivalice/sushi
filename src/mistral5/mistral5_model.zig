@@ -706,6 +706,17 @@ fn warmMoeAndGdpPipelines(
             defer api.free(y);
             try api.evalAll(&.{y});
 
+            // Warm `sushi_m5_gdp_step1` (`rows == 1`) across `COLD=true/false` so both PSOs are
+            // cached before seal / `dryNoPipeline()` plan recording (avoiding 1024-thread dry fallback on M1/M2).
+            const p_one = try api.zeros(&.{ 1, packed_w }, .bfloat16);
+            defer api.free(p_one);
+            for ([_]bool{ true, false }) |cold| {
+                c0.cold = cold;
+                const y1 = try gdp.applyPacked(&c0, p_one, params, opts);
+                defer api.free(y1);
+                try api.evalAll(&.{y1});
+            }
+
             // Warm both `sushi_m5_gdp_step_trace_fused` specializations (`TILE8=false` for rows 1..4
             // and `TILE8=true` for rows 5..16) across `COLD=true/false` so req=1 compiles zero PSOs.
             const trace_widths: []const c_int = if (trace.tile8Enabled()) &.{ 2, 5 } else &.{2};

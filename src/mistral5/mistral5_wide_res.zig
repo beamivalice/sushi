@@ -99,6 +99,23 @@ pub fn fitsWriteRead(granted: usize, d: c_int) bool {
     return granted >= @as(usize, @intCast(readThreads(d)));
 }
 
+/// Largest 32-aligned threadgroup width `<= min(readThreads(d), granted)` whose tiles still cover `d`.
+/// 4-aligned `d <= 3072` stays on the compile-time single-pass path (`<= 32` regs, 0 spill, `192 B` TG).
+/// Returns `readThreads(d)` unchanged when `granted` already fits or is too narrow for `mixed_x[3]` / `mixed[16]`
+/// (letting dispatch report `error.ThreadGroupTooLarge` rather than truncating tail columns).
+pub fn clampedReadThreads(granted: usize, d: c_int) c_int {
+    const want = readThreads(d);
+    const want_u: usize = @intCast(want);
+    if (granted >= want_u) return want;
+    if (@rem(d, 4) == 0 and d <= 3072) return want;
+    const min_thr: c_int = if (@rem(d, 4) == 0) blk: {
+        const d4 = @divExact(d, 4);
+        break :blk @divTrunc(@divTrunc(d4 + 2, 3) + 31, 32) * 32;
+    } else @divTrunc(@divTrunc(d + 15, 16) + 31, 32) * 32;
+    const fit: c_int = @intCast(@min(granted, want_u) & ~@as(usize, 31));
+    return if (fit >= min_thr) fit else want;
+}
+
 /// Mutates [rows,3*dim] streams with default max_forget = 0.1. Both update tensors are BF16.
 pub fn write(streams: Arr, update: Arr, extra: ?Arr, wr: Arr, ret: Arr) !void {
     return writeWithForget(streams, update, extra, wr, ret, 0.1);
@@ -163,7 +180,10 @@ fn readImpl(streams: Arr, first: Read, shortcut: ?Read, rotate_first: bool, rota
     if (quant and rot_extra != 0) return error.TensorShape;
     const v = try validateReadArgs(streams, first, shortcut, rotate_first, rotate_second, rot_extra);
     var cfg = readConfig(v.rows, v.d);
-    if (!quant) try cfg.addOutput(if (v.n_out > 1) &.{ v.n_out, v.rows, v.d } else &.{ v.rows, v.d }, .bfloat16);
+    if (quant)
+        _ = try mlp.prepareQuantizedOutput(&cfg, v.rows, v.d)
+    else
+        try cfg.addOutput(if (v.n_out > 1) &.{ v.n_out, v.rows, v.d } else &.{ v.rows, v.d }, .bfloat16);
     try cfg.addTemplate("ROTATE0", .{ .boolean = rotate_first });
     try cfg.addTemplate("ROTATE1", .{ .boolean = rotate_second });
     try cfg.addTemplate("D", .{ .int = v.d });
@@ -173,6 +193,9 @@ fn readImpl(streams: Arr, first: Read, shortcut: ?Read, rotate_first: bool, rota
     try cfg.addTemplate("ROT_EXTRA", .{ .int = rot_extra });
     const inputs = [_]Arr{ streams, first.logits, first.weight, v.second.logits, v.second.weight };
     const k = try kernel(specs[1]);
+    const threads = clampedReadThreads(try api.maxThreads(k, &inputs, &cfg), v.d);
+    cfg.grid = .{ v.rows * threads, 1, 1 };
+    cfg.group = .{ threads, 1, 1 };
     if (quant) return mlp.launchQuantized(k, &inputs, &cfg, v.rows, v.d);
     return api.launch1(k, &inputs, &cfg);
 }
@@ -263,6 +286,19 @@ test "mistral5 wide residual launch and CPU oracle across vector and scalar widt
     try std.testing.expect(fitsWriteRead(768, 5632));
     try std.testing.expect(fitsWriteRead(1024, 5632));
     try std.testing.expect(fitsWriteRead(576, 2048));
+    // clampedReadThreads keeps 4-aligned D<=3072 on its compile-time single-pass width and steps multi-pass widths down to 32-aligned grants covering D.
+    try std.testing.expectEqual(@as(c_int, 768), clampedReadThreads(1024, 3072));
+    try std.testing.expectEqual(@as(c_int, 768), clampedReadThreads(576, 3072));
+    try std.testing.expectEqual(@as(c_int, 768), clampedReadThreads(1024, 5632));
+    try std.testing.expectEqual(@as(c_int, 640), clampedReadThreads(640, 5632));
+    try std.testing.expectEqual(@as(c_int, 576), clampedReadThreads(576, 5632));
+    try std.testing.expectEqual(@as(c_int, 512), clampedReadThreads(512, 5632));
+    try std.testing.expectEqual(@as(c_int, 480), clampedReadThreads(480, 5632));
+    try std.testing.expectEqual(@as(c_int, 768), clampedReadThreads(448, 5632));
+    try std.testing.expectEqual(@as(c_int, 704), clampedReadThreads(704, 8192));
+    try std.testing.expectEqual(@as(c_int, 768), clampedReadThreads(640, 8192));
+    try std.testing.expectEqual(@as(c_int, 384), clampedReadThreads(384, 4097));
+    try std.testing.expectEqual(@as(c_int, 512), clampedReadThreads(256, 4097));
     for ([_][3]c_int{ .{ 3072, 768, 768 }, .{ 5632, 1408, 768 }, .{ 7, 7, 256 }, .{ 8192, 2048, 768 } }) |case| {
         const d, _, _ = case;
 
@@ -620,5 +656,97 @@ test "mistral5 wide write_read falls back to unfused write+read when pipeline ma
         try std.testing.expectEqualSlices(u16, try api.data(u16, y_unfused), try api.data(u16, y_capped));
         try std.testing.expectEqualSlices(f32, try api.data(f32, s_uncapped), try api.data(f32, s_capped));
         try std.testing.expectEqualSlices(u16, try api.data(u16, y_uncapped), try api.data(u16, y_capped));
+    }
+}
+
+test "mistral5 wide read clamps to pipeline maxThreads without refusal" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const kp = api.kernel_mod.testPtrs();
+    defer {
+        kp.grant_cap.* = std.math.maxInt(usize);
+        kp.grant_cap_name.* = "";
+        kp.refused_threads.* = 0;
+    }
+
+    const rows = 9;
+    const a = std.testing.allocator;
+    const l0 = try api.newData(&[_]f32{ 0.3, -0.6, 0.1 }, &.{3}, .float32);
+    defer api.free(l0);
+    const l1 = try api.newData(&[_]f32{ -0.2, 0.7, -0.5 }, &.{3}, .float32);
+    defer api.free(l1);
+
+    for ([_]c_int{ 3072, 5632 }) |d| {
+        const du: usize = @intCast(d);
+        const init_streams = try a.alloc(f32, rows * 3 * du);
+        defer a.free(init_streams);
+        for (init_streams, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i * 37 + 13) % 499)) - 249.0) / 31.0;
+        const w0_f32 = try a.alloc(f32, du);
+        defer a.free(w0_f32);
+        const w1_f32 = try a.alloc(f32, du);
+        defer a.free(w1_f32);
+        for (w0_f32, w1_f32, 0..) |*x0, *x1, i| {
+            x0.* = 0.75 + @as(f32, @floatFromInt(i % 19)) * 0.0625;
+            x1.* = 1.25 - @as(f32, @floatFromInt(i % 11)) * 0.03125;
+        }
+
+        const streams = try api.newData(init_streams.ptr, &.{ rows, 3 * d }, .float32);
+        defer api.free(streams);
+        const w0_src = try api.newData(w0_f32.ptr, &.{d}, .float32);
+        defer api.free(w0_src);
+        const w0 = try api.astype(w0_src, .bfloat16);
+        defer api.free(w0);
+        const w1_src = try api.newData(w1_f32.ptr, &.{d}, .float32);
+        defer api.free(w1_src);
+        const w1 = try api.astype(w1_src, .bfloat16);
+        defer api.free(w1);
+        const first: Read = .{ .logits = l0, .weight = w0, .eps = 1e-5 };
+        const second: Read = .{ .logits = l1, .weight = w1, .eps = 1e-4 };
+
+        // Reference at full grant (768 threads/tg).
+        kp.grant_cap.* = std.math.maxInt(usize);
+        kp.grant_cap_name.* = "";
+        kp.refused_threads.* = 0;
+        const y_ref = try readWithExtra(streams, first, second, false, false, 3);
+        defer api.free(y_ref);
+        const q_ref = try readQuantized(streams, first);
+        defer q_ref.deinit();
+
+        kp.grant_cap_name.* = "sushi_mistral5_wide_read";
+        if (d > 3072) {
+            // Capped at 576 threads/tg on multi-pass wide_read: succeeds with 0 refusals and matches within <= 1 BF16 ULP.
+            kp.grant_cap.* = 576;
+            kp.refused_threads.* = 0;
+            const y_cap = try readWithExtra(streams, first, second, false, false, 3);
+            defer api.free(y_cap);
+            const q_cap = try readQuantized(streams, first);
+            defer q_cap.deinit();
+            try std.testing.expectEqual(@as(usize, 0), kp.refused_threads.*);
+            try api.synchronize(api.stream());
+
+            const ref_u16 = try api.data(u16, y_ref);
+            const cap_u16 = try api.data(u16, y_cap);
+            try std.testing.expectEqual(ref_u16.len, cap_u16.len);
+            for (ref_u16, cap_u16) |r, c| {
+                const diff: u16 = if (r >= c) r - c else c - r;
+                try std.testing.expect(diff <= 1);
+            }
+            const ref_xs = try api.data(f32, q_ref.xs);
+            const cap_xs = try api.data(f32, q_cap.xs);
+            for (ref_xs, cap_xs) |r, c| try std.testing.expectApproxEqRel(r, c, 1e-5);
+
+            // Grant too small for mixed_x[3] (needs >= 480 for D=5632) refuses cleanly.
+            kp.grant_cap.* = 256;
+            try @import("../test_expect.zig").expectError(error.ThreadGroupTooLarge, readWithExtra(streams, first, second, false, false, 0));
+        } else {
+            // Single-pass D<=3072 refuses cleanly below 768 rather than truncating tail columns.
+            kp.grant_cap.* = 576;
+            try @import("../test_expect.zig").expectError(error.ThreadGroupTooLarge, readWithExtra(streams, first, second, false, false, 0));
+        }
     }
 }
