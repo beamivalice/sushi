@@ -788,7 +788,8 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
     var has_deferred_pins = false;
     for (pending.items) |*p| {
         const nbytes: usize = @intCast(p.entry.nbytes);
-        const transient = isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_transforms);
+        const transient = isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_transforms) or
+            isRequantizedTowerSource(p.key, p.entry);
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
         } else if (own and WeightArena.packsSize(nbytes) and !transient) {
@@ -995,6 +996,12 @@ fn isTransientLoadedTensor(key_str: []const u8, ndim: usize, dtype: mlx.mlx_dtyp
     if (archFusedStreamFoldsNorm(key_str)) return true;
     if (std.mem.endsWith(u8, key_str, "conv1d.weight") and ndim == 3) return true;
     return false;
+}
+
+/// A tower matrix the load requantizes and drops: packed into a shared slab, its bytes would stay held.
+fn isRequantizedTowerSource(key: []const u8, entry: *const catalog_mod.TensorEntry) bool {
+    if (entry.ndim != 2 or @import("vision_common_types.zig").shared().vision_bf16) return false;
+    return towerQuantGroupAtLoad(key, entry.wire_dtype == .bf16, &.{ entry.shape[0], entry.shape[1] }) != null;
 }
 
 fn putLoadedWeight(allocator: std.mem.Allocator, weights: *Weights, key: []const u8, value: mlx.mlx_array) !void {
