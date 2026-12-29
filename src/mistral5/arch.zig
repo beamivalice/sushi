@@ -685,6 +685,7 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .macro_prefill_chunk_max = macroPrefillChunkMax,
     .forward_macro_prefill_ids = forwardMacroPrefillIds,
     .macro_prefill_captures = true,
+    .macro_prefill_windowless = true,
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
     .load_weights = load.weights,
@@ -1287,4 +1288,23 @@ test "mistral5 TpModelSpec.specProfile covers all Nano/Flash x CodecKind x TpWor
         try t.expectEqual(@as(usize, 34), s2.cost_policy.resident.rdma_zero_credit_max_rows);
         try t.expect(s1.solo_priors.plain_ms > s2.solo_priors.plain_ms);
     }
+}
+
+test "mistral5 grouped prefill keeps a short tail in the group instead of a second expert pass" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @import("mistral5_fixtures.zig").config, .{});
+    defer parsed.deinit();
+    var xfm: trunk.Trunk = undefined;
+    xfm.config = .{};
+    xfm.arch = .mistral5;
+    try parseConfig(&xfm.config, parsed.value.object, parsed.value.object);
+    try std.testing.expect(xfm.config.has_sliding_window);
+    const window = @import("../arch/handle.zig").macroPrefillWindow(&xfm);
+    try std.testing.expectEqual(@as(usize, 0), window);
+    const macro_math = @import("../macro_prefill_math.zig");
+    const floor = macro_math.minTailRows(window, 16);
+    try std.testing.expectEqual(@as(usize, 16), floor);
+    try std.testing.expectEqual(@as(usize, 6144), macro_math.clampMacroTail(0, 6160, 2048, floor));
+    try std.testing.expectEqual(@as(usize, 6161), macro_math.clampMacroTail(0, 6161, 2048, floor));
+    try std.testing.expectEqual(@as(usize, 6660), macro_math.clampMacroTail(0, 6660, 2048, floor));
+    try std.testing.expectEqual(@as(usize, 7168), macro_math.clampMacroTail(0, 7168, 2048, floor));
 }

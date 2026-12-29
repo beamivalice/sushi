@@ -179,6 +179,8 @@ pub const RuntimeTraits = struct {
     /// The macro forward fills `ctx.macro_capture`: a draft head's prompt history and the restore points inside a
     /// group ride it, so neither narrows the group.
     macro_prefill_captures: bool = false,
+    /// The macro forward has no sliding-window path, whatever the config's window says: a grouped step keeps a short tail.
+    macro_prefill_windowless: bool = false,
     glue_begin: ?*const fn (*TrunkOpaque) err_name.Result(bool) = null,
     glue_keep: ?*const fn (*TrunkOpaque, *mlx.mlx_array) err_name.Result(void) = null,
     glue_end: ?*const fn (*TrunkOpaque) err_name.Result(void) = null,

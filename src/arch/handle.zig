@@ -406,6 +406,12 @@ pub fn macroPrefillCaptures(xfm: *const Trunk) bool {
     return vtable.get(xfm.arch).runtime.macro_prefill_captures;
 }
 
+/// The sliding window a grouped step's last sub-chunk must exceed; a shorter tail leaves the group. 0 when none applies.
+pub fn macroPrefillWindow(xfm: *const Trunk) usize {
+    if (!xfm.config.has_sliding_window or vtable.get(xfm.arch).runtime.macro_prefill_windowless) return 0;
+    return xfm.config.sliding_window;
+}
+
 /// Forwards a host token-ID slice for macro-prefill architectures that split the span into sub-batches internally.
 pub fn forwardMacroPrefillIds(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) !?mlx.mlx_array {
     if (vtable.get(xfm.arch).runtime.forward_macro_prefill_ids) |f| return try f(xfm.toOpaque(), ctx, ids).unwrap();

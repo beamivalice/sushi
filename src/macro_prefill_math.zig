@@ -232,6 +232,11 @@ test "macro_prefill_math: minTailRows, clampMacroTail, and shouldCaptureInterior
     try testing.expectEqual(@as(usize, 4096), clampMacroTail(0, 4096 + 16, 2048, 128));
     try testing.expectEqual(@as(usize, 4096), clampMacroTail(0, 4096 + 128, 2048, 128));
     try testing.expectEqual(@as(usize, 4096 + 129), clampMacroTail(0, 4096 + 129, 2048, 128));
+    // Windowless floor (`minTailRows(0, 16) == 16`): keeps 17..1024 tails in the group, still clamps <= 16.
+    try testing.expectEqual(@as(usize, 6144), clampMacroTail(0, 6144 + 16, 2048, 16));
+    try testing.expectEqual(@as(usize, 6144 + 17), clampMacroTail(0, 6144 + 17, 2048, 16));
+    try testing.expectEqual(@as(usize, 6660), clampMacroTail(0, 6660, 2048, 16));
+    try testing.expectEqual(@as(usize, 7168), clampMacroTail(0, 7168, 2048, 16));
     // Non-macro span (<= base_step) is never clamped.
     try testing.expectEqual(@as(usize, 100), clampMacroTail(0, 100, 2048, 128));
     try testing.expectEqual(@as(usize, 2048), clampMacroTail(0, 2048, 2048, 128));
