@@ -235,6 +235,25 @@ test "issue #1645: requestAuthorizedParsed enforces --admin-key on loopback and 
     try t.expect(sut.requestAuthorizedParsed(null, null, false, true, false, true, no_auth, "/v1/settings"));
     try t.expect(sut.requestAuthorizedParsed("inf-key", null, false, true, false, true, no_auth, "/v1/settings"));
     try t.expect(!sut.requestAuthorizedParsed("inf-key", null, true, true, false, true, no_auth, "/v1/settings"));
+
+    // Constant-time key comparison rejects length prefixes, extensions, and 1-bit flips.
+    const prefix_auth = try http_head.parse("GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer adm-ke\r\n\r\n");
+    const ext_auth = try http_head.parse("GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer adm-keyx\r\n\r\n");
+    const bitflip_auth = try http_head.parse("GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer adm-kez\r\n\r\n");
+    try t.expect(!sut.requestAuthorizedParsed(null, "adm-key", false, true, false, true, prefix_auth, "/v1/settings"));
+    try t.expect(!sut.requestAuthorizedParsed(null, "adm-key", false, true, false, true, ext_auth, "/v1/settings"));
+    try t.expect(!sut.requestAuthorizedParsed(null, "adm-key", false, true, false, true, bitflip_auth, "/v1/settings"));
+
+    // Both --api-key and --admin-key: non-admin routes accept either key on remote/strict peers (no WebUI conflict).
+    const models_no = try http_head.parse("GET /v1/models HTTP/1.1\r\nHost: 192.0.2.1:12345\r\n\r\n");
+    const models_api = try http_head.parse("GET /v1/models HTTP/1.1\r\nHost: 192.0.2.1:12345\r\nAuthorization: Bearer inf-key\r\n\r\n");
+    const models_adm = try http_head.parse("GET /v1/models HTTP/1.1\r\nHost: 192.0.2.1:12345\r\nAuthorization: Bearer adm-key\r\n\r\n");
+    for ([_]bool{ false, true }) |strict| {
+        const peer_lb = strict; // remote when !strict, loopback when strict
+        try t.expect(!sut.requestAuthorizedParsed("inf-key", "adm-key", strict, peer_lb, false, false, models_no, "/v1/models"));
+        try t.expect(sut.requestAuthorizedParsed("inf-key", "adm-key", strict, peer_lb, false, false, models_api, "/v1/models"));
+        try t.expect(sut.requestAuthorizedParsed("inf-key", "adm-key", strict, peer_lb, false, false, models_adm, "/v1/models"));
+    }
 }
 
 test "routeExists answers endpoint existence without consulting the model" {

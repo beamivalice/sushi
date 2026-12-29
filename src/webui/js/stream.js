@@ -16,10 +16,10 @@ $("toolsButton").onclick = () => {
 };
 renderToolsButton();
 renderEditButton();
-async function callResearchTools(body, signal) {
+async function callResearchTools(body, signal, opts = {}) {
   const response = await api("/v1/tools", {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify(body), signal,
+    body: JSON.stringify(body), signal, silentAuth: !!opts.silentAuth,
   });
   const result = await response.json();
   if (!response.ok) throw Object.assign(new Error(result.error?.message ?? `Tools: ${response.status}`), { status: response.status });
@@ -96,7 +96,9 @@ function renderAlwaysAllowButton() {
 }
 async function loadEditDefault() {
   try {
-    editDefault = (await callResearchTools({})).edit_default === true;
+    // Background startup probe: must stay silent on 401 so --admin-key never locks keyless Chat/Dashboard
+    // or wipes an inference-only --api-key stored in localStorage.
+    editDefault = (await callResearchTools({}, undefined, { silentAuth: true })).edit_default === true;
   } catch {
     return;
   }

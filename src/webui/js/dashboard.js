@@ -2595,6 +2595,12 @@ document.addEventListener('keydown', e => {
 });
 new MutationObserver(themeChanged).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 window.addEventListener('popstate', () => applyView(viewOf(location.pathname)));
+window.sushiDash = {
+ refresh() {
+  bgStopped = false;
+  if (dashActive) { restart(); pollServer(); }
+ },
+};
 applyView(viewOf(location.pathname));
 if (!dashActive) tick();
 })();

@@ -1963,12 +1963,13 @@ pub fn apiKeyGateApplies(key_set: bool, strict: bool, peer_loopback: bool) bool 
     return key_set and (!peer_loopback or strict);
 }
 
-/// Constant-time equality — avoids a timing oracle on the API key.
+/// Constant-time equality over SHA-256 digests — avoids both byte-by-byte and key-length timing oracles.
 fn constTimeEql(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    var diff: u8 = 0;
-    for (a, b) |x, y| diff |= x ^ y;
-    return diff == 0;
+    var ha: [32]u8 = undefined;
+    var hb: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(a, &ha, .{});
+    std.crypto.hash.sha2.Sha256.hash(b, &hb, .{});
+    return std.crypto.timing_safe.eql([32]u8, ha, hb);
 }
 
 /// Extract a query-string parameter from the RAW (un-stripped) request path,

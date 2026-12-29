@@ -157,6 +157,14 @@ function dropStore(key) {
 let apiKey = readStore("sushi-api-key") || "";
 let keyOverlayPath = null;
 const apiPathOnly = (path) => String(path).split("?")[0];
+const ADMIN_AUTH_PATHS = new Set([
+  "/metrics/enable", "/v1/load-model", "/v1/unload-model", "/v1/models/rescan",
+  "/v1/models/delete", "/v1/models/loop/download", "/v1/models/loop/check",
+  "/v1/settings", "/v1/prefix-cache", "/v1/prefix-cache/clear",
+  "/v1/downloads", "/v1/downloads/cancel", "/v1/downloads/settings",
+  "/v1/slots/cancel", "/v1/tools", "/v1/update",
+]);
+const isAdminAuthPath = (path) => !!path && (ADMIN_AUTH_PATHS.has(path) || path.startsWith("/api/board/"));
 async function api(path, options = {}) {
   const { silentAuth = false, ...fetchOptions } = options;
   const headers = new Headers(fetchOptions.headers ?? {}), sent = apiKey;
@@ -221,15 +229,24 @@ $("keyForm").addEventListener("submit", async (event) => {
     $("keyInput").focus();
     return;
   }
+  const triggerPath = keyOverlayPath;
   apiKey = key;
   dropStore("sushi-api-key");
   writeStore("sushi-api-key", key, !$("keyRemember").checked);
   hideKeyOverlay();
   renderForgetKey();
+  const activeView = $("appMain")?.dataset.view || "";
   window.sushiAdmin?.refresh();
   window.sushiAdmin?.refreshDownloads?.();
   window.sushiBoard?.refresh();
+  window.sushiDash?.refresh?.();
+  // When an admin action on Chat/Dashboard triggered the overlay, those views do not poll an admin route
+  // on refresh — probe GET /v1/settings so a wrong key (or inference-only --api-key) is rejected immediately.
+  if (isAdminAuthPath(triggerPath) && activeView !== "models" && activeView !== "settings" && activeView !== "downloads" && activeView !== "board") {
+    api("/v1/settings").catch(() => {});
+  }
   await refreshModels();
+  if (typeof loadEditDefault === "function") loadEditDefault();
   loadVersion();
   if (location.pathname === "/chat") $("promptInput").focus();
 });
