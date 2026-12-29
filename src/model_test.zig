@@ -3098,18 +3098,32 @@ test "issue #469: isStackedStqProjection keeps fused STQ trunk weights out of sh
 }
 
 test "releasing a tower matrix the load requantizes returns its bytes" {
+    try test_note.needArchs(&.{"qwen4"});
     try mlx.requireGpu();
     const io = std.testing.io;
     const a = testing.allocator;
+    const vc = @import("vision_common_types.zig").shared();
     const was_enabled = mlx.engine.enabled;
     const was_own = mlx.engine.ownWeights();
+    const was_vbf16 = vc.vision_bf16;
     mlx.engine.enabled = true;
     mlx.engine.setOwnWeights(true);
+    vc.vision_bf16 = false;
     defer {
+        model_weights_mod.cancelAndJoinAsyncPin();
+        mlx.engine.close();
+        mlx.engine.trim();
+        vc.vision_bf16 = was_vbf16;
         mlx.engine.setOwnWeights(was_own);
         @import("test_support.zig").restoreEngine(was_enabled);
     }
-    var tmp = std.testing.tmpDir(.{});
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const hdr = "{\"model.visual.blocks.0.attn.qkv.weight\":{\"dtype\":\"BF16\",\"shape\":[192,64],\"data_offsets\":[0,24576]}," ++
         "\"model.visual.blocks.0.norm1.weight\":{\"dtype\":\"BF16\",\"shape\":[64],\"data_offsets\":[24576,24704]}}";
@@ -3120,9 +3134,56 @@ test "releasing a tower matrix the load requantizes returns its bytes" {
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(dir_path);
 
-    var weights = try loadWeightsFromOpenDir(io, a, tmp.dir, dir_path, true);
-    defer weights.deinit();
-    const held = model.shared().owned_bytes.load(.monotonic);
-    _ = mlx.mlx_array_free(weights.take("model.visual.blocks.0.attn.qkv.weight").?);
-    try testing.expect(held -| model.shared().owned_bytes.load(.monotonic) >= 24576);
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
+    const regions0 = ownedRegionCount();
+
+    // 1. Catalog load: requantized BF16 tower matrix gets its own unpinned region, separate from norm1's slab.
+    {
+        var weights = try loadWeightsFromOpenDir(io, a, tmp.dir, dir_path, true);
+        defer weights.deinit();
+        try testing.expectEqual(regions0 + 2, ownedRegionCount());
+        const held = model.shared().owned_bytes.load(.monotonic);
+        _ = mlx.mlx_array_free(weights.take("model.visual.blocks.0.attn.qkv.weight").?);
+        mlx.engine.close();
+        try testing.expectEqual(regions0 + 1, ownedRegionCount());
+        try testing.expect(held -| model.shared().owned_bytes.load(.monotonic) >= 24576);
+    }
+    model_weights_mod.joinAndPinPending();
+    mlx.engine.close();
+    mlx.engine.trim();
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+    try testing.expectEqual(regions0, ownedRegionCount());
+
+    // 2. Direct single-file load (`loadSafetensorsFile`) keeps the same guarantee.
+    {
+        const file_path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir_path}, 0);
+        defer a.free(file_path);
+        var weights = Weights.init(a);
+        defer weights.deinit();
+        try model_weights_mod.loadSafetensorsFile(a, &weights, file_path, s, true);
+        try testing.expectEqual(regions0 + 2, ownedRegionCount());
+        const held = model.shared().owned_bytes.load(.monotonic);
+        _ = mlx.mlx_array_free(weights.take("model.visual.blocks.0.attn.qkv.weight").?);
+        mlx.engine.close();
+        try testing.expectEqual(regions0 + 1, ownedRegionCount());
+        try testing.expect(held -| model.shared().owned_bytes.load(.monotonic) >= 24576);
+    }
+    model_weights_mod.joinAndPinPending();
+    mlx.engine.close();
+    mlx.engine.trim();
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+    try testing.expectEqual(regions0, ownedRegionCount());
+
+    // 3. Under --vision-bf16, both tensors stay resident and pack into one shared WeightArena slab.
+    vc.vision_bf16 = true;
+    {
+        var weights = try loadWeightsFromOpenDir(io, a, tmp.dir, dir_path, true);
+        defer weights.deinit();
+        try testing.expectEqual(regions0 + 1, ownedRegionCount());
+    }
+    model_weights_mod.joinAndPinPending();
+    mlx.engine.close();
+    mlx.engine.trim();
+    try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+    try testing.expectEqual(regions0, ownedRegionCount());
 }
