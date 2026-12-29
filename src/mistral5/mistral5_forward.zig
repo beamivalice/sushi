@@ -1567,6 +1567,21 @@ fn expertsImpl(
         api.free(r[0]);
         api.free(r[1]);
     };
+    const early_stream: ?struct { eng: *stream_mod.StreamEngine, moe_idx: usize } = blk: {
+        if (@TypeOf(sink) == @TypeOf(null) and !tp_moe and w.bank == .streamed) {
+            const moe_idx = w.bank.streamed;
+            if (stream) |eng| if (eng.earlyRoutes(moe_idx, @intCast(t_rows), route_opts.top_k)) break :blk .{ .eng = eng, .moe_idx = moe_idx };
+        }
+        break :blk null;
+    };
+    var pending_routes: ?stream_mod.StreamEngine.PendingRoutes = null;
+    if (early_stream) |es| {
+        pending_routes = try es.eng.beginRouteHost(es.moe_idx, logits, w.router_biases, route_opts);
+        try api.asyncEval(&.{pending_routes.?.ids});
+    }
+    defer if (pending_routes) |*p| {
+        stream_mod.StreamEngine.freePendingRoutes(p);
+    };
     const share_input = shortcut_rot == null and canShareExpertInput(shared, shared_qa != null, shared_rotated, shortcut, w.routed_expert_down_proj, w.shared_experts.w1);
     const shared_proj = if (share_input) try projections(o, shortcut, 2, .{ w.routed_expert_down_proj, w.shared_experts.w1 }) else undefined;
     const latent = if (share_input)
@@ -1591,6 +1606,15 @@ fn expertsImpl(
         break :blk try linearMaybeRotated(o, act, w.shared_experts.w2, rot_w2);
     };
     const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
+    var early_routes: ?stream_mod.StreamEngine.HostRoutes = null;
+    if (pending_routes) |*p| {
+        try api.asyncEval(&.{ latent, shared_partial });
+        if (early_stream) |es| early_routes = try es.eng.finishRouteHost(p);
+        pending_routes = null;
+    }
+    defer if (early_routes) |*r| {
+        if (early_stream) |es| es.eng.freeHostRoutes(r);
+    };
 
     if (tp_moe) {
         const sh = tp_shard.?;
@@ -1625,6 +1649,8 @@ fn expertsImpl(
 
     const y = try o.own(if (@TypeOf(sink) != @TypeOf(null))
         try sink.routed(latent, logits, w, c.norm_eps, route_opts, rot_up)
+    else if (early_routes) |routes|
+        try early_stream.?.eng.routedLatentFromHost(early_stream.?.moe_idx, latent, routes.ids, routes.weights, w.routed_expert_norm, c.norm_eps, route_opts)
     else if (fused_routes) |routes|
         try moe_mod.routedLatentFromRoutes(latent, routes, n_exp, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up)
     else switch (w.bank) {

@@ -434,6 +434,8 @@ const LayerCache = struct {
     spec_map: Arr = api.none,
     spec_offset: usize,
     spec_ready: usize = 0,
+    /// A recent miss made the early-route path (fill overlaps latent/shared) cheaper than a speculative hit probe.
+    prefer_early: bool = false,
     pinned: bool = false,
     router_bias_src_ctx: ?*anyopaque = null,
     router_bias_src_gen: u32 = 0,
@@ -1396,8 +1398,76 @@ pub const StreamEngine = struct {
             lc.cache.touchHit(lc.specSlotOf(local).asU16());
             count += 1;
         }
+        lc.prefer_early = false;
         self.recordSpecHit(lc, count);
         return true;
+    }
+
+    pub const HostRoutes = struct {
+        ids: []u32,
+        weights: Arr,
+    };
+
+    pub const PendingRoutes = struct {
+        ids: Arr,
+        weights: Arr,
+        t: usize,
+        topk: usize,
+    };
+
+    /// Frees a `beginRouteHost` result that never reached `finishRouteHost`.
+    pub fn freePendingRoutes(pending: *PendingRoutes) void {
+        api.free(pending.ids);
+        api.free(pending.weights);
+        pending.* = undefined;
+    }
+
+    /// Frees a `finishRouteHost` result after its expert wave has been queued.
+    pub fn freeHostRoutes(self: *StreamEngine, routes: *HostRoutes) void {
+        api.free(routes.weights);
+        if (routes.ids.len != 0) self.allocator.free(routes.ids);
+        routes.* = undefined;
+    }
+
+    /// Whether this layer may miss and fill, so routing can run before the caller queues latent/shared work.
+    /// Narrow decode keeps the speculative slot-map path until a miss marks the layer miss-heavy.
+    pub fn earlyRoutes(self: *const StreamEngine, moe_idx: usize, rows: usize, top_k: usize) bool {
+        if (moe_idx >= self.layers.len) return false;
+        const lc = &self.layers[moe_idx];
+        if (lc.spec_ready >= self.num_experts) return false;
+        if (rows > 7 or !self.route_spec or lc.spec_ready < top_k) return true;
+        return lc.prefer_early;
+    }
+
+    /// Queues the router kernels without reading their ids, so the caller can queue latent/shared work
+    /// behind them before `finishRouteHost` waits for the routes.
+    pub fn beginRouteHost(self: *StreamEngine, moe_idx: usize, logits: Arr, bias: Arr, opts: moe_mod.RouteOpts) !PendingRoutes {
+        if (moe_idx >= self.layers.len) return error.InvalidGeometry;
+        const dims = api.getShape(logits);
+        if (dims.len != 2 or dims[0] <= 0 or dims[1] != self.num_experts) return error.TensorShape;
+        const t: usize = @intCast(dims[0]);
+        const topk: usize = opts.top_k;
+        if (topk == 0) return error.TensorShape;
+        const lc = &self.layers[moe_idx];
+        self.fwd_rows = t;
+        if (t <= decode_bias_max_rows) self.sampleRouterGaps(moe_idx, lc, logits, bias, opts);
+        self.applyBiasAuto();
+        const eff_bias = self.layerBiasForRows(moe_idx, t);
+        const routes = try self.routeTokens(lc, logits, bias, eff_bias, opts);
+        return .{ .ids = routes[0], .weights = routes[1], .t = t, .topk = topk };
+    }
+
+    /// Reads the host ids queued by `beginRouteHost`, leaving the router's weights for the expert wave.
+    pub fn finishRouteHost(self: *StreamEngine, pending: *PendingRoutes) !HostRoutes {
+        try api.engine.waitWritten(pending.ids);
+        const host = try api.data(u32, pending.ids);
+        if (host.len != pending.t * pending.topk) return error.TensorShape;
+        const ids = try self.allocator.dupe(u32, host);
+        api.free(pending.ids);
+        pending.ids = api.none;
+        const weights = pending.weights;
+        pending.weights = api.none;
+        return .{ .ids = ids, .weights = weights };
     }
 
     /// Evaluates one streamed MoE layer's routed latent path (`router -> LRU fill -> expert GEMMs -> mixNorm`).
@@ -1417,9 +1487,7 @@ pub const StreamEngine = struct {
         if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] != @as(c_int, @intCast(self.latent_dim)) or api.dtype(latent) != .bfloat16)
             return error.TensorShape;
         const t: usize = @intCast(l_dims[0]);
-        const latent_dim: c_int = l_dims[1];
         const topk: usize = opts.top_k;
-        const topk_i: c_int = @intCast(topk);
         const total_pairs = t * topk;
 
         if (!std.mem.eql(c_int, api.getShape(logits), &.{ l_dims[0], self.num_experts })) return error.TensorShape;
@@ -1464,6 +1532,39 @@ pub const StreamEngine = struct {
             break :blk try api.data(u32, routes[0]);
         };
         if (host_ids.len != total_pairs) return error.TensorShape;
+        return self.routedLatentFromHost(moe_idx, latent, host_ids, routes[1], norm, eps, opts);
+    }
+
+    /// Executes one streamed MoE layer from host routes already read by `routeHost`; the caller's
+    /// latent/shared GPU work may still be in flight while `resolveAndFillWave` reads the misses.
+    pub fn routedLatentFromHost(
+        self: *StreamEngine,
+        moe_idx: usize,
+        latent: Arr,
+        host_ids: []const u32,
+        weights: Arr,
+        norm: Arr,
+        eps: f32,
+        opts: moe_mod.RouteOpts,
+    ) !Arr {
+        if (moe_idx >= self.layers.len) return error.InvalidGeometry;
+        const l_dims = api.getShape(latent);
+        if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] != @as(c_int, @intCast(self.latent_dim)) or api.dtype(latent) != .bfloat16)
+            return error.TensorShape;
+        const t: usize = @intCast(l_dims[0]);
+        const latent_dim: c_int = l_dims[1];
+        const topk: usize = opts.top_k;
+        if (topk == 0) return error.TensorShape;
+        const topk_i: c_int = @intCast(topk);
+        const total_pairs = t * topk;
+        if (host_ids.len != total_pairs) return error.TensorShape;
+        const w_dims = api.getShape(weights);
+        if (api.dtype(weights) != .float32 or w_dims.len != 2 or w_dims[0] != l_dims[0] or w_dims[1] != topk_i)
+            return error.TensorShape;
+        const lc = &self.layers[moe_idx];
+        self.fwd_rows = t;
+        const dense_use_nax = self.layout == .dense and mxfp4_nax.isAvailable(t) and
+            (self.latent_dim % 64 == 0) and (self.max_hidden_dim % 64 == 0);
 
         var cached_mask: [512]bool = @splat(false);
         var seen_mask: [512]bool = @splat(false);
@@ -1499,7 +1600,7 @@ pub const StreamEngine = struct {
             const remapped = try api.newData(remapped_host.ptr, &.{ @intCast(t), topk_i }, .uint32);
             defer api.free(remapped);
 
-            return self.singleWave(lc, latent, remapped, routes[1], norm, eps, opts.clamp_scale, dense_use_nax);
+            return self.singleWave(lc, latent, remapped, weights, norm, eps, opts.clamp_scale, dense_use_nax);
         }
 
         if (lc.bank == .pair1) {
@@ -1516,7 +1617,7 @@ pub const StreamEngine = struct {
                 remapPair1Wave(host_ids, wave, lc.cache.expert_to_slot, lc.slots, ids);
                 const local = try api.newData(ids.ptr, &.{ @intCast(t), topk_i }, .uint32);
                 defer api.free(local);
-                const values = try pair1_moe.forwardPair1Moe(latent, local, routes[1], lc.bank.pair1.asBank(), topk_i);
+                const values = try pair1_moe.forwardPair1Moe(latent, local, weights, lc.bank.pair1.asBank(), topk_i);
                 defer api.free(values);
                 const next = if (start == 0) try api.retain(values) else try api.binary(.add, sum, values);
                 api.free(sum);
@@ -1524,7 +1625,7 @@ pub const StreamEngine = struct {
                 // Retire all slab readers before the next wave replaces slots and their prefixes.
                 if (start + lc.slots < unique.len) try api.eval(sum);
             }
-            return moe_mod.mixNorm(sum, routes[1], norm, eps, latent_dim, 0);
+            return moe_mod.mixNorm(sum, weights, norm, eps, latent_dim, 0);
         }
 
         // Multi-wave path: partition unique experts into waves of <= lc.slots (hits first in wave 0).
@@ -1547,7 +1648,7 @@ pub const StreamEngine = struct {
             defer self.allocator.free(ones);
             @memset(ones, 1);
             break :blk try api.newData(ones.ptr, &pair_shape, .float32);
-        } else if (self.layout == .ragged) try api.reshape(routes[1], &pair_shape) else api.none;
+        } else if (self.layout == .ragged) try api.reshape(weights, &pair_shape) else api.none;
         defer api.free(pair_weights);
 
         const nax_rows: usize = @intCast(lossless.naxMinRows());
@@ -1617,7 +1718,7 @@ pub const StreamEngine = struct {
         defer api.free(inv_idx);
         const pairs = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(stacked), api.core_mod.of(inv_idx), 0));
         defer api.free(pairs);
-        return moe_mod.mixNorm(pairs, routes[1], norm, eps, latent_dim, topk_i);
+        return moe_mod.mixNorm(pairs, weights, norm, eps, latent_dim, topk_i);
     }
 
     /// Evaluates a local top-k subset of routed experts for TP, returning the weighted FP32 `[T, latent_dim]`
@@ -2301,6 +2402,7 @@ pub const StreamEngine = struct {
         const res = try lc.cache.resolveInto(&self.route_scratch, raw_wave[0..wave_experts.len], false);
         std.debug.assert(!res.workspace);
         if (!warming) {
+            lc.prefer_early = res.misses > 0;
             lc.hits_total += res.hits;
             lc.misses_total += res.misses;
             lc.evictions_total += res.evictions;
@@ -3267,6 +3369,33 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
         try std.testing.expect(st.fill_bytes > 0);
         try std.testing.expect(st.hits > 0);
         try std.testing.expect(st.misses > 0);
+        if (cache_slots == 4) {
+            const host_engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
+            defer host_engine.deinit();
+            for ([_]struct { t: usize, forced: ?[]const usize }{
+                .{ .t = 1, .forced = &.{ 0, 1, 2, 3 } },
+                .{ .t = 1, .forced = &.{ 0, 3, 7, 11 } },
+                .{ .t = 3, .forced = null },
+                .{ .t = 20, .forced = null },
+            }) |tc| {
+                const inp = try synthInputs(allocator, rng, tc.t, L, E, tc.forced);
+                defer inp.deinit();
+                const want_early = tc.t > 7 or host_engine.layers[0].prefer_early;
+                try std.testing.expectEqual(want_early, host_engine.earlyRoutes(0, tc.t, top_k));
+                var pending = try host_engine.beginRouteHost(0, inp.logits, inp.bias, opts);
+                var routes = host_engine.finishRouteHost(&pending) catch |err| {
+                    StreamEngine.freePendingRoutes(&pending);
+                    return err;
+                };
+                defer host_engine.freeHostRoutes(&routes);
+                const got = try host_engine.routedLatentFromHost(0, inp.latent, routes.ids, routes.weights, inp.norm, 1e-5, opts);
+                defer api.free(got);
+                const ref = try moe_mod.routedLatent(inp.latent, inp.logits, inp.bias, res_bank, inp.norm, 1e-5, opts);
+                defer api.free(ref);
+                try std.testing.expect(try maxAbsDiffBf16(ref, got) < 1e-4);
+                try std.testing.expectEqual(tc.t > 7 or host_engine.layers[0].prefer_early, host_engine.earlyRoutes(0, tc.t, top_k));
+            }
+        }
     }
 }
 
