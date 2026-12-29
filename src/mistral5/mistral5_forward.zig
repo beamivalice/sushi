@@ -1567,6 +1567,21 @@ fn expertsImpl(
         api.free(r[0]);
         api.free(r[1]);
     };
+    const early_stream: ?struct { eng: *stream_mod.StreamEngine, moe_idx: usize } = blk: {
+        if (@TypeOf(sink) == @TypeOf(null) and !tp_moe and w.bank == .streamed) {
+            const moe_idx = w.bank.streamed;
+            if (stream) |eng| if (eng.earlyRoutes(moe_idx, @intCast(t_rows), route_opts.top_k)) break :blk .{ .eng = eng, .moe_idx = moe_idx };
+        }
+        break :blk null;
+    };
+    var pending_routes: ?stream_mod.StreamEngine.PendingRoutes = null;
+    defer if (pending_routes) |*p| {
+        stream_mod.StreamEngine.freePendingRoutes(p);
+    };
+    if (early_stream) |es| {
+        pending_routes = try es.eng.beginRouteHost(es.moe_idx, logits, w.router_biases, route_opts);
+        try api.asyncEval(&.{ pending_routes.?.ids, pending_routes.?.weights });
+    }
     const share_input = shortcut_rot == null and canShareExpertInput(shared, shared_qa != null, shared_rotated, shortcut, w.routed_expert_down_proj, w.shared_experts.w1);
     const shared_proj = if (share_input) try projections(o, shortcut, 2, .{ w.routed_expert_down_proj, w.shared_experts.w1 }) else undefined;
     const latent = if (share_input)
@@ -1591,6 +1606,15 @@ fn expertsImpl(
         break :blk try linearMaybeRotated(o, act, w.shared_experts.w2, rot_w2);
     };
     const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
+    var early_routes: ?stream_mod.StreamEngine.HostRoutes = null;
+    defer if (early_routes) |*r| {
+        if (early_stream) |es| es.eng.freeHostRoutes(r);
+    };
+    if (pending_routes) |*p| {
+        try api.asyncEval(&.{ latent, shared_partial });
+        if (early_stream) |es| early_routes = try es.eng.finishRouteHost(p);
+        pending_routes = null;
+    }
 
     if (tp_moe) {
         const sh = tp_shard.?;
@@ -1625,6 +1649,8 @@ fn expertsImpl(
 
     const y = try o.own(if (@TypeOf(sink) != @TypeOf(null))
         try sink.routed(latent, logits, w, c.norm_eps, route_opts, rot_up)
+    else if (early_routes) |routes|
+        try early_stream.?.eng.routedLatentFromHost(early_stream.?.moe_idx, latent, routes.ids, routes.weights, w.routed_expert_norm, c.norm_eps, route_opts)
     else if (fused_routes) |routes|
         try moe_mod.routedLatentFromRoutes(latent, routes, n_exp, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up)
     else switch (w.bank) {
@@ -2002,4 +2028,298 @@ test "mistral5_lora GPU: 0-ULP zero-B identity, analytical BF16+FP32 delta, 3D s
     }
 
     try std.testing.expectEqual(late0, tensor_core.testPtrs().pipelines_late.*);
+}
+
+test "mistral5 experts streamed overlap path matches resident across speculative, miss-heavy, cache-biased, and wide prefill" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const al = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const E: usize = 16;
+    const D: usize = 128;
+    const L: usize = 64;
+    const H: usize = 64;
+    const shared_H: usize = 128;
+    const top_k: usize = 4;
+
+    var prng = std.Random.DefaultPrng.init(0x5150_E412);
+    const rng = prng.random();
+
+    // Write a 1-layer dense MXFP4 shard on disk and mirror it in a resident bank.
+    const all_w1 = try al.alloc(u8, E * H * (L / 2));
+    defer al.free(all_w1);
+    const all_ws1 = try al.alloc(u8, E * H * (L / 32));
+    defer al.free(all_ws1);
+    const all_w2 = try al.alloc(u8, E * L * (H / 2));
+    defer al.free(all_w2);
+    const all_ws2 = try al.alloc(u8, E * L * (H / 32));
+    defer al.free(all_ws2);
+    rng.bytes(all_w1);
+    rng.bytes(all_w2);
+    for (all_ws1) |*v| v.* = 124 + (rng.int(u8) % 5);
+    for (all_ws2) |*v| v.* = 124 + (rng.int(u8) % 5);
+
+    {
+        var hdr: std.ArrayList(u8) = .empty;
+        defer hdr.deinit(al);
+        var idx: std.ArrayList(u8) = .empty;
+        defer idx.deinit(al);
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(al);
+        try hdr.append(al, '{');
+        try idx.appendSlice(al, "{\"weight_map\":{");
+        var first = true;
+        var key_buf: [128]u8 = undefined;
+        for (0..E) |e| {
+            const parts = [_]struct { suffix: []const u8, rows: usize, cols: usize, bytes: []const u8 }{
+                .{ .suffix = "w1.weight", .rows = H, .cols = L / 2, .bytes = all_w1[e * H * (L / 2) ..][0 .. H * (L / 2)] },
+                .{ .suffix = "w1.weight_scale", .rows = H, .cols = L / 32, .bytes = all_ws1[e * H * (L / 32) ..][0 .. H * (L / 32)] },
+                .{ .suffix = "w2.weight", .rows = L, .cols = H / 2, .bytes = all_w2[e * L * (H / 2) ..][0 .. L * (H / 2)] },
+                .{ .suffix = "w2.weight_scale", .rows = L, .cols = H / 32, .bytes = all_ws2[e * L * (H / 32) ..][0 .. L * (H / 32)] },
+            };
+            for (parts) |p| {
+                const key = try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.{s}", .{ e, p.suffix });
+                const start = payload.items.len;
+                try payload.appendSlice(al, p.bytes);
+                const end = payload.items.len;
+                if (!first) {
+                    try hdr.append(al, ',');
+                    try idx.append(al, ',');
+                }
+                first = false;
+                try hdr.print(al, "\"{s}\":{{\"dtype\":\"U8\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ key, p.rows, p.cols, start, end });
+                try idx.print(al, "\"{s}\":\"dense-00001.safetensors\"", .{key});
+            }
+        }
+        try hdr.append(al, '}');
+        try idx.appendSlice(al, "}}");
+        var file_bytes: std.ArrayList(u8) = .empty;
+        defer file_bytes.deinit(al);
+        var hdr_len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &hdr_len, hdr.items.len, .little);
+        try file_bytes.appendSlice(al, &hdr_len);
+        try file_bytes.appendSlice(al, hdr.items);
+        try file_bytes.appendSlice(al, payload.items);
+        try tmp.dir.writeFile(io, .{ .sub_path = "dense-00001.safetensors", .data = file_bytes.items });
+        try tmp.dir.writeFile(io, .{ .sub_path = types.index_name, .data = idx.items });
+    }
+    const model_dir = try std.fmt.allocPrint(al, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer al.free(model_dir);
+
+    var c = cfg.Config{
+        .dim = D,
+        .n_sublayers = 1,
+        .n_blocks = 1,
+        .head_dim = 256,
+        .hidden_dim = shared_H,
+        .n_heads = 4,
+        .n_kv_heads = 1,
+        .norm_eps = 1e-5,
+        .vocab_size = 64,
+        .max_pos = 1024,
+        .clamp_scale = 16.0,
+        .unemb_fp32 = true,
+        .wide_res = .{},
+        .gdp = .{},
+        .dsa = .{},
+        .moe = .{ .num_experts = E, .top_k = top_k, .expert_hidden_dim = H, .latent_dim = L, .bias_on_score = true, .routed_scale = 2.5 },
+        .mtp = null,
+        .pack = null,
+        .num_dsa_blocks = 1,
+        .num_moe_blocks = 1,
+    };
+    c.layers_buf[0] = .{ .block_idx = 0, .mixer = .full_attention, .ffn = .moe, .has_indexer = true, .mixer_sublayer = 0, .ffn_sublayer = 0 };
+
+    const makeBf16 = struct {
+        fn build(alloc: std.mem.Allocator, r: std.Random, shape: []const c_int, scale: f32) !Arr {
+            var n: usize = 1;
+            for (shape) |dim| n *= @intCast(dim);
+            const f = try alloc.alloc(f32, n);
+            defer alloc.free(f);
+            for (f) |*v| v.* = (r.float(f32) * 2.0 - 1.0) * scale;
+            const fa = try api.newData(f.ptr, shape, .float32);
+            defer api.free(fa);
+            return api.astype(fa, .bfloat16);
+        }
+    }.build;
+
+    const res_w1 = try api.newData(all_w1.ptr, &.{ E, H, L / 2 }, .uint8);
+    defer api.free(res_w1);
+    const res_ws1 = try api.newData(all_ws1.ptr, &.{ E, H, L / 32 }, .uint8);
+    defer api.free(res_ws1);
+    const res_w2 = try api.newData(all_w2.ptr, &.{ E, L, H / 2 }, .uint8);
+    defer api.free(res_w2);
+    const res_ws2 = try api.newData(all_ws2.ptr, &.{ E, L, H / 32 }, .uint8);
+    defer api.free(res_ws2);
+
+    const gate_w = try makeBf16(al, rng, &.{ E, D }, 0.25);
+    defer api.free(gate_w);
+    const down_w = try makeBf16(al, rng, &.{ L, D }, 0.25);
+    defer api.free(down_w);
+    const up_w = try makeBf16(al, rng, &.{ D, L }, 0.25);
+    defer api.free(up_w);
+    const norm_w = try makeBf16(al, rng, &.{L}, 0.5);
+    defer api.free(norm_w);
+    const sh_w1 = try makeBf16(al, rng, &.{ shared_H, D }, 0.25);
+    defer api.free(sh_w1);
+    const sh_w2 = try makeBf16(al, rng, &.{ D, shared_H }, 0.25);
+    defer api.free(sh_w2);
+    var bias_host: [E]f32 = undefined;
+    for (&bias_host, 0..) |*v, i| v.* = if (i < 4) 10.0 - @as(f32, @floatFromInt(i)) else -2.0;
+    const bias_hit = try api.newData(&bias_host, &.{E}, .float32);
+    defer api.free(bias_hit);
+    for (&bias_host, 0..) |*v, i| v.* = if (i >= 4 and i < 8) 10.0 - @as(f32, @floatFromInt(i - 4)) else -2.0;
+    const bias_miss = try api.newData(&bias_host, &.{E}, .float32);
+    defer api.free(bias_miss);
+
+    const engine = try stream_mod.StreamEngine.init(al, io, model_dir, &c, 4, 0);
+    defer engine.deinit();
+
+    var w_stream: W.LatentMoeW = .{
+        .shortcut_moe_pre_norm = null,
+        .shortcut_read_logit = null,
+        .gate = .{ .weight = gate_w, .mode = .bf16 },
+        .router_biases = bias_hit,
+        .routed_expert_down_proj = .{ .weight = down_w, .mode = .bf16 },
+        .routed_expert_up_proj = .{ .weight = up_w, .mode = .bf16 },
+        .routed_expert_norm = norm_w,
+        .shared_experts = .{
+            .w1 = .{ .weight = sh_w1, .mode = .bf16 },
+            .w2 = .{ .weight = sh_w2, .mode = .bf16 },
+        },
+        .bank = .{ .streamed = 0 },
+    };
+    var w_res = w_stream;
+    w_res.bank = .{ .dense = .{ .w1 = res_w1, .w1_scale = res_ws1, .w2 = res_w2, .w2_scale = res_ws2 } };
+
+    const checkParity = struct {
+        fn run(a: Arr, b: Arr) !void {
+            try api.evalAll(&.{ a, b });
+            const da = try api.data(u16, a);
+            const db = try api.data(u16, b);
+            try std.testing.expectEqual(da.len, db.len);
+            for (da, db) |xa, xb| {
+                const va: f32 = @bitCast(@as(u32, xa) << 16);
+                const vb: f32 = @bitCast(@as(u32, xb) << 16);
+                try std.testing.expect(std.math.isFinite(va) and std.math.isFinite(vb));
+                try std.testing.expect(@abs(va - vb) < 1e-3);
+            }
+        }
+    }.run;
+
+    // 1. T=1 initial hit (cache holds {0,1,2,3}): unbiased speculative path (`earlyRoutes == false`).
+    {
+        const sh = try makeBf16(al, rng, &.{ 1, D }, 0.5);
+        defer api.free(sh);
+        const sc = try makeBf16(al, rng, &.{ 1, D }, 0.5);
+        defer api.free(sc);
+        try std.testing.expect(!engine.earlyRoutes(0, 1, top_k));
+        var o_st: Ops = .{ .s = s };
+        defer o_st.deinit();
+        var o_re: Ops = .{ .s = s };
+        defer o_re.deinit();
+        engine.beginForward();
+        const got = try experts(&o_st, w_stream, sh, sc, &c, engine);
+        const ref = try experts(&o_re, w_res, sh, sc, &c, null);
+        try checkParity(ref.routed, got.routed);
+        try checkParity(ref.shared, got.shared);
+        engine.finishForward();
+        try std.testing.expectEqual(@as(u64, 1), engine.spec_hits);
+        try std.testing.expect(!engine.earlyRoutes(0, 1, top_k));
+    }
+
+    // 2. T=1 miss ({4,5,6,7}): spec redo fills misses and marks `prefer_early = true`.
+    w_stream.router_biases = bias_miss;
+    w_res.router_biases = bias_miss;
+    {
+        const sh = try makeBf16(al, rng, &.{ 1, D }, 0.5);
+        defer api.free(sh);
+        const sc = try makeBf16(al, rng, &.{ 1, D }, 0.5);
+        defer api.free(sc);
+        var o_st: Ops = .{ .s = s };
+        defer o_st.deinit();
+        var o_re: Ops = .{ .s = s };
+        defer o_re.deinit();
+        engine.beginForward();
+        const got = try experts(&o_st, w_stream, sh, sc, &c, engine);
+        const ref = try experts(&o_re, w_res, sh, sc, &c, null);
+        try checkParity(ref.routed, got.routed);
+        try checkParity(ref.shared, got.shared);
+        engine.finishForward();
+        try std.testing.expectEqual(@as(u64, 1), engine.spec_redos);
+        try std.testing.expect(engine.earlyRoutes(0, 1, top_k));
+    }
+
+    // 3. T=1 follow-up hit ({4,5,6,7}): takes `earlyRoutes == true` overlap path and resets `prefer_early = false`.
+    {
+        const sh = try makeBf16(al, rng, &.{ 1, D }, 0.5);
+        defer api.free(sh);
+        const sc = try makeBf16(al, rng, &.{ 1, D }, 0.5);
+        defer api.free(sc);
+        try std.testing.expect(engine.earlyRoutes(0, 1, top_k));
+        const spec_before = engine.spec_hits;
+        var o_st: Ops = .{ .s = s };
+        defer o_st.deinit();
+        var o_re: Ops = .{ .s = s };
+        defer o_re.deinit();
+        engine.beginForward();
+        const got = try experts(&o_st, w_stream, sh, sc, &c, engine);
+        const ref = try experts(&o_re, w_res, sh, sc, &c, null);
+        try checkParity(ref.routed, got.routed);
+        try checkParity(ref.shared, got.shared);
+        engine.finishForward();
+        try std.testing.expectEqual(spec_before, engine.spec_hits);
+        try std.testing.expect(!engine.earlyRoutes(0, 1, top_k));
+    }
+
+    // 4. T=1 cache-biased decode: `prefer_early == false`, yet `earlyRoutes == true` because bias disables speculation.
+    engine.bias_ctrl.target_delta = 0.5;
+    try std.testing.expect(engine.earlyRoutes(0, 1, top_k));
+    {
+        const sh = try makeBf16(al, rng, &.{ 1, D }, 0.5);
+        defer api.free(sh);
+        const sc = try makeBf16(al, rng, &.{ 1, D }, 0.5);
+        defer api.free(sc);
+        var o_st: Ops = .{ .s = s };
+        defer o_st.deinit();
+        engine.beginForward();
+        const got = try experts(&o_st, w_stream, sh, sc, &c, engine);
+        try api.evalAll(&.{ got.routed, got.shared });
+        engine.finishForward();
+        try std.testing.expectEqualSlices(c_int, &.{ 1, D }, api.getShape(got.routed));
+    }
+    engine.bias_ctrl.target_delta = 0;
+
+    // 5. Wide prefill T=16 (unbiased, multi-wave + split hits/misses): `earlyRoutes == true` overlap path matches resident.
+    for (&bias_host) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    const bias_rand = try api.newData(&bias_host, &.{E}, .float32);
+    defer api.free(bias_rand);
+    w_stream.router_biases = bias_rand;
+    w_res.router_biases = bias_rand;
+    {
+        const sh = try makeBf16(al, rng, &.{ 16, D }, 0.5);
+        defer api.free(sh);
+        const sc = try makeBf16(al, rng, &.{ 16, D }, 0.5);
+        defer api.free(sc);
+        try std.testing.expect(engine.earlyRoutes(0, 16, top_k));
+        var o_st: Ops = .{ .s = s };
+        defer o_st.deinit();
+        var o_re: Ops = .{ .s = s };
+        defer o_re.deinit();
+        engine.beginForward();
+        const got = try experts(&o_st, w_stream, sh, sc, &c, engine);
+        const ref = try experts(&o_re, w_res, sh, sc, &c, null);
+        try checkParity(ref.routed, got.routed);
+        try checkParity(ref.shared, got.shared);
+        engine.finishForward();
+    }
 }
