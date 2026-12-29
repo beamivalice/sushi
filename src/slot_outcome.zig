@@ -1491,6 +1491,7 @@ test "finishSlot with slot.ledger == null releases checkout and updates ledger.p
     model.path = "";
     model.config = &cfg;
     model.handle = null;
+    model.vision_encoder = null;
     model.tokenizer = null;
     model.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer model.prefix_cache.?.deinit();

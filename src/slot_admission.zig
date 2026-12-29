@@ -1545,6 +1545,7 @@ fn admissionTestModel(cfg: *ModelConfig, ram: bool, model: *model_registry_mod.L
     model.* = undefined;
     model.config = cfg;
     model.handle = null;
+    model.vision_encoder = null;
     model.mtp = null;
     model.prefix_cache = if (ram) @import("prefix_cache_client.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache_client.zig").unlimited_entries, 0) else null;
 }
@@ -1716,6 +1717,7 @@ fn kvCapModel(cfg: *ModelConfig, model: *model_registry_mod.LoadedModel) *@impor
     cfg.max_concurrent = 0;
     model.config = cfg;
     model.handle = null;
+    model.vision_encoder = null;
     model.mtp = null;
     model.prefix_cache = @import("prefix_cache_client.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache_client.zig").unlimited_entries, 0);
     return &model.prefix_cache.?;

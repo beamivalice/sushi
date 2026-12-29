@@ -363,7 +363,14 @@ pub const Table = struct {
     }
 };
 
-pub const PrefetchSpec = struct { at: usize, len: usize, ids: []const u32 };
+/// Optional read-only consumer. The callback must copy data before returning
+/// and handle late completion after the originating request has gone away.
+pub const RawObserver = struct {
+    pub const Push = *const fn (u64, usize, [*]const u32, usize, [*]const u8, usize) callconv(.c) void;
+    id: u64,
+    push: Push,
+};
+pub const PrefetchSpec = struct { at: usize, len: usize, ids: []const u32, observer: ?RawObserver = null };
 
 pub const Prefetch = opaque {
     pub const Spec = PrefetchSpec;

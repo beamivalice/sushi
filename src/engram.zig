@@ -2154,6 +2154,7 @@ pub const Prefetch = struct {
         len: usize,
         ids: []u32,
         items: []Item,
+        observer: ?engram_types.RawObserver = null,
         exchanged: bool = false,
     };
     const Result = union(enum) {
@@ -2229,7 +2230,7 @@ pub const Prefetch = struct {
             const n_spans = std.math.divCeil(usize, sp.len, span) catch unreachable;
             const items = try gpa.alloc(Item, tables.len * n_spans);
             @memset(items, .{});
-            g.* = .{ .at = sp.at, .len = sp.len, .ids = ids, .items = items };
+            g.* = .{ .at = sp.at, .len = sp.len, .ids = ids, .items = items, .observer = sp.observer };
             made += 1;
         }
         self.* = .{
@@ -2371,7 +2372,15 @@ pub const Prefetch = struct {
         };
         if (self.shard_exchange) |ex| if (ex.size > 1) return .{ .shard = try Shard.initOwned(table, self.gpa, mine, ex, ctx) };
         defer if (heap) self.gpa.free(mine);
-        return .{ .raw = try table.readWithCtx(self.gpa, mine, ctx) };
+        const data = try table.readWithCtx(self.gpa, mine, ctx);
+        if (g.observer) |obs| {
+            if (!self.stop.load(.acquire) and k == 0 and hi == g.len) {
+                if (std.c.getenv("SUSHI_HY4_ANE_TRACE") != null)
+                    log.info("[hy4-ane] push layer={d} rows={d} bytes={d}\n", .{ layer, mine.len, data.w.len });
+                obs.push(obs.id, layer, mine.ptr, mine.len, data.w.ptr, data.w.len);
+            }
+        }
+        return .{ .raw = data };
     }
 
     /// Does a grid start at `at` and cover `len` tokens?

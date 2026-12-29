@@ -169,6 +169,7 @@ test "releaseRequestState on an already-ended slot leaves the ledger's parked li
     var model: model_registry_mod.LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;
+    model.vision_encoder = null;
     model.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer model.prefix_cache.?.deinit();
 
