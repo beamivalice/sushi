@@ -1245,7 +1245,9 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
     const saved_conc = bills_server_state.shared().max_concurrent_flag;
     const saved_chunk_max = settings_resolve.shared().launch.prefill_chunk_max;
     const saved_chunk_min = settings_resolve.shared().launch.prefill_chunk_min;
+    const saved_permit = bills_server_state.shared().disk_writer_permit_bytes;
     defer {
+        bills_server_state.shared().disk_writer_permit_bytes = saved_permit;
         bills_server_state.shared().server_config.max_context_size = saved_ctx;
         bills_server_state.shared().max_concurrent_flag = saved_conc;
         settings_resolve.shared().launch.prefill_chunk_max = saved_chunk_max;
@@ -1255,6 +1257,8 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
     bills_server_state.shared().max_concurrent_flag = 1;
     settings_resolve.shared().launch.prefill_chunk_max = null;
     settings_resolve.shared().launch.prefill_chunk_min = null;
+    // The solver prices the disk writer's copy from this machine's RAM, the ledger from what serve boot stamped.
+    bills_server_state.shared().disk_writer_permit_bytes = @import("../prefix_policy.zig").permitForRam(@import("../status.zig").getTotalMemBytes());
 
     var pack_off = try syntheticQwenPack(io, a, true, true, 0);
     defer pack_off.streamed.deinit(a);
@@ -2450,4 +2454,138 @@ test "ModelConfig: billing helpers saturate cleanly without trapping on extreme 
     cfg.indexer_head_dim = std.math.maxInt(u32);
     cfg.num_hidden_layers = std.math.maxInt(u32);
     try testing.expectEqual(@as(u64, 9_223_372_030_412_324_865), cfg.qsaScoreBankBytesPerToken());
+}
+
+test "solveMemoryBudgetForPack: solver and live ledger agree on disk_writer_permit_bytes across 16-256 GB Macs" {
+    try test_note.needArchs(&.{"qwen4"});
+    const prefix_policy = @import("../prefix_policy.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_mem = status.shared().total_mem_override;
+    const saved_permit = bills_server_state.shared().disk_writer_permit_bytes;
+    const saved_ctx = bills_server_state.shared().server_config.max_context_size;
+    const saved_conc = bills_server_state.shared().max_concurrent_flag;
+    const saved_disk = bills_server_state.shared().prefix_cache_disk_flag;
+    const saved_ram = bills_server_state.shared().prefix_cache_mem_flag;
+    const saved_stride = bills_server_state.shared().ssm_checkpoint_stride;
+    const saved_chunk_max = settings_resolve.shared().launch.prefill_chunk_max;
+    const saved_chunk_min = settings_resolve.shared().launch.prefill_chunk_min;
+    defer {
+        status.shared().total_mem_override = saved_mem;
+        bills_server_state.shared().disk_writer_permit_bytes = saved_permit;
+        bills_server_state.shared().server_config.max_context_size = saved_ctx;
+        bills_server_state.shared().max_concurrent_flag = saved_conc;
+        bills_server_state.shared().prefix_cache_disk_flag = saved_disk;
+        bills_server_state.shared().prefix_cache_mem_flag = saved_ram;
+        bills_server_state.shared().ssm_checkpoint_stride = saved_stride;
+        settings_resolve.shared().launch.prefill_chunk_max = saved_chunk_max;
+        settings_resolve.shared().launch.prefill_chunk_min = saved_chunk_min;
+    }
+
+    // 1. Unpinned resident arm (same invariant as `open_room_512` / `open_room_2048`) on a 32 GB Mac
+    //    even before serve boot stamps `disk_writer_permit_bytes` (stays at 1 GiB default).
+    status.shared().total_mem_override = 32 * GiB;
+    bills_server_state.shared().disk_writer_permit_bytes = bills_server_state.DEFAULT_DISK_WRITER_PERMIT_BYTES;
+    bills_server_state.shared().server_config.max_context_size = 0;
+    bills_server_state.shared().max_concurrent_flag = null;
+    bills_server_state.shared().prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 64 * GiB, .source = .flag };
+    bills_server_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+    bills_server_state.shared().ssm_checkpoint_stride = 8192;
+    settings_resolve.shared().launch.prefill_chunk_max = null;
+    settings_resolve.shared().launch.prefill_chunk_min = null;
+
+    var res_pack = try syntheticQwenPack(io, a, true, true, 0);
+    defer res_pack.streamed.deinit(a);
+    res_pack.per_expert = 1_450_000;
+    res_pack.streamed.expert_shape.all_bytes = @as(u64, res_pack.streamed.expertLayerCount()) * @as(u64, res_pack.streamed.keptExperts()) * res_pack.per_expert;
+    res_pack.streamed.overrides.max_concurrent = 4;
+    res_pack.streamed.max_concurrent = 4;
+
+    for ([_]u64{ bills_server_state.DEFAULT_DISK_WRITER_PERMIT_BYTES, prefix_policy.permitForRam(32 * GiB) }) |permit| {
+        bills_server_state.shared().disk_writer_permit_bytes = permit;
+        settings_resolve.shared().launch.prefill_chunk_min = null;
+        const ev_512 = (try solveMemoryBudgetForPack(&res_pack, 120 * GiB, false, 0, false)).fits;
+        const margin = bills_machine.billMarginBytes();
+        const held_pts = bills_policy.heldPointsBill(&ev_512.config);
+        const host_oh = bills_policy.hostOverheadBytes(&ev_512.config);
+        const warm_512 = bills_policy.warmFloorChunkBytes(&ev_512.config);
+        const terms_512 = bills_ledger.ledgerTermsAt(&ev_512.config, bills_policy.defaultKvBits(&ev_512.config), 512).?;
+        const open_room_512 = ev_512.breakdown.total_need_bytes -| ev_512.breakdown.weights_budget_bytes -| margin -| held_pts -| host_oh;
+        try testing.expect(open_room_512 >= warm_512 +| terms_512.at(512));
+
+        settings_resolve.shared().launch.prefill_chunk_min = 2048;
+        const ev_2048 = (try solveMemoryBudgetForPack(&res_pack, 120 * GiB, false, 0, false)).fits;
+        const warm_2048 = bills_policy.warmFloorChunkBytes(&ev_2048.config);
+        const terms_2048 = bills_ledger.ledgerTermsAt(&ev_2048.config, bills_policy.defaultKvBits(&ev_2048.config), 2048).?;
+        const open_room_2048 = ev_2048.breakdown.total_need_bytes -| ev_2048.breakdown.weights_budget_bytes -| margin -| held_pts -| host_oh;
+        try testing.expect(open_room_2048 >= warm_2048 +| terms_2048.at(2048));
+    }
+
+    // 2. Streamed #483 loop bill on 32 GB and 64 GB Macs (both unstamped 1 GiB default and serve-stamped permit):
+    //    solver and post-load `chooseLedgerPrefillChunk` must agree with zero permit drift.
+    bills_server_state.shared().server_config.max_context_size = 131_072;
+    bills_server_state.shared().max_concurrent_flag = 1;
+    bills_server_state.shared().prefix_cache_disk_flag = null;
+    bills_server_state.shared().prefix_cache_mem_flag = null;
+    bills_server_state.shared().ssm_checkpoint_stride = bills_server_state.SSM_CHECKPOINT_STRIDE_DEFAULT;
+    settings_resolve.shared().launch.prefill_chunk_max = null;
+    settings_resolve.shared().launch.prefill_chunk_min = null;
+
+    for ([_]u64{ 16 * GiB, 32 * GiB, 48 * GiB, 64 * GiB, 96 * GiB, 128 * GiB, 256 * GiB }) |ram| {
+        status.shared().total_mem_override = ram;
+        for ([_]u64{ bills_server_state.DEFAULT_DISK_WRITER_PERMIT_BYTES, prefix_policy.permitForRam(ram) }) |permit| {
+            bills_server_state.shared().disk_writer_permit_bytes = permit;
+            var pack_off = try syntheticQwenPack(io, a, true, true, 0);
+            defer pack_off.streamed.deinit(a);
+            pack_off.streamed.pinned_context = 131_072;
+            pack_off.split.trunk +|= admission.residentExtra(&pack_off.streamed);
+            var pack_loop = try syntheticQwenPack(io, a, true, true, 0);
+            defer pack_loop.streamed.deinit(a);
+            pack_loop.streamed.pinned_context = 131_072;
+            pack_loop.streamed.loop = .{
+                .spec = .{ .enabled = true, .depth = 3 },
+                .baked_available = true,
+                .active = false,
+                .planned_active = true,
+                .depth = 3,
+                .trained_passes = 3,
+                .core_start = 16,
+                .core_end = 32,
+                .resident_bytes = 400 * MiB,
+                .source = .model,
+            };
+            pack_loop.split.trunk +|= admission.residentExtra(&pack_loop.streamed);
+
+            const tight_off = try solveMemoryBudgetForPack(&pack_off, 23 * GiB, false, 0, false);
+            const tight_loop = try solveMemoryBudgetForPack(&pack_loop, 23 * GiB, false, 0, false);
+            try testing.expect(tight_off == .fits);
+            try testing.expect(tight_loop == .too_small);
+
+            const budget: u64 = 32 * GiB;
+            const res_preload = (try solveMemoryBudgetForPack(&pack_loop, budget, false, 0, false)).fits;
+            var post_load_cfg = res_preload.config;
+            post_load_cfg.loop.active = true;
+            const kv_bits = bills_policy.defaultKvBits(&post_load_cfg);
+            const bounds = bills_ledger.chunkBoundsOf(&post_load_cfg);
+            const margin = bills_machine.billMarginBytes();
+            const held_pts = bills_policy.heldPointsBill(&post_load_cfg);
+            const host_oh = bills_policy.hostOverheadBytes(&post_load_cfg);
+            const open_room = budget -| res_preload.breakdown.weights_budget_bytes -| margin -| held_pts -| host_oh;
+            const ArenaStub = struct {
+                cfg: *const ModelConfig,
+                bits: u64,
+                pub fn of(self: @This(), rows: u32) anyerror!u64 {
+                    return bills_policy.warmChunkPeakBytes(self.cfg, self.bits, rows);
+                }
+            };
+            const choice = try bills_ledger.chooseLedgerPrefillChunk(&post_load_cfg, bounds, .{
+                .room = open_room,
+                .arena = ArenaStub{ .cfg = &post_load_cfg, .bits = kv_bits },
+            });
+            try testing.expect(choice == .chunk);
+        }
+    }
 }

@@ -677,3 +677,80 @@ test "ledger beside-load (env): explicit disk-off flag excludes held points befo
     settings_resolve.resolvePrefixCacheWith(&cfg, env.resolve_env);
     try testing.expectEqual(ledger_plan.ledgerBesideLoadBytesForEnv(&cfg, 0, env), before);
 }
+
+test "ledger terms (env): fromProcess snapshots live permit while dry-load env derives target RAM permit across static-ledger archs" {
+    const bills_policy = @import("policy.zig");
+    const fixtures = @import("fixtures_test.zig");
+    const prefix_policy = @import("../prefix_policy.zig");
+    const status_mod = @import("../status.zig");
+
+    const saved_mem = status_mod.shared().total_mem_override;
+    const saved_permit = launch_state.shared().disk_writer_permit_bytes;
+    defer {
+        status_mod.shared().total_mem_override = saved_mem;
+        launch_state.shared().disk_writer_permit_bytes = saved_permit;
+    }
+
+    const ram_64g: u64 = 64 << 30;
+    const want_dry_permit = prefix_policy.permitForRam(ram_64g);
+    try testing.expect(want_dry_permit < launch_state.DEFAULT_DISK_WRITER_PERMIT_BYTES);
+    status_mod.shared().total_mem_override = ram_64g;
+    launch_state.shared().disk_writer_permit_bytes = launch_state.DEFAULT_DISK_WRITER_PERMIT_BYTES;
+
+    const dry_env = bills_policy.BillingEnv{ .resolve_env = .{ .total_mem_bytes = ram_64g } };
+    const proc_env = bills_policy.BillingEnv.fromProcess();
+
+    // 1. Qwen4
+    if (comptime fixtures.archBuilt("qwen4")) {
+        var cfg = fixtures.qwen4DeployedTestConfig();
+        cfg.expert_layout = .trellis_k4;
+        cfg.expert_quant_codebook = .spec1;
+        cfg.host_total_mem_bytes = ram_64g;
+        settings_resolve.resolvePrefixCacheWith(&cfg, dry_env.resolve_env);
+        const live = ledger_plan.ledgerTermsAt(&cfg, 8, 1024).?;
+        const from_proc = ledger_plan.ledgerTermsAtEnv(&cfg, 8, 1024, proc_env).?;
+        const dry = ledger_plan.ledgerTermsAtEnv(&cfg, 8, 1024, dry_env).?;
+        try testing.expectEqual(launch_state.DEFAULT_DISK_WRITER_PERMIT_BYTES, live.copy_cap);
+        try testing.expectEqual(live.copy_cap, from_proc.copy_cap);
+        try testing.expectEqual(want_dry_permit, dry.copy_cap);
+    }
+
+    // 2. DeepSeek-V4.1
+    if (comptime fixtures.archBuilt("dsv41")) {
+        const dsv41_config = @import("../dsv41/dsv41_config.zig");
+        var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
+        cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
+        cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+        cfg.max_position_embeddings = 1_048_576;
+        cfg.host_total_mem_bytes = ram_64g;
+        settings_resolve.resolvePrefixCacheWith(&cfg, dry_env.resolve_env);
+        const live = ledger_plan.ledgerTermsAt(&cfg, 16, 2048).?;
+        const from_proc = ledger_plan.ledgerTermsAtEnv(&cfg, 16, 2048, proc_env).?;
+        const dry = ledger_plan.ledgerTermsAtEnv(&cfg, 16, 2048, dry_env).?;
+        try testing.expectEqual(launch_state.DEFAULT_DISK_WRITER_PERMIT_BYTES, live.copy_cap);
+        try testing.expectEqual(live.copy_cap, from_proc.copy_cap);
+        try testing.expectEqual(want_dry_permit, dry.copy_cap);
+    }
+
+    // 3. Hy4.1-Flash
+    if (comptime fixtures.archBuilt("hy4flash")) {
+        const hy4_config = @import("../hy4flash/hy4_config.zig");
+        const own = try hy4_config.parseText(hy4_config.release_config);
+        var cfg = model_mod.ModelConfig{
+            .model_type = "hy_v4_flash",
+            .max_position_embeddings = own.max_pos,
+            .vocab_size = own.vocab,
+            .expert_streaming = true,
+            .stream_mtp_head = true,
+            .host_total_mem_bytes = ram_64g,
+        };
+        hy4_config.set(&cfg, own);
+        settings_resolve.resolvePrefixCacheWith(&cfg, dry_env.resolve_env);
+        const live = ledger_plan.ledgerTermsAt(&cfg, 8, 2048).?;
+        const from_proc = ledger_plan.ledgerTermsAtEnv(&cfg, 8, 2048, proc_env).?;
+        const dry = ledger_plan.ledgerTermsAtEnv(&cfg, 8, 2048, dry_env).?;
+        try testing.expectEqual(launch_state.DEFAULT_DISK_WRITER_PERMIT_BYTES, live.copy_cap);
+        try testing.expectEqual(live.copy_cap, from_proc.copy_cap);
+        try testing.expectEqual(want_dry_permit, dry.copy_cap);
+    }
+}

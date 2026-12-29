@@ -36,13 +36,16 @@ pub const BillingEnv = struct {
     resolve_env: settings_resolve.ResolveEnv = .{},
     /// The launch's raw `--ssm-checkpoint-stride` (before the tier gate, `launchCheckpointStrideEnv`).
     ssm_checkpoint_stride: u32 = launch_state.SSM_CHECKPOINT_STRIDE_DEFAULT,
+    /// Live process disk-writer permit snapshot (`BillingEnv.fromProcess()`); null derives
+    /// `prefix_policy.permitForRam(resolve_env.total_mem_bytes orelse 0)` for offline dry-load evaluators (`memory-bill`).
+    disk_writer_permit_bytes: ?u64 = null,
 
     pub fn termsEnv(self: BillingEnv) ledger_mod.TermsEnv {
         return .{
             .ctx_size = self.ctx_size,
             .mtp_flag = self.mtp_flag,
             .mtp_head_kv_quant = self.mtp_head_kv_quant,
-            .disk_writer_permit_bytes = prefix_policy.permitForRam(self.resolve_env.total_mem_bytes orelse 0),
+            .disk_writer_permit_bytes = self.disk_writer_permit_bytes orelse prefix_policy.permitForRam(self.resolve_env.total_mem_bytes orelse 0),
         };
     }
 
@@ -65,6 +68,7 @@ pub const BillingEnv = struct {
             .margin_bytes = bills_machine.billMarginBytes(),
             .resolve_env = settings_resolve.ResolveEnv.fromProcess(),
             .ssm_checkpoint_stride = launch_state.shared().ssm_checkpoint_stride,
+            .disk_writer_permit_bytes = launch_state.shared().disk_writer_permit_bytes,
         };
     }
 };
