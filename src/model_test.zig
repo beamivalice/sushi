@@ -3187,3 +3187,33 @@ test "releasing a tower matrix the load requantizes returns its bytes" {
     try testing.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try testing.expectEqual(regions0, ownedRegionCount());
 }
+
+test "dropping a stacked affine projection returns its bytes" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    const was_enabled = mlx.engine.enabled;
+    const was_own = mlx.engine.ownWeights();
+    mlx.engine.enabled = true;
+    mlx.engine.setOwnWeights(true);
+    defer {
+        mlx.engine.setOwnWeights(was_own);
+        @import("test_support.zig").restoreEngine(was_enabled);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hdr = "{\"model.layers.0.linear_attn.in_proj_z.weight\":{\"dtype\":\"U32\",\"shape\":[96,64],\"data_offsets\":[0,24576]}," ++
+        "\"model.layers.0.linear_attn.out_proj.weight\":{\"dtype\":\"U32\",\"shape\":[64],\"data_offsets\":[24576,24832]}}";
+    var st: [8 + hdr.len + 24832]u8 = @splat(0);
+    std.mem.writeInt(u64, st[0..8], hdr.len, .little);
+    @memcpy(st[8..][0..hdr.len], hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &st });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    var weights = try loadWeightsFromOpenDir(io, a, tmp.dir, dir_path, false);
+    defer weights.deinit();
+    const held = model.shared().owned_bytes.load(.monotonic);
+    weights.drop("model.layers.0.linear_attn.in_proj_z.weight");
+    try testing.expect(held -| model.shared().owned_bytes.load(.monotonic) >= 24576);
+}

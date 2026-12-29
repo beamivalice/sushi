@@ -792,7 +792,7 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
             isRequantizedTowerSource(p.key, p.entry.wire_dtype, p.entry.shapeSlice());
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and WeightArena.packsSize(nbytes) and !transient) {
+        } else if (own and WeightArena.packsSize(nbytes) and !transient and !isStackedAffineProjection(p.key)) {
             p.slot = try arena.reserve(nbytes);
             has_deferred_pins = true;
         } else if (transient) {
@@ -968,6 +968,28 @@ pub fn isStackedStqProjection(key_str: []const u8) bool {
         ".mlp.up_proj",
         ".attn.wq_a",
         ".attn.wkv",
+    }) |proj| {
+        if (std.mem.endsWith(u8, base, proj)) return true;
+    }
+    return false;
+}
+
+/// Affine projections `trunk_moe` stacks into one bank per layer and drops: each in its own pinned region, so the drop
+/// returns its pages.
+fn isStackedAffineProjection(key_str: []const u8) bool {
+    if (std.mem.startsWith(u8, key_str, "mtp.") or std.mem.indexOf(u8, key_str, ".mtp.") != null) return false;
+    const base = for ([_][]const u8{ ".weight", ".scales", ".biases" }) |suffix| {
+        if (std.mem.endsWith(u8, key_str, suffix)) break key_str[0 .. key_str.len - suffix.len];
+    } else return false;
+    for ([_][]const u8{
+        ".linear_attn.in_proj_qkv",
+        ".linear_attn.in_proj_z",
+        ".linear_attn.in_proj_a",
+        ".linear_attn.in_proj_b",
+        ".self_attn.q_proj",
+        ".self_attn.k_proj",
+        ".self_attn.v_proj",
+        ".self_attn.indexer.index_qk_proj",
     }) |proj| {
         if (std.mem.endsWith(u8, base, proj)) return true;
     }
