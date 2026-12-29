@@ -11,6 +11,7 @@ const exl3_i8 = @import("sushi_trellis_sources").kernels_source_i8;
 
 // ── hy4_attn.zig ──
 pub const attn = struct {
+    pub const range_bf16_source: [:0]const u8 = "#define HY4_ATTN_BF16 1\n" ++ range_source;
     const head: [:0]const u8 =
         \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
         \\const ushort lane = thread_index_in_simdgroup;
@@ -30,14 +31,18 @@ pub const attn = struct {
         \\// Keep half probabilities typed through the store and load. A scalar half-to-bfloat
         \\// as_type can compile to a numeric conversion before the half4 load.
         \\alignas(8) threadgroup half pf[HB * KT];
-        \\alignas(8) threadgroup bfloat16_t ph[HB * KT], pl[HB * KT];
+        \\alignas(8) threadgroup bfloat16_t ph[BQ > 1 ? 1 : HB * KT], pl[BQ > 1 ? 1 : HB * KT];
         \\threadgroup float cr[HB], rl[BQ][HB];
         \\const int hh = int(tid) >> 4, sub = int(tid) & 15;
         \\const bool soft = int(tid) < HB * 16;
         \\const float sink_val = soft ? float(sink[metal::min(h0 + hh, H - 1)]) * LOG2E : -INFINITY;
         \\const bool sink_fin = soft && metal::isfinite(sink_val);
+        \\#ifdef HY4_ATTN_BF16
+        \\const constant int64_t* strides = rsg ? qp_strides : ql_strides;
+        \\#else
         \\const device float* query = rsg ? qp : ql;
         \\const constant int64_t* strides = rsg ? qp_strides : ql_strides;
+        \\#endif
         \\const size_t qs0 = size_t(strides[0]), qs1 = size_t(strides[1]), qs2 = size_t(strides[2]);
         \\float m[BQ], lsum[BQ], accum[BQ][32];
         \\bfloat16_t qh[BQ][QS][16], qm[QS][16], qo[QS][16];
@@ -56,8 +61,14 @@ pub const attn = struct {
         \\      const int ch = ks * 32 + (i / 8) * 16 + hy4_nax_r(lane, i % 8);
         \\      const int head = h0 + hy4_nax_c(lane, i % 8);
         \\      float v = 0.0f;
-        \\      if (head < H && work && l + qi < T && (!rsg || ch < R))
+        \\      if (head < H && work && l + qi < T && (!rsg || ch < R)) {
+        \\#ifdef HY4_ATTN_BF16
+        \\        const size_t qidx = size_t(head) * qs0 + base + size_t(ch) * qs2;
+        \\        v = rsg ? qp[qidx] : float(ql[qidx]);
+        \\#else
         \\        v = query[size_t(head) * qs0 + base + size_t(ch) * qs2];
+        \\#endif
+        \\      }
         \\      const bfloat16_t hi = bfloat16_t(v);
         \\      qh[qi][ks][i] = hi;
         \\      if (!single_pass) {
@@ -97,7 +108,7 @@ pub const attn = struct {
         \\#define VALID(j) (TSRC(j) >= 0)
         \\#define TSRC(jj) rsrc[bb][(jj)]
         \\#define PRELUDE if (tid < KT) rsrc[0][tid] = pick_src(int(tid)); threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\#define PREFETCH if (rsg && t0 + KT < total) rsrc[bb ^ 1][lane] = pick_src(t0 + KT + int(lane));
+        \\#define PREFETCH if (rsg && t0 + KT < total && lane < KT) rsrc[bb ^ 1][lane] = pick_src(t0 + KT + int(lane));
     ;
 
     const tile_open: [:0]const u8 =
@@ -228,20 +239,35 @@ pub const attn = struct {
         \\      }
         \\    }
         \\    if (single_pass) {
-        \\      half prob[16];
-        \\      #pragma clang loop unroll(full)
-        \\      for (int i = 0; i < 4; ++i) {
-        \\        const int idx = ((i / 2) * HB + int(r0) + (i & 1) * 8) * 16 + int(c0f);
-        \\        const half4 a = *(const threadgroup half4*)(pf + idx);
+        \\      if constexpr (KT == 16) {
+        \\        half prob[8];
         \\        #pragma clang loop unroll(full)
-        \\        for (int j = 0; j < 4; ++j) prob[i * 4 + j] = a[j];
-        \\      }
-        \\      #pragma clang loop unroll(full)
-        \\      for (int g = 0; g < QS; ++g) {
-        \\        bfloat16_t value[32];
+        \\        for (int i = 0; i < 2; ++i) {
+        \\          const int idx = (int(r0) + (i & 1) * 8) * 16 + int(c0f);
+        \\          const half4 a = *(const threadgroup half4*)(pf + idx);
+        \\          #pragma clang loop unroll(full)
+        \\          for (int j = 0; j < 4; ++j) prob[i * 4 + j] = a[j];
+        \\        }
         \\        #pragma clang loop unroll(full)
-        \\        for (int i = 0; i < 32; ++i) value[i] = kf[i / 16][g][i % 16];
-        \\        hy4_nax_mma<32, 32>(o + g * 16, prob, value);
+        \\        for (int g = 0; g < QS; ++g) {
+        \\          hy4_nax_mma<32, 16>(o + g * 16, prob, kf[0][g]);
+        \\        }
+        \\      } else {
+        \\        half prob[16];
+        \\        #pragma clang loop unroll(full)
+        \\        for (int i = 0; i < 4; ++i) {
+        \\          const int idx = ((i / 2) * HB + int(r0) + (i & 1) * 8) * 16 + int(c0f);
+        \\          const half4 a = *(const threadgroup half4*)(pf + idx);
+        \\          #pragma clang loop unroll(full)
+        \\          for (int j = 0; j < 4; ++j) prob[i * 4 + j] = a[j];
+        \\        }
+        \\        #pragma clang loop unroll(full)
+        \\        for (int g = 0; g < QS; ++g) {
+        \\          bfloat16_t value[32];
+        \\          #pragma clang loop unroll(full)
+        \\          for (int i = 0; i < 32; ++i) value[i] = kf[i / 16][g][i % 16];
+        \\          hy4_nax_mma<32, 32>(o + g * 16, prob, value);
+        \\        }
         \\      }
         \\    } else {
         \\    #pragma clang loop unroll(full)
@@ -277,6 +303,15 @@ pub const attn = struct {
         \\    const float inv = rl[qi][row];
         \\    const int head = h0 + row;
         \\    if (head < H) {
+        \\#ifdef HY4_ATTN_BF16
+        \\      device bfloat16_t* dst = out + (size_t(head) * size_t(T) + size_t(l + qi)) * size_t(L) + size_t(d0 + int(c0f));
+        \\      #pragma clang loop unroll(full)
+        \\      for (int f = 0; f < 2 * QS; ++f) {
+        \\        *(device metal::vec<bfloat16_t, 4>*)(dst + f * 16) = metal::vec<bfloat16_t, 4>(float4(
+        \\          o[f * 8 + hs * 4 + 0] * inv, o[f * 8 + hs * 4 + 1] * inv,
+        \\          o[f * 8 + hs * 4 + 2] * inv, o[f * 8 + hs * 4 + 3] * inv));
+        \\      }
+        \\#else
         \\      device float* dst = out + (size_t(head) * size_t(T) + size_t(l + qi)) * size_t(L) + size_t(d0 + int(c0f));
         \\      #pragma clang loop unroll(full)
         \\      for (int f = 0; f < 2 * QS; ++f) {
@@ -284,6 +319,7 @@ pub const attn = struct {
         \\          o[f * 8 + hs * 4 + 0] * inv, o[f * 8 + hs * 4 + 1] * inv,
         \\          o[f * 8 + hs * 4 + 2] * inv, o[f * 8 + hs * 4 + 3] * inv);
         \\      }
+        \\#endif
         \\    }
         \\  }
         \\}
