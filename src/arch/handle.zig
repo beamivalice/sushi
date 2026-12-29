@@ -412,6 +412,10 @@ pub fn macroPrefillWindow(xfm: *const Trunk) usize {
     return xfm.config.sliding_window;
 }
 
+pub fn setSidePass(xfm: *Trunk, on: bool) void {
+    if (vtable.get(xfm.arch).runtime.side_pass_set) |f| f(xfm.toOpaque(), on);
+}
+
 /// Forwards a host token-ID slice for macro-prefill architectures that split the span into sub-batches internally.
 pub fn forwardMacroPrefillIds(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) !?mlx.mlx_array {
     if (vtable.get(xfm.arch).runtime.forward_macro_prefill_ids) |f| return try f(xfm.toOpaque(), ctx, ids).unwrap();

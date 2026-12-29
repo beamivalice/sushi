@@ -278,6 +278,8 @@ pub const SlotConstView = struct {
     mrope_pos: ?[]const i32 = null,
     has_vision_embeddings: bool = false,
     has_deferred_media: bool = false,
+    /// Optional output, valid only during the synchronous packed eligibility check.
+    packed_tokens_hint: ?*usize = null,
     prefill_driver_started: bool = false,
     prefill_hot_matched: bool = false,
     restored_disk: ?kv_disk_cache.RestoredRows = null,

@@ -222,10 +222,18 @@ fn tagOfModel(xfm: *const Trunk) ?Tag {
 /// Whether `slot`'s queued prompt may join a packed multi-prompt prefill group (the arch's own eligibility,
 /// `packedPrefillEligible`); false for archs that declare none. Read by the inference loop's group formation.
 pub fn packedPrefillEligible(slot: *const Slot) bool {
-    const tag = tagOfSlot(slot) orelse return false;
-    const f = vtable.get(tag).sched.packed_prefill_eligible orelse return false;
-    const view = slotViewConst(slot);
-    return f(view.toOpaqueConst());
+    return packedPrefillTokens(slot) != null;
+}
+
+/// Estimated uncached width for recruitment. Only PackedGroup.arrive, after
+/// prefix lookup, can admit the actual chunk and tail against both limits.
+pub fn packedPrefillTokens(slot: *const Slot) ?usize {
+    const tag = tagOfSlot(slot) orelse return null;
+    const f = vtable.get(tag).sched.packed_prefill_eligible orelse return null;
+    var view = slotViewConst(slot);
+    var estimate = view.full_prompt.len -| view.cached_tokens;
+    view.packed_tokens_hint = &estimate;
+    return if (f(view.toOpaqueConst())) estimate else null;
 }
 
 /// Maximum total tokens one packed prefill group may pack for `xfm` without exceeding Cooler's wide arena / ids cap.
