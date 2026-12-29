@@ -30,7 +30,11 @@ const MacroCapture = trunk.MacroCapture;
 const ChunkSpan = macro_math.ChunkSpan;
 
 /// Maximum sub-chunks grouped per wave-major prefill step.
-pub const MAX_CHUNKS: usize = 4;
+pub const MAX_CHUNKS: usize = 16;
+/// A group holds at most this many of the chooser's widths.
+pub const GROUP_WIDTHS: usize = 4;
+/// Narrowest width a sub-chunk is halved to so headroom holds more rows in one group.
+const NARROW_SUB: usize = 1024;
 
 /// Minimum headroom left untouched beside held chunk streams and transient off-ledger scratch.
 pub const HEADROOM_MARGIN: u64 = 256 << 20;
@@ -111,22 +115,53 @@ pub fn chunksForBudget(
     return macro_math.chunksWithinCeiling(eff_avail, ceiling, fp.fixed, fp.per_chunk, HEADROOM_MARGIN, MAX_CHUNKS);
 }
 
+pub const Group = struct { sub: usize, rows: usize };
+
+/// Every forward reads each routed expert again, so take the widest group: halve the sub-chunk from `base_step` while
+/// that holds more rows. `rows` stays a multiple of `base_step`; `base_step` itself means no group.
+pub fn pickGroup(base_step: usize, max_rows: usize, at: anytype) Group {
+    if (base_step == 0) return .{ .sub = 0, .rows = 0 };
+    var best: Group = .{ .sub = base_step, .rows = base_step };
+    var sub = base_step;
+    while (true) {
+        const rows = @min(@min(at.chunks(sub), MAX_CHUNKS) *| sub, max_rows) / base_step * base_step;
+        if (rows > best.rows) best = .{ .sub = sub, .rows = rows };
+        if (sub % 2 != 0 or sub / 2 < NARROW_SUB) return best;
+        sub /= 2;
+    }
+}
+
+const LiveChunks = struct {
+    xfm: *Trunk,
+    m: *model.Model,
+    cache_pos: usize,
+
+    pub fn chunks(self: LiveChunks, sub: usize) usize {
+        const c = &self.m.config;
+        const fp = bufferFootprint(sub, c.dim, c.moe.latent_dim, c.moe.top_k);
+        const scratch_reserve = offledgerScratchReserve(c, fwd.maxMoeHidden(self.m.weights.blocks, c), sub, self.cache_pos);
+        const hr = macro_prefill.availHeadroom(&self.xfm.config, .{ .offledger_scratch_reserve = scratch_reserve });
+        return macro_math.chunksWithinCeiling(hr.avail, hr.ceiling, fp.fixed, fp.per_chunk, HEADROOM_MARGIN, MAX_CHUNKS);
+    }
+};
+
 pub fn chunkMaxFor(xfm: *Trunk, ctx: *const ForwardCtx, base_step: usize) usize {
     if (base_step < MIN_BASE_STEP) return base_step;
     const m = model.of(xfm) catch return base_step;
     const r = m.request(ctx);
-    if (!eligible(xfm, m, r, ctx)) return base_step;
-    const c = &m.config;
-    const fp = bufferFootprint(base_step, c.dim, c.moe.latent_dim, c.moe.top_k);
-    const scratch_reserve = offledgerScratchReserve(c, fwd.maxMoeHidden(m.weights.blocks, c), base_step, r.cache.pos);
-    const hr = macro_prefill.availHeadroom(&xfm.config, .{ .offledger_scratch_reserve = scratch_reserve });
-    var k = macro_math.chunksWithinCeiling(hr.avail, hr.ceiling, fp.fixed, fp.per_chunk, HEADROOM_MARGIN, MAX_CHUNKS);
-    const max_rows = macro_math.envMaxRows("SUSHI_MISTRAL5_MACRO_MAX_ROWS", base_step * MAX_CHUNKS, base_step, base_step * MAX_CHUNKS);
-    const env_k = @max(@as(usize, 1), max_rows / base_step);
-    k = @min(k, env_k);
-    if (k < 2) return base_step;
-    m.macro_base_step = base_step;
-    return base_step * k;
+    if (!eligible(xfm, m, r, ctx)) {
+        m.macro_base_step = 0;
+        return base_step;
+    }
+    const widest = base_step *| GROUP_WIDTHS;
+    const max_rows = macro_math.envMaxRows("SUSHI_MISTRAL5_MACRO_MAX_ROWS", widest, base_step, widest);
+    const group = pickGroup(base_step, max_rows, LiveChunks{ .xfm = xfm, .m = m, .cache_pos = r.cache.pos });
+    if (group.rows == base_step) {
+        m.macro_base_step = 0;
+        return base_step;
+    }
+    m.macro_base_step = group.sub;
+    return group.rows;
 }
 
 fn checkpointLayerCount(r: *const state.Request) usize {
@@ -546,18 +581,27 @@ pub fn forwardWithWidth(xfm: *Trunk, m: *model.Model, r: *state.Request, ctx: *F
     core.close();
 }
 
+/// Resolves the sub-chunk width for `total` grouped rows given the last `pickGroup` width `stored_sub`,
+/// keeping `ceil(total / width) <= MAX_CHUNKS`.
+pub fn resolveMacroWidth(total: usize, stored_sub: usize) usize {
+    if (total == 0) return 0;
+    var width = if (stored_sub > 0 and stored_sub < total)
+        stored_sub
+    else
+        @max(@as(usize, 1), (total + MAX_CHUNKS - 1) / MAX_CHUNKS);
+    if ((total - 1) / width + 1 > MAX_CHUNKS) {
+        width = (total + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    }
+    return width;
+}
+
 /// Trunk prefill entry point wired into `RuntimeTraits.forward_macro_prefill_ids`.
 pub fn forwardTrunkIds(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
     if (tp.isLost()) return error.TpLost;
+    if (ids.len == 0) return error.InvalidMistral5Input;
     const m = try model.of(xfm);
     const r = m.request(ctx);
-    var width = if (m.macro_base_step > 0 and m.macro_base_step < ids.len)
-        m.macro_base_step
-    else
-        @max(@as(usize, 1), (ids.len + MAX_CHUNKS - 1) / MAX_CHUNKS);
-    if ((ids.len - 1) / width + 1 > MAX_CHUNKS) {
-        width = (ids.len + MAX_CHUNKS - 1) / MAX_CHUNKS;
-    }
+    const width = resolveMacroWidth(ids.len, m.macro_base_step);
     try forwardWithWidth(xfm, m, r, ctx, ids, width);
 }
 
@@ -1526,6 +1570,17 @@ test "mistral5_macro: end-to-end streamed multi-layer macro prefill matches solo
     for (sl, ml) |a, b| logit_diff = @max(logit_diff, @abs(a - b));
     try testing.expect(logit_diff <= 5e-3);
 
+    // A group of more than four narrow sub-chunks leaves the same hidden and logits.
+    cache.step = 0;
+    moe_offset = 0;
+    ctx.macro_capture = null;
+    try forwardWithWidth(&xfm, &m_macro, &m_macro.own, &ctx, &prompt_i32, 2);
+    try expectBf16Close(solo_h12, m_macro.own.hidden);
+    const narrow_logits = try m_macro.forward(&m_macro.own, &next_tok, null, .last);
+    defer api.free(narrow_logits);
+    try api.eval(narrow_logits);
+    for (try api.data(f32, solo_logits), try api.data(f32, narrow_logits)) |a, b| try testing.expect(@abs(a - b) <= 5e-3);
+
     // Error unwind: invalid token ID fails cleanly and lifts ScopedWideCap without leaking.
     cache.step = 0;
     var bad_ids = [_]i32{ 1, 2, @intCast(vocab), 4, 5, 6, 7, 8 };
@@ -1534,4 +1589,21 @@ test "mistral5_macro: end-to-end streamed multi-layer macro prefill matches solo
     try testing.expect(!xfm.cooler_budget.wide);
     try testing.expect(xfm.cooler_budget.cap == null);
     try testing.expectEqual(@as(usize, 0), m_macro.own.cache.pos);
+}
+
+test "mistral5_macro: a group halves its sub-chunk until headroom holds the most rows" {
+    // Headroom for `rows` rows of buffers beside one sub-chunk of scratch that is half a sub-chunk's rows.
+    const Fake = struct {
+        rows: usize,
+        pub fn chunks(self: @This(), sub: usize) usize {
+            return @max(1, @min(MAX_CHUNKS, (self.rows -| sub * 4) / sub));
+        }
+    };
+    const t = std.testing;
+    try t.expectEqual(Group{ .sub = 4096, .rows = 16384 }, pickGroup(4096, 16384, Fake{ .rows = 32768 }));
+    try t.expectEqual(Group{ .sub = 2048, .rows = 16384 }, pickGroup(4096, 16384, Fake{ .rows = 24576 }));
+    try t.expectEqual(Group{ .sub = 1024, .rows = 8192 }, pickGroup(4096, 16384, Fake{ .rows = 12288 }));
+    try t.expectEqual(Group{ .sub = 4096, .rows = 4096 }, pickGroup(4096, 16384, Fake{ .rows = 8192 }));
+    // Odd widths are never split.
+    try t.expectEqual(Group{ .sub = 3001, .rows = 3001 }, pickGroup(3001, 12004, Fake{ .rows = 6002 }));
 }

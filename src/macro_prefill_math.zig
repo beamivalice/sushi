@@ -221,6 +221,17 @@ test "macro_prefill_math: partitionChunks handles exact, partial, interior point
     try expectError(error.InvalidChunkSpec, partitionChunks(100, 0, 0, 0, 4, &buf));
     try expectError(error.TooManyChunks, partitionChunks(10000, 2048, 0, 0, 4, &buf));
     try expectError(error.BufferTooSmall, partitionChunks(4096, 2048, 0, 0, 4, buf[0..1]));
+
+    // Narrowed sub-chunks (`sub = 1024 < base_step = 4096`) up to K = 16 with aligned checkpoint grid:
+    // fires interior points only on exact `cp_grid` multiples and rejects K = 17.
+    var buf16: [16]ChunkSpan = undefined;
+    const narrow16 = try partitionChunks(16384, 1024, 4096, 8192, 16, &buf16);
+    try testing.expectEqual(@as(usize, 16), narrow16.len);
+    for (narrow16, 0..) |sp, k| {
+        const expect_pt = (k == 3 or k == 11); // absEnd = 8192 and 16384 (final 20480 is not on 8192 grid)
+        try testing.expectEqual(expect_pt, sp.is_point);
+    }
+    try expectError(error.TooManyChunks, partitionChunks(16385, 1024, 0, 4096, 16, &buf16));
 }
 
 test "macro_prefill_math: minTailRows, clampMacroTail, and shouldCaptureInterior" {
