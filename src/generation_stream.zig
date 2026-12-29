@@ -455,6 +455,8 @@ const EarlyStop = struct {
 /// What a request gives the server to continue a reply whose turn ended inside its thought
 /// (`server.continue_after_thought`): the render a client-side `continue_final_message` of that thought-only reply gives.
 pub const ThoughtResume = struct {
+    // A disabled tool can still be part of the prompt prefix when a thought resumes.
+    render_only_tools_json: ?[]const u8 = null,
     chat_config: *const chat_mod.ChatConfig,
     messages: []const chat_mod.Message,
     tools_json: ?[]const u8,
@@ -514,7 +516,7 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
     if (r.kept) |k| return keptThought(slot, k);
     const turns = try std.mem.concat(allocator, chat_mod.Message, &.{ r.messages, &.{.{ .role = "assistant", .content = "", .reasoning_content = thought }} });
     defer allocator.free(turns);
-    const prompt = chat_mod.formatChat(allocator, tok, turns, r.chat_config, r.tools_json, r.tool_choice_instruction, r.enable_thinking, r.effort, true) catch |err| switch (err) {
+    const prompt = chat_mod.formatChat(allocator, tok, turns, r.chat_config, r.render_only_tools_json orelse r.tools_json, r.tool_choice_instruction, r.enable_thinking, r.effort, true) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.ContinuationDropsThought => return keptThought(slot, .template_drops_thought),
         else => {
@@ -2669,7 +2671,7 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
     defer tokenizer_mod.deinitTestTokenizer(&tok);
     const eos_id = tok.specialTokenId("<|im_end|>").?;
 
-    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
+    const tpl = "{% if tools %}{{ tools[0].function.name }}{% endif %}{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
     try chat_cfg.compile();
     defer chat_cfg.dropCompiled();
@@ -2694,7 +2696,7 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
     }
 
     const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
-    const head_prompt = try tok.encode(a, "user:hi");
+    const head_prompt = try tok.encode(a, "get_timeuser:hi");
     defer a.free(head_prompt);
     const eos = [_]u32{eos_id};
     // `params.request_id` is null: `submit` assigns the head's id, and the continuation must inherit `slot.request_id`.
@@ -2724,6 +2726,9 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
     const r: ThoughtResume = .{
         .chat_config = &chat_cfg,
         .messages = &.{user},
+        .render_only_tools_json =
+        \\[{"type":"function","function":{"name":"get_time","parameters":{"type":"object"}}}]
+        ,
         .tools_json = null,
         .tool_choice_instruction = null,
         .enable_thinking = true,
@@ -2759,6 +2764,8 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
             defer a.free(c.bridge);
             active_slot = c.slot;
             try std.testing.expectEqual(c.head.request_id, c.slot.request_id);
+            try std.testing.expect(std.mem.startsWith(u32, c.slot.full_prompt, head_prompt));
+            try std.testing.expect(c.slot.sampling.call_force == null);
             logContinuation(c.slot);
         },
         else => return error.TestExpectedContinued,

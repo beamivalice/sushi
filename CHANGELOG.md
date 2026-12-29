@@ -12,6 +12,7 @@ earlier history is mlx-serve's, in that project's changelog.
 - Mistral 5 Flash fills G17 attention index tiles for wide prefill above 524,288 tokens.
 - Hy4.1-Flash can opt into packed text prefill on a single GPU with resident experts using `SUSHI_HY4_PACKED_PREFILL=1` (covering >64K restored contexts up to 1,048,576 tokens with periodic batch logging).
 - **Hosts can send images**: `libsushi_engine.dylib` now serves images for every model with a vision tower (Qwen, DeepSeek-V4.1, Mistral 5, Hy4.1-Flash), so a host such as mlx-serve gets vision on Sushi packs. The tower loads only while it encodes.
+- Chat Completions clients can set `keep_tool_prefix: true` to preserve the prompt prefix when disabling tool calls for a summary.
 - BMP images stored top row first are no longer refused as unreadable.
 - Vision requests whose images fit one decode window reuse the pixels decoded for prefix keying instead of decoding the files twice.
 - Streamed Mistral 5 prefill and miss-heavy decode overlap expert fills with latent and shared-expert projections.
