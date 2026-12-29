@@ -520,11 +520,42 @@ pub fn decodeRaggedScales(
             if (data.len != need_codes) return error.InvalidScale;
             const esc_count = esc_val.len;
             if (esc_idx_bytes.len != esc_count * 4) return error.InvalidScale;
+            const table: [4]u8 = aux[0..4].*;
+            var fast: [256]u32 = undefined;
+            for (0..256) |b| {
+                const c0 = b & 3;
+                const c1 = (b >> 2) & 3;
+                const c2 = (b >> 4) & 3;
+                const c3 = b >> 6;
+                fast[b] = if (c0 == 3 or c1 == 3 or c2 == 3 or c3 == 3) 0xFFFF_FFFF else @as(u32, table[c0]) | (@as(u32, table[c1]) << 8) | (@as(u32, table[c2]) << 16) | (@as(u32, table[c3]) << 24);
+            }
             var esc_pos: usize = 0;
-            for (0..total) |idx| {
-                const code = (data[idx >> 2] >> @intCast(2 * (idx & 3))) & 3;
+            var idx: usize = 0;
+            while (idx + 4 <= total) : (idx += 4) {
+                const byte = data[idx >> 2];
+                const packed_val = fast[byte];
+                if (packed_val != 0xFFFF_FFFF) {
+                    std.mem.writeInt(u32, out_raw[idx..][0..4], packed_val, .little);
+                } else {
+                    var k: usize = 0;
+                    while (k < 4) : (k += 1) {
+                        const code = (byte >> @intCast(2 * k)) & 3;
+                        const at = idx + k;
+                        if (code != 3) {
+                            out_raw[at] = table[@intCast(code)];
+                        } else {
+                            if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != at) return error.InvalidScale;
+                            out_raw[at] = esc_val[esc_pos];
+                            esc_pos += 1;
+                        }
+                    }
+                }
+            }
+            while (idx < total) : (idx += 1) {
+                const byte = data[idx >> 2];
+                const code = (byte >> @intCast(2 * (idx & 3))) & 3;
                 if (code != 3) {
-                    out_raw[idx] = aux[code];
+                    out_raw[idx] = table[@intCast(code)];
                 } else {
                     if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
                     out_raw[idx] = esc_val[esc_pos];
@@ -539,18 +570,51 @@ pub fn decodeRaggedScales(
             if (data.len != rows * row_stride) return error.InvalidScale;
             const esc_count = esc_val.len;
             if (esc_idx_bytes.len != esc_count * 4) return error.InvalidScale;
+            var fast: [256]u32 = undefined;
+            for (0..256) |b| {
+                const c0 = b & 3;
+                const c1 = (b >> 2) & 3;
+                const c2 = (b >> 4) & 3;
+                const c3 = b >> 6;
+                fast[b] = if (c0 == 3 or c1 == 3 or c2 == 3 or c3 == 3) 0xFFFF_FFFF else @as(u32, @intCast(c0)) | (@as(u32, @intCast(c1)) << 8) | (@as(u32, @intCast(c2)) << 16) | (@as(u32, @intCast(c3)) << 24);
+            }
             var esc_pos: usize = 0;
             for (0..rows) |r| {
                 const base = aux[r];
                 const row_codes = data[r * row_stride ..][0..row_stride];
-                for (0..cols) |c| {
-                    const idx = r * cols + c;
-                    const code = (row_codes[c >> 2] >> @intCast(2 * (c & 3))) & 3;
+                const row_out = r * cols;
+                var c: usize = 0;
+                if (base <= 252) {
+                    while (c + 4 <= cols) : (c += 4) {
+                        const byte = row_codes[c >> 2];
+                        const packed_val = fast[byte];
+                        if (packed_val != 0xFFFF_FFFF) {
+                            std.mem.writeInt(u32, out_raw[row_out + c ..][0..4], packed_val + @as(u32, base) * 0x0101_0101, .little);
+                        } else {
+                            var k: usize = 0;
+                            while (k < 4) : (k += 1) {
+                                const code = (byte >> @intCast(2 * k)) & 3;
+                                const at = row_out + c + k;
+                                if (code != 3) {
+                                    out_raw[at] = base + code;
+                                } else {
+                                    if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != at) return error.InvalidScale;
+                                    out_raw[at] = esc_val[esc_pos];
+                                    esc_pos += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                while (c < cols) : (c += 1) {
+                    const byte = row_codes[c >> 2];
+                    const code = (byte >> @intCast(2 * (c & 3))) & 3;
+                    const at = row_out + c;
                     if (code != 3) {
-                        out_raw[idx] = std.math.add(u8, base, code) catch return error.InvalidScale;
+                        out_raw[at] = std.math.add(u8, base, code) catch return error.InvalidScale;
                     } else {
-                        if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
-                        out_raw[idx] = esc_val[esc_pos];
+                        if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != at) return error.InvalidScale;
+                        out_raw[at] = esc_val[esc_pos];
                         esc_pos += 1;
                     }
                 }
@@ -2384,23 +2448,29 @@ pub const StreamEngine = struct {
             },
             .ragged => |b| {
                 // Chunk ragged misses so all parallel reads fit inside `self.ragged_bounce`.
+                // Weights read straight into their slot slabs; only the small scale regions use bounce.
                 var total_bytes: u64 = 0;
                 var i: usize = 0;
                 var ops: [512]expert_io.ReadOp = undefined;
                 var bounce_offs: [512]usize = undefined;
+                var ws1_runs: [512]ScaleRun = undefined;
+                var ws2_runs: [512]ScaleRun = undefined;
 
                 while (i < misses.len) {
                     var chunk_end = i;
                     var bounce_pos: usize = 0;
                     while (chunk_end < misses.len) {
                         const span = self.ragged_spans[self.spanIndex(moe_idx, misses[chunk_end].expert)];
-                        const need: usize = span.total_len;
+                        const need: usize = if (span.h == 0) 0 else blk: {
+                            const r1 = raggedScaleRun(span.ws1);
+                            const r2 = raggedScaleRun(span.ws2);
+                            break :blk r1.len + r2.len;
+                        };
+                        if (chunk_end - i >= 128 or (bounce_pos + need > self.ragged_bounce.len and chunk_end > i)) break;
                         if (bounce_pos + need > self.ragged_bounce.len) {
-                            if (chunk_end == i) {
-                                // Grow bounce if a single expert somehow exceeded initial cap.
-                                const grown = try self.allocator.realloc(self.ragged_bounce, need);
-                                self.ragged_bounce = grown;
-                            } else break;
+                            // Grow bounce if a single expert somehow exceeded initial cap.
+                            const grown = try self.allocator.realloc(self.ragged_bounce, need);
+                            self.ragged_bounce = grown;
                         }
                         bounce_offs[chunk_end] = bounce_pos;
                         bounce_pos += need;
@@ -2409,35 +2479,18 @@ pub const StreamEngine = struct {
 
                     var n_ops: usize = 0;
                     for (i..chunk_end) |k| {
-                        const span = self.ragged_spans[self.spanIndex(moe_idx, misses[k].expert)];
-                        if (span.total_len == 0) continue;
-                        ops[n_ops] = .{
-                            .fd = self.fds[span.file_idx],
-                            .offset = span.start,
-                            .dst = self.ragged_bounce[bounce_offs[k]..][0..span.total_len],
-                        };
-                        n_ops += 1;
-                        total_bytes += span.total_len;
-                    }
-                    if (n_ops > 0) {
-                        sortReadOps(ops[0..n_ops]);
-                        try self.io_pool.readBatch(ops[0..n_ops]);
-                    }
-
-                    // Unpack weights and losslessly decode Mode 0/1/2 scales into Mode-0 slot storage.
-                    const expert_h_slice = std.mem.bytesAsSlice(u32, slab_bytes[b.off_expert_h..][0 .. @as(usize, lc.slots) * 4]);
-                    const l_dim: usize = self.latent_dim;
-                    for (i..chunk_end) |k| {
                         const m_entry = misses[k];
                         const s = m_entry.slot.index();
                         const span = self.ragged_spans[self.spanIndex(moe_idx, m_entry.expert)];
-                        const raw = self.ragged_bounce[bounce_offs[k]..][0..span.total_len];
                         const w1_dst = slab_bytes[b.off_w1 + s * b.slot_w1 ..][0..b.slot_w1];
                         const w2_dst = slab_bytes[b.off_w2 + s * b.slot_w2 ..][0..b.slot_w2];
                         const ws1_dst = slab_bytes[b.off_ws1 + s * b.slot_ws1 ..][0..b.slot_ws1];
                         const ws2_dst = slab_bytes[b.off_ws2 + s * b.slot_ws2 ..][0..b.slot_ws2];
                         if (span.h == 0) {
-                            // Dead ragged expert: install 1 neutral 32-row zero block with scale 127.
+                            ws1_runs[k] = .{ .lo = 0, .len = 0 };
+                            ws2_runs[k] = .{ .lo = 0, .len = 0 };
+                            const l_dim: usize = self.latent_dim;
+                            const expert_h_slice = std.mem.bytesAsSlice(u32, slab_bytes[b.off_expert_h..][0 .. @as(usize, lc.slots) * 4]);
                             expert_h_slice[s] = 32;
                             @memset(w1_dst[0 .. 32 * (l_dim / 2)], 0);
                             @memset(ws1_dst[0 .. 32 * (l_dim / 32)], 127);
@@ -2445,12 +2498,48 @@ pub const StreamEngine = struct {
                             @memset(ws2_dst[0..l_dim], 127);
                             continue;
                         }
+                        ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + span.w1_rel, .dst = w1_dst[0..span.w1_len] };
+                        n_ops += 1;
+                        total_bytes += span.w1_len;
+                        ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + span.w2_rel, .dst = w2_dst[0..span.w2_len] };
+                        n_ops += 1;
+                        total_bytes += span.w2_len;
+                        const r1 = raggedScaleRun(span.ws1);
+                        ws1_runs[k] = r1;
+                        if (r1.len > 0) {
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + r1.lo, .dst = self.ragged_bounce[bounce_offs[k]..][0..r1.len] };
+                            n_ops += 1;
+                            total_bytes += r1.len;
+                        }
+                        const r2 = raggedScaleRun(span.ws2);
+                        ws2_runs[k] = r2;
+                        if (r2.len > 0) {
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + r2.lo, .dst = self.ragged_bounce[bounce_offs[k] + r1.len ..][0..r2.len] };
+                            n_ops += 1;
+                            total_bytes += r2.len;
+                        }
+                    }
+                    if (n_ops > 0) {
+                        sortReadOps(ops[0..n_ops]);
+                        try self.io_pool.readBatch(ops[0..n_ops]);
+                    }
+
+                    // Losslessly decode Mode 0/1/2 scales into Mode-0 slot storage.
+                    const expert_h_slice = std.mem.bytesAsSlice(u32, slab_bytes[b.off_expert_h..][0 .. @as(usize, lc.slots) * 4]);
+                    const l_dim: usize = self.latent_dim;
+                    for (i..chunk_end) |k| {
+                        const m_entry = misses[k];
+                        const s = m_entry.slot.index();
+                        const span = self.ragged_spans[self.spanIndex(moe_idx, m_entry.expert)];
+                        if (span.h == 0) continue;
+                        const ws1_dst = slab_bytes[b.off_ws1 + s * b.slot_ws1 ..][0..b.slot_ws1];
+                        const ws2_dst = slab_bytes[b.off_ws2 + s * b.slot_ws2 ..][0..b.slot_ws2];
                         expert_h_slice[s] = span.h;
                         const h: usize = span.h;
-                        @memcpy(w1_dst[0..span.w1_len], raw[span.w1_rel..][0..span.w1_len]);
-                        @memcpy(w2_dst[0..span.w2_len], raw[span.w2_rel..][0..span.w2_len]);
-                        try unpackRaggedScale(raw, span.ws1, h, l_dim / 32, ws1_dst);
-                        try unpackRaggedScale(raw, span.ws2, l_dim, h / 32, ws2_dst);
+                        const r1 = ws1_runs[k];
+                        const r2 = ws2_runs[k];
+                        try unpackRaggedScaleRun(self.ragged_bounce[bounce_offs[k]..][0..r1.len], span.ws1, r1.lo, h, l_dim / 32, ws1_dst);
+                        try unpackRaggedScaleRun(self.ragged_bounce[bounce_offs[k] + r1.len ..][0..r2.len], span.ws2, r2.lo, l_dim, h / 32, ws2_dst);
                     }
                     i = chunk_end;
                 }
@@ -2559,14 +2648,27 @@ fn shortNaxPairs(x: Arr, slots: []const CacheSlotId, bank: lossless.RaggedBank, 
     }
 }
 
-fn unpackRaggedScale(raw: []const u8, meta: RaggedScaleMeta, rows: usize, cols: usize, out: []u8) !void {
-    if (meta.mode_rel >= raw.len) return error.InvalidScale;
-    const disk_mode = raw[meta.mode_rel];
-    if (disk_mode != meta.mode) return error.InvalidScale;
-    const data = raw[meta.data_rel..][0..meta.data_len];
-    const aux = if (meta.aux_len > 0) raw[meta.aux_rel..][0..meta.aux_len] else &[_]u8{};
-    const esc_idx = if (meta.esc_count > 0) raw[meta.esc_idx_rel..][0 .. @as(usize, meta.esc_count) * 4] else &[_]u8{};
-    const esc_val = if (meta.esc_count > 0) raw[meta.esc_val_rel..][0..meta.esc_count] else &[_]u8{};
+const ScaleRun = struct { lo: u32, len: u32 };
+
+fn raggedScaleRun(meta: RaggedScaleMeta) ScaleRun {
+    var lo: u32 = meta.mode_rel;
+    var hi: u32 = meta.mode_rel + 1;
+    inline for (.{ .{ meta.data_rel, meta.data_len }, .{ meta.aux_rel, meta.aux_len }, .{ meta.esc_idx_rel, meta.esc_count * 4 }, .{ meta.esc_val_rel, meta.esc_count } }) |p| {
+        if (p[1] > 0) {
+            lo = @min(lo, p[0]);
+            hi = @max(hi, p[0] + p[1]);
+        }
+    }
+    return .{ .lo = lo, .len = hi - lo };
+}
+
+fn unpackRaggedScaleRun(run: []const u8, meta: RaggedScaleMeta, run_lo: u32, rows: usize, cols: usize, out: []u8) !void {
+    if (meta.mode_rel < run_lo or meta.mode_rel - run_lo >= run.len) return error.InvalidScale;
+    if (run[meta.mode_rel - run_lo] != meta.mode) return error.InvalidScale;
+    const data = run[meta.data_rel - run_lo ..][0..meta.data_len];
+    const aux = if (meta.aux_len > 0) run[meta.aux_rel - run_lo ..][0..meta.aux_len] else &[_]u8{};
+    const esc_idx = if (meta.esc_count > 0) run[meta.esc_idx_rel - run_lo ..][0 .. @as(usize, meta.esc_count) * 4] else &[_]u8{};
+    const esc_val = if (meta.esc_count > 0) run[meta.esc_val_rel - run_lo ..][0..meta.esc_count] else &[_]u8{};
     try decodeRaggedScales(meta.mode, data, aux, esc_idx, esc_val, rows, cols, out);
 }
 

@@ -38,7 +38,7 @@ Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.S
 
 - **Trailing dense layers**: `ModelConfig` MoE bounds (`first_k_dense_replace..last_moe_layer_excl`) skip trailing dense layers cleanly.
 - **Rate groups (`.gN`)**: stream on `qwen4`, `dsv41`, and `hy4flash` ([below](#rate-groups)).
-- **Mistral 5 (`mistral5_stream.zig`)**: Cooler-native `StreamEngine` for dense/ragged MXFP4 and grouped PAIR1. Discovery accepts consolidated index when standard index is absent; resident expert bytes equal full arena plan minus trunk-only plan. Partial caches use per-layer [six column strides](pack-format.md#mistral-5-stq); misses read into shared storage; waves exceeding cache keep original token/rank shape with inactive ranks masked, summed in FP32 and normalized once. On G17, ragged batches switch to INT8 NAX at `>= 25` rows (override `SUSHI_M5_NAX_MIN_ROWS` clamped `8..64`) or `> 512` routed pairs.
+- **Mistral 5 (`mistral5_stream.zig`)**: Cooler-native `StreamEngine` for dense/ragged MXFP4 and grouped PAIR1. Discovery accepts consolidated index when standard index is absent; resident expert bytes equal full arena plan minus trunk-only plan. Partial caches use per-layer [six column strides](pack-format.md#mistral-5-stq); misses read into shared storage; ragged fills read `w1`/`w2` straight into their slot slabs and bounce only the scale runs, decoding Mode 1/2 four codes per byte in the common case; waves exceeding cache keep original token/rank shape with inactive ranks masked, summed in FP32 and normalized once. On G17, ragged batches switch to INT8 NAX at `>= 25` rows (override `SUSHI_M5_NAX_MIN_ROWS` clamped `8..64`) or `> 512` routed pairs.
 
 <a id="vision"></a>
 ## Vision (`--vision`, `--vision-dynamic`)
