@@ -792,7 +792,7 @@ fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const Chec
             isRequantizedTowerSource(p.key, p.entry.wire_dtype, p.entry.shapeSlice());
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and WeightArena.packsSize(nbytes) and !transient) {
+        } else if (own and WeightArena.packsSize(nbytes) and !transient and !isStackedAffineProjection(p.key, p.entry.dtype)) {
             p.slot = try arena.reserve(nbytes);
             has_deferred_pins = true;
         } else if (transient) {
@@ -968,6 +968,36 @@ pub fn isStackedStqProjection(key_str: []const u8) bool {
         ".mlp.up_proj",
         ".attn.wq_a",
         ".attn.wkv",
+    }) |proj| {
+        if (std.mem.endsWith(u8, base, proj)) return true;
+    }
+    return false;
+}
+
+/// Affine projections `trunk_moe` stacks into one bank per layer (including Qwen4 MTP layer 0) and drops:
+/// each in its own pinned region, so the drop returns its pages while unstacked layers stay wired.
+/// Gated by affine wire dtype (`.uint32` packed weights, float `.scales`/`.biases`) so dense BF16 weights
+/// and MXFP `.uint8` scales stay packed in `WeightArena`.
+pub fn isStackedAffineProjection(key_str: []const u8, dtype: mlx.mlx_dtype) bool {
+    const base = if (std.mem.endsWith(u8, key_str, ".weight")) blk: {
+        if (dtype != .uint32) return false;
+        break :blk key_str[0 .. key_str.len - ".weight".len];
+    } else if (std.mem.endsWith(u8, key_str, ".scales")) blk: {
+        if (dtype != .bfloat16 and dtype != .float16 and dtype != .float32) return false;
+        break :blk key_str[0 .. key_str.len - ".scales".len];
+    } else if (std.mem.endsWith(u8, key_str, ".biases")) blk: {
+        if (dtype != .bfloat16 and dtype != .float16 and dtype != .float32) return false;
+        break :blk key_str[0 .. key_str.len - ".biases".len];
+    } else return false;
+    for ([_][]const u8{
+        ".linear_attn.in_proj_qkv",
+        ".linear_attn.in_proj_z",
+        ".linear_attn.in_proj_a",
+        ".linear_attn.in_proj_b",
+        ".self_attn.q_proj",
+        ".self_attn.k_proj",
+        ".self_attn.v_proj",
+        ".self_attn.indexer.index_qk_proj",
     }) |proj| {
         if (std.mem.endsWith(u8, base, proj)) return true;
     }
@@ -1909,7 +1939,7 @@ fn loadSafetensorsFileMode(
             isRequantizedTowerHeaderEntry(p.key, p.entry);
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and WeightArena.packsSize(nbytes) and !transient) {
+        } else if (own and WeightArena.packsSize(nbytes) and !transient and !isStackedAffineProjection(p.key, p.entry.dtype)) {
             p.slot = try arena.reserve(nbytes);
             has_deferred_pins = true;
         } else if (transient) {
@@ -2033,6 +2063,70 @@ test "isRequantizedTowerSource matches bf16 tower matrices, guards degenerate sh
     try t.expect(!isRequantizedTowerSource("model.visual.blocks.0.attn.qkv.weight", .bf16, &.{ 192, 64 }));
     try t.expect(!isRequantizedTowerSource("vision_tower.merger.linear_fc1.weight", .bf16, &.{ 4608, 4608 }));
     try t.expect(!isRequantizedTowerHeaderEntry(ok_hdr.key, &ok_hdr));
+}
+
+test "isStackedAffineProjection matches trunk_moe stacked affine tensors and excludes dense BF16, MXFP, STQ, and unstacked keys" {
+    const t = std.testing;
+    const stacked_projs = [_][]const u8{
+        ".linear_attn.in_proj_qkv",
+        ".linear_attn.in_proj_z",
+        ".linear_attn.in_proj_a",
+        ".linear_attn.in_proj_b",
+        ".self_attn.q_proj",
+        ".self_attn.k_proj",
+        ".self_attn.v_proj",
+        ".self_attn.indexer.index_qk_proj",
+    };
+    const prefixes = [_][]const u8{
+        "model.layers.0",
+        "language_model.model.layers.3",
+        "language_model.mtp.layers.0",
+    };
+    var buf: [256]u8 = undefined;
+    for (prefixes) |pref| {
+        for (stacked_projs) |proj| {
+            const w_key = try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ pref, proj });
+            try t.expect(isStackedAffineProjection(w_key, .uint32));
+            // Must NOT be transient (stays pinned via ownedRegionDeferredPin if an arch/layer keeps it live).
+            try t.expect(!isTransientLoadedTensor(w_key, 2, .uint32, false));
+            for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32, .uint8, .int8, .uint16 }) |dt| {
+                try t.expect(!isStackedAffineProjection(w_key, dt));
+            }
+            for ([_][]const u8{ ".scales", ".biases" }) |suf| {
+                const sb_key = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ pref, proj, suf });
+                for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+                    try t.expect(isStackedAffineProjection(sb_key, dt));
+                }
+                // BF16/F32 affine scales/biases stay pinned; F16 side tensors remain transient (narrowed on load).
+                try t.expect(!isTransientLoadedTensor(sb_key, 2, .bfloat16, false));
+                try t.expect(isTransientLoadedTensor(sb_key, 2, .float16, false));
+                for ([_]mlx.mlx_dtype{ .uint8, .uint32, .uint16 }) |dt| {
+                    try t.expect(!isStackedAffineProjection(sb_key, dt));
+                }
+            }
+            for ([_][]const u8{ ".trellis", ".suh", ".svh" }) |suf| {
+                const stq_key = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ pref, proj, suf });
+                try t.expect(!isStackedAffineProjection(stq_key, .uint16));
+                try t.expect(!isStackedAffineProjection(stq_key, .float16));
+            }
+        }
+    }
+
+    const kept_keys = [_]struct { key: []const u8, dt: mlx.mlx_dtype }{
+        .{ .key = "model.layers.0.linear_attn.out_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.0.linear_attn.out_proj.scales", .dt = .bfloat16 },
+        .{ .key = "model.layers.3.self_attn.o_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.3.self_attn.o_proj.biases", .dt = .bfloat16 },
+        .{ .key = "model.layers.0.mlp.shared_expert.gate_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.0.mlp.shared_expert.up_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.0.mlp.gate_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.0.mlp.up_proj.weight", .dt = .uint32 },
+        .{ .key = "model.layers.0.mlp.switch_mlp.gate_proj.weight", .dt = .uint32 },
+        .{ .key = "language_model.lm_head.weight", .dt = .uint32 },
+    };
+    for (kept_keys) |item| {
+        try t.expect(!isStackedAffineProjection(item.key, item.dt));
+    }
 }
 
 test "WeightArena.allocateRegionsUnpinned skips mlock, tracks spans/owned_bytes, and restores baseline on release" {
