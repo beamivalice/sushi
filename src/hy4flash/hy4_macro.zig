@@ -67,15 +67,15 @@ pub const Footprint = struct {
 /// - `fixed`: one spare `[W, hc_mult, dim] f32` ping-pong stream ring (`64 KiB/tok` for H=4096, `48 KiB/tok` for H=3072)
 /// - `per_chunk`: stream `[W, hc_mult, dim] f32` + FFN input `x [W, dim] f32` + `post [W, hc_mult] f32` +
 ///   router `picks [W, top_k] u32` + `weights [W, top_k] f32` + optional disk Engram prefetch UMA staging
-pub fn bufferFootprintWithEngram(base_step: usize, dim: u64, hc_mult: u64, top_k: u64, engram_mods: u64, engram_cols: u64, engram_head_dim: u64) Footprint {
+pub fn bufferFootprintWithEngram(base_step: usize, dim: u64, hc_mult: u64, top_k: u64, engram_mods: u64, engram_cols: u64, engram_row_bytes: u64) Footprint {
     const step: u64 = @intCast(base_step);
     const stream = macro_prefill.poolBytes(step *| hc_mult *| dim *| 4);
     const x_buf = macro_prefill.poolBytes(step *| dim *| 4);
     const post_buf = macro_prefill.poolBytes(step *| hc_mult *| 4);
     const picks_buf = macro_prefill.poolBytes(step *| top_k *| 4);
     const weights_buf = macro_prefill.poolBytes(step *| top_k *| 4);
-    // Disk Engram prefetch holds int8 row payloads + f16 scales + u32 hash ids per module/col on UMA.
-    const engram_staging = step *| engram_mods *| engram_cols *| (engram_head_dim +| 8);
+    // Disk Engram prefetch holds row payload bytes (including inline scale) + u32 hash ids per module/col on UMA.
+    const engram_staging = step *| engram_mods *| engram_cols *| (engram_row_bytes +| 8);
     return .{
         .fixed = stream,
         .per_chunk = stream +| x_buf +| post_buf +| picks_buf +| weights_buf +| engram_staging,
@@ -94,9 +94,9 @@ pub fn bufferFootprintWave(
     top_k: u64,
     engram_mods: u64,
     engram_cols: u64,
-    engram_head_dim: u64,
+    engram_row_bytes: u64,
 ) Footprint {
-    const base = bufferFootprintWithEngram(base_step, dim, hc_mult, top_k, engram_mods, engram_cols, engram_head_dim);
+    const base = bufferFootprintWithEngram(base_step, dim, hc_mult, top_k, engram_mods, engram_cols, engram_row_bytes);
     const step: u64 = @intCast(base_step);
     const acc_buf = macro_prefill.poolBytes(step *| moe_inter *| 4);
     const lat_buf = macro_prefill.poolBytes(step *| moe_inter *| lat_elem_bytes);
@@ -310,17 +310,19 @@ pub fn chunkMaxFor(xfm: *const Trunk, ctx: *const ForwardCtx, base_step: usize) 
     if (cap_k < 2) return base_step;
     const c = &m.config;
     var has_disk_engram = false;
-    for (m.engram_store) |*es| if (es.disk != null) {
+    var e_row_bytes: u64 = 0;
+    for (m.engram_store) |*es| if (es.disk) |d| {
         has_disk_engram = true;
-        break;
+        e_row_bytes = @max(e_row_bytes, @as(u64, d.w_row) +| @as(u64, d.sdim));
     };
+    if (e_row_bytes == 0) e_row_bytes = c.engram.rowBytes();
     const e_mods: u64 = if (has_disk_engram) if (m.hash) |h| h.n_layers else 0 else 0;
     const e_cols: u64 = if (has_disk_engram) if (m.hash) |h| h.cols() else 0 else 0;
     const fp = if (eng.geometry.union_within_cache) blk: {
         const lat_dt = uniformLatentDtype(m, eng) orelse return base_step;
         const lat_eb: u64 = if (lat_dt == .bfloat16) 2 else 4;
-        break :blk bufferFootprintWave(base_step, c.dim, c.hc_mult, c.moe_inter, lat_eb, c.top_k, e_mods, e_cols, c.engram.head_dim);
-    } else bufferFootprintWithEngram(base_step, c.dim, c.hc_mult, c.top_k, e_mods, e_cols, c.engram.head_dim);
+        break :blk bufferFootprintWave(base_step, c.dim, c.hc_mult, c.moe_inter, lat_eb, c.top_k, e_mods, e_cols, e_row_bytes);
+    } else bufferFootprintWithEngram(base_step, c.dim, c.hc_mult, c.top_k, e_mods, e_cols, e_row_bytes);
     const hr = macro_prefill.availHeadroom(&xfm.config, .{
         .live_host_bytes = m.liveEngramHostBytes(),
         .stamped_host_bytes = xfm.config.engram_host_bytes,
@@ -1239,10 +1241,10 @@ test "hy4 macro: bufferFootprint prices streams/wave rings via poolBytes and chu
     try testing.expectEqual(fp_rel.fixed + macro_prefill.poolBytes(4096 * 1536 * 4), fp_wave.fixed);
     try testing.expectEqual(fp_rel.per_chunk + macro_prefill.poolBytes(4096 * 1536 * 4) + macro_prefill.poolBytes(4096 * 1536 * 2), fp_wave.per_chunk);
 
-    // Disk Engram staging adds step * mods * cols * (head_dim + 8) per chunk.
-    const fp_eng = bufferFootprintWithEngram(4096, 3072, 4, 16, 4, 16, 96);
+    // Disk Engram staging adds step * mods * cols * (row_bytes + 8) per chunk.
+    const fp_eng = bufferFootprintWithEngram(4096, 3072, 4, 16, 4, 16, 98);
     try testing.expectEqual(fp_rel.fixed, fp_eng.fixed);
-    try testing.expectEqual(fp_rel.per_chunk + 4096 * 4 * 16 * (96 + 8), fp_eng.per_chunk);
+    try testing.expectEqual(fp_rel.per_chunk + 4096 * 4 * 16 * (98 + 8), fp_eng.per_chunk);
 
     // chunksWithin narrows cleanly as headroom tightens and preserves MAX_CHUNKS when ceiling == 0.
     const ceil = 64 * 1024 * mib;

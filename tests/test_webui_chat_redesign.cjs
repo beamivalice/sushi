@@ -771,6 +771,11 @@ function main() {
 
       const norm = sCtx.normalizeMarkdownNewlines('See ``a\\n\\nb`` and ``use ```js\\n\\nfoo``\\n\\n- item');
       assert.equal(norm, 'See ``a\\n\\nb`` and ``use ```js\\n\\nfoo``\n\n- item', 'V1-08: normalizeMarkdownNewlines preserves exact-N multi-backtick spans');
+
+      const sentinel = sCtx.normalizeMarkdownNewlines('`code` \\uE0020\\uE003\\n\\n- item'.replace('\\uE002', '\uE002').replace('\\uE003', '\uE003'));
+      assert.equal(sentinel, '`code` 0\n\n- item', 'normalizeMarkdownNewlines strips literal PUA sentinels instead of injecting masked spans or undefined');
+      const sentinelOob = sCtx.normalizeMarkdownNewlines('`code` \uE0029\uE003\\n\\n- item');
+      assert.equal(sentinelOob, '`code` 9\n\n- item', 'normalizeMarkdownNewlines strips out-of-range PUA sentinels without emitting undefined');
     }
 
     // V1-26: stray [ must not hijack subsequent markdown link; http(s) scheme check is case-insensitive

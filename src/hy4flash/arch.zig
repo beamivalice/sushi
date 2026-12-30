@@ -425,6 +425,20 @@ pub fn followerReserveTarget(has_plans: bool, current_pos: usize, current_reach:
     return 0;
 }
 
+fn followerGetOrCreateReq(gpa: std.mem.Allocator, cfg: *const Config, st: *State, rid: u64) !*State.FollowerReq {
+    const hy4_model = @import("hy4_model.zig");
+    const gop = try st.follower_reqs.getOrPut(gpa, rid);
+    if (!gop.found_existing) {
+        errdefer _ = st.follower_reqs.remove(rid);
+        const r = try gpa.create(hy4_model.Request);
+        errdefer gpa.destroy(r);
+        r.* = try hy4_model.Request.init(gpa, 0);
+        r.kv = @import("../billing/policy.zig").configuredKvQuantFor(cfg);
+        gop.value_ptr.* = .{ .req = r };
+    }
+    return gop.value_ptr;
+}
+
 fn hy4FollowerOps() hy4_tp.RuntimeOps {
     const hy4_model = @import("hy4_model.zig");
     const hy4_plan = @import("hy4_plan.zig");
@@ -436,15 +450,7 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
             return @ptrCast(@alignCast(raw));
         }
         fn getOrCreateReq(xfm: Model, st: *State, rid: u64) !*State.FollowerReq {
-            const gop = try st.follower_reqs.getOrPut(xfm.allocator, rid);
-            if (!gop.found_existing) {
-                const r = try xfm.allocator.create(hy4_model.Request);
-                errdefer xfm.allocator.destroy(r);
-                r.* = try hy4_model.Request.init(xfm.allocator, 0);
-                r.kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
-                gop.value_ptr.* = .{ .req = r };
-            }
-            return gop.value_ptr;
+            return followerGetOrCreateReq(xfm.allocator, &xfm.config, st, rid);
         }
         fn logFollowerErr(comptime where: []const u8, err: anyerror) anyerror {
             @import("../log.zig").err("[hy4-follower] {s} failed: {s}\n", .{ where, @errorName(err) });
@@ -2305,4 +2311,19 @@ test "hy4 engram ahead: adoption, prefix/mismatch/cancel drop, multi-span chunk_
     try testing.expect(m.engram_ahead != null);
     m.dropSeat(1);
     try testing.expect(m.engram_ahead == null);
+}
+
+test "hy4 follower: getOrCreateReq removes map entry on request allocation failure" {
+    const testing = std.testing;
+    var cfg: Config = .{};
+    var st: State = .{};
+    defer {
+        st.clearFollowerReqs(testing.allocator);
+        st.follower_reqs.deinit(testing.allocator);
+    }
+
+    // Fail the second allocation (`gpa.create(Request)` after `getOrPut` succeeds).
+    var fail = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    try @import("../test_expect.zig").expectError(error.OutOfMemory, followerGetOrCreateReq(fail.allocator(), &cfg, &st, 42));
+    try testing.expectEqual(@as(usize, 0), st.follower_reqs.count());
 }

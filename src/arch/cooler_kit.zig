@@ -1553,8 +1553,8 @@ pub fn CoolerSched(comptime Spec: type) type {
             return Spec.defaultJoinedCap();
         }
 
-        pub fn slotMaxDrafts(gen: *const Generator, block_drafts: usize, cap: usize, n: usize) usize {
-            return group_sched.slotMaxDrafts(gen, block_drafts, @intCast(Spec.verify_rows_max), cap, n);
+        pub fn slotMaxDrafts(gen: *const Generator, block_drafts: usize, cap: usize, n: usize, cost: *const group_policy.GroupCost) usize {
+            return group_sched.slotMaxDraftsForGroup(gen, block_drafts, @intCast(Spec.verify_rows_max), cap, n, cost);
         }
 
         pub fn groupDraftPlanWidth(block_drafts: usize, cap: usize, nd: usize, max_needed_d: usize) usize {
@@ -1846,7 +1846,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                     if (!want) continue;
                     const gen = slot.decodeState() orelse return NoGeneratorErr;
                     const room = Spec.slotRoom(req);
-                    const limit = group_sched.slotMaxDrafts(gen, depth, @min(room, verify_max), cap, n);
+                    const limit = group_sched.slotMaxDraftsForGroup(gen, depth, @min(room, verify_max), cap, n, &gs.cost);
                     if (limit == 0) continue;
                     var min_d: usize = 1;
                     switch (gen.drafter_diag) {
@@ -2054,7 +2054,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 for (batch, 0..) |slot, i| {
                     if (!wants_draft[i]) continue;
                     const gen = slot.decodeState().?;
-                    const max_d = slotMaxDrafts(gen, block_drafts, cap, n);
+                    const max_d = slotMaxDrafts(gen, block_drafts, cap, n, &gs.cost);
                     if (max_d == 0) continue;
                     if (arm) |a| {
                         if (try tryCopy(allocator, gen, a, max_d, cap, n, copy_only, scope)) {
@@ -2703,4 +2703,45 @@ test "cooler runPrefillWithParallelReserve wakes followers before reserveFor and
         try t.expectEqual(std.math.maxInt(u32), st_big.seen_reserve_u32);
         try t.expectEqual(over_u32, st_big.seen_reserve_goal);
     }
+}
+
+test "CoolerSched slotMaxDrafts uses grouped ladder for resident B=7 drafters" {
+    const FakeSpec = struct {
+        pub const arch_tag = .qwen4_moe;
+        pub const Model = struct {};
+        pub const Request = struct {};
+        pub const state_mod = struct {
+            pub const State = struct {};
+        };
+        pub const drafter_mod = struct {};
+        pub const verify_rows_max: u32 = 8;
+        pub const max_concurrent_slots: usize = 8;
+    };
+    const Sched = CoolerSched(FakeSpec);
+    const Policy = @import("../drafter_rows.zig").Policy;
+    const cost_res = group_policy.GroupCost.forLoad(.{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+    }, true);
+    try std.testing.expect(!cost_res.allowShortDraftClamp(2));
+
+    var gen: Generator = undefined;
+    gen.max_tokens = 256;
+    gen.completion_tokens = 0;
+    gen.drafter_diag = .off;
+    gen.drafter_policy = Policy.initWithPriors(.{}, 7, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+
+    // Low acceptance holds at 5 instead of clamping down to 2 when short-draft clamp is disallowed.
+    for (0..4) |_| gen.drafter_policy.observeGroupDraftOutcome(0, false, cost_res.allowShortDraftClamp(2));
+    try std.testing.expectEqual(@as(usize, 5), Sched.slotMaxDrafts(&gen, 7, 64, 2, &cost_res));
+
+    // A single 5-accept fluke stays at 5; a second consecutive 5-accept widens to 7.
+    gen.drafter_policy.observeGroupDraftOutcome(5, false, cost_res.allowShortDraftClamp(2));
+    try std.testing.expectEqual(@as(usize, 5), Sched.slotMaxDrafts(&gen, 7, 64, 2, &cost_res));
+    gen.drafter_policy.observeGroupDraftOutcome(5, false, cost_res.allowShortDraftClamp(2));
+    try std.testing.expectEqual(@as(usize, 7), Sched.slotMaxDrafts(&gen, 7, 64, 2, &cost_res));
+
+    // Plain pruning drops the widened B=7 ladder back to 5 immediately.
+    gen.drafter_policy.observeGroupPlainPrune();
+    try std.testing.expectEqual(@as(usize, 5), Sched.slotMaxDrafts(&gen, 7, 64, 2, &cost_res));
 }

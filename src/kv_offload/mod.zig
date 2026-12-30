@@ -993,6 +993,7 @@ pub const Manager = struct {
 
     pub fn replaceSealedPageWithTail(self: *Manager, req_slot: u8, req_gen: u32, layer_ord: u8, pg: u32, slab: SlabId) Error!void {
         if (req_slot >= self.slots.len or layer_ord >= self.layers) return error.InvalidSlot;
+        if (pg >= self.st.max_pages) return error.InvalidArgument;
         const io_ = io();
         self.flush_mu.lockUncancelable(io_);
         defer self.flush_mu.unlock(io_);
@@ -2311,9 +2312,11 @@ test "kv_offload: replaceSealedPageWithTail validates slot/layer/gen, preserves 
     const repl = try m.allocTail(0, 0, std.math.maxInt(u32));
     pattern(m.pool.slabBytes(repl), 99, 0, 0);
 
-    // Validation: OOB slot, OOB layer, inactive slot 1, stale gen 1, closing slot 0 must all fail without mutating base_limit.
+    // Validation: OOB slot, OOB layer, OOB page, inactive slot 1, stale gen 1, closing slot 0 must all fail without mutating base_limit.
     try expectError(error.InvalidSlot, m.replaceSealedPageWithTail(9, 2, 0, 0, repl));
     try expectError(error.InvalidSlot, m.replaceSealedPageWithTail(0, 2, 9, 0, repl));
+    try expectError(error.InvalidArgument, m.replaceSealedPageWithTail(0, 2, 0, m.st.max_pages, repl));
+    try expectError(error.InvalidArgument, m.replaceSealedPageWithTail(0, 2, 0, m.st.max_pages + 7, repl));
     try expectError(error.SlotInactive, m.replaceSealedPageWithTail(1, 2, 0, 0, repl));
     try expectError(error.SlotInactive, m.replaceSealedPageWithTail(0, 1, 0, 0, repl));
     m.setSlotClosingForTest(0, true);

@@ -542,6 +542,28 @@ pub fn towerWarmEngineDry(self: *const Tower) !void {
     return towerWarmEngineImpl(self, true, true);
 }
 
+pub const WarmPatchShape = struct { n: u32, cells: u32 };
+
+pub fn warmPatchShape(i: usize, gemv_cells: u32, merge: u32) WarmPatchShape {
+    const cell = merge * merge;
+    if (i < gemv_cells) {
+        const cells: u32 = @intCast(i + 1);
+        return .{ .n = cells * cell, .cells = cells };
+    }
+    const raw_n = warm_patches[i - gemv_cells];
+    const cells = std.math.divCeil(u32, raw_n, cell) catch 1;
+    return .{ .n = cells * cell, .cells = cells };
+}
+
+pub fn selectWarmBlock(seen_bf16: *u6, seen_fast8: *u6, fast8_mask: u6) bool {
+    const new_f8 = fast8_mask & ~seen_fast8.*;
+    const new_bf = (~fast8_mask) & ~seen_bf16.*;
+    if (new_f8 == 0 and new_bf == 0) return false;
+    seen_fast8.* |= new_f8;
+    seen_bf16.* |= new_bf;
+    return true;
+}
+
 fn towerWarmEngineImpl(self: *const Tower, dry: bool, record_in_manifest: bool) !void {
     if (self.blocks.len == 0) return;
     const v = self.v;
@@ -555,28 +577,25 @@ fn towerWarmEngineImpl(self: *const Tower, dry: bool, record_in_manifest: bool) 
     defer making.end();
     var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     const made_before = api.engine.pipelinesMade().count;
-    var rep_blocks: [2]Block = undefined;
+    var rep_blocks: [12]Block = undefined;
     var rep_n: usize = 0;
-    var seen_bf16 = false;
-    var seen_fast8 = false;
+    var seen_bf16: u6 = 0;
+    var seen_fast8: u6 = 0;
     for (self.blocks) |b| {
-        const is_f8 = fast8_dense.isFast8(b.q.w);
-        if (is_f8 and !seen_fast8) {
-            seen_fast8 = true;
-            rep_blocks[rep_n] = b;
-            rep_n += 1;
-        } else if (!is_f8 and !seen_bf16) {
-            seen_bf16 = true;
+        var mask: u6 = 0;
+        inline for (.{ b.q, b.k, b.v, b.o, b.fc1, b.fc2 }, 0..) |p, slot| {
+            if (fast8_dense.isFast8(p.w)) mask |= @as(u6, 1) << slot;
+        }
+        if (selectWarmBlock(&seen_bf16, &seen_fast8, mask)) {
             rep_blocks[rep_n] = b;
             rep_n += 1;
         }
-        if (seen_bf16 and seen_fast8) break;
+        if (seen_bf16 == std.math.maxInt(u6) and seen_fast8 == std.math.maxInt(u6)) break;
     }
     var one = self.*;
     one.blocks = if (rep_n > 0) rep_blocks[0..rep_n] else self.blocks[0..1];
     const es = api.stream();
     const feat: usize = 3 * @as(usize, v.patch) * v.patch;
-    const cell = v.merge * v.merge;
     const gemv_cells: u32 = @intCast(fwd.joinedRowsMax());
     if (dry) {
         const plan = @import("../tensor/plan/plan_api.zig");
@@ -592,14 +611,13 @@ fn towerWarmEngineImpl(self: *const Tower, dry: bool, record_in_manifest: bool) 
             feat: usize,
         };
         for (0..gemv_cells + warm_patches.len) |i| {
-            const n: u32 = if (i < gemv_cells) @as(u32, @intCast(i + 1)) * cell else warm_patches[i - gemv_cells];
-            const cells = n / cell;
+            const shape = warmPatchShape(i, gemv_cells, v.merge);
             _ = try stage.run(PatchCtx{
                 .one = &one,
                 .es = es,
                 .v = v,
-                .n = n,
-                .cells = cells,
+                .n = shape.n,
+                .cells = shape.cells,
                 .feat = feat,
             }, struct {
                 fn run(c: PatchCtx) !void {
@@ -620,21 +638,20 @@ fn towerWarmEngineImpl(self: *const Tower, dry: bool, record_in_manifest: bool) 
         }.run);
     } else {
         for (0..gemv_cells + warm_patches.len) |i| {
-            const n: u32 = if (i < gemv_cells) @as(u32, @intCast(i + 1)) * cell else warm_patches[i - gemv_cells];
-            const cells = n / cell;
-            const zeros = try self.gpa.alloc(f32, n * feat);
+            const shape = warmPatchShape(i, gemv_cells, v.merge);
+            const zeros = try self.gpa.alloc(f32, shape.n * feat);
             defer self.gpa.free(zeros);
             @memset(zeros, 0);
             api.engine.room(&.{zeros.len * @sizeOf(f32)});
             const patches = blk: {
                 const scope = api.enter(es);
                 defer scope.end();
-                break :blk try api.newData(zeros.ptr, &.{ @intCast(n), @intCast(feat) }, .float32);
+                break :blk try api.newData(zeros.ptr, &.{ @intCast(shape.n), @intCast(feat) }, .float32);
             };
             defer api.free(patches);
             var o: Ops = .{ .s = es };
             defer o.deinit();
-            const rows = try towerForward(&one, &o, patches, cells * v.merge, v.merge, null);
+            const rows = try towerForward(&one, &o, patches, shape.cells * v.merge, v.merge, null);
             try api.eval(rows);
         }
         try towerWarmContextImpl(self, context_keys, false);

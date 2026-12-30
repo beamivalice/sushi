@@ -652,6 +652,7 @@ fn parseEngram(text: std.json.ObjectMap, c: Config) Error!Engram {
                 const prime: u64 = @intCast(p.integer);
                 e.primes[i][at] = prime;
                 e.rows[i] = std.math.add(u64, e.rows[i], prime) catch return refuse("engram_layer_head_vocab_sizes.{s} overflows u64", .{key});
+                if (e.rows[i] > std.math.maxInt(u32)) return refuse("engram_layer_head_vocab_sizes.{s} exceeds u32 row limit", .{key});
                 at += 1;
             }
         }

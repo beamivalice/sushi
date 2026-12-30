@@ -136,6 +136,7 @@ pub fn CatalogLoader(comptime Spec: type) type {
                     continue;
                 matched_shards += 1;
                 for (catalog.shardTensors(@intCast(si))) |*entry| {
+                    if (catalog.get(entry.name) != entry) continue;
                     const key = entry.name;
                     if (std.mem.startsWith(u8, key, pad_prefix)) continue;
                     const bucket = Spec.bucketOf(c, key) catch |err| {
@@ -411,4 +412,37 @@ test "CatalogLoader: catalogResidentSplit adds embedExtra identically to streame
         const cat_split = (try Loader.catalogResidentSplit(a, &cat, &config, true, false, false, false)).?;
         try testing.expectEqual(@as(u64, 100), cat_split.trunk);
     }
+}
+
+test "CatalogLoader: scanSplit deduplicates shadowed tensors across unindexed shards" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const Loader = CatalogLoader(FakeSpec);
+    const own: FakeOwn = .{ .mtp_layers = 1 };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const hdr =
+        "{\"trunk.a\":{\"dtype\":\"BF16\",\"shape\":[50],\"data_offsets\":[0,100]}," ++
+        "\"vis.a\":{\"dtype\":\"BF16\",\"shape\":[100],\"data_offsets\":[100,300]}," ++
+        "\"mtp.0.a\":{\"dtype\":\"U8\",\"shape\":[50],\"data_offsets\":[300,350]}}";
+    const payload_len: usize = 350;
+    const raw = try a.alloc(u8, 8 + hdr.len + payload_len);
+    defer a.free(raw);
+    std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+    @memcpy(raw[8..][0..hdr.len], hdr);
+    @memset(raw[8 + hdr.len ..], 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001.safetensors", .data = raw });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00002.safetensors", .data = raw });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var cat = try CheckpointCatalog.open(a, io, dir_path);
+    defer cat.deinit();
+
+    const split = try Loader.scanSplit(&cat, &own, true, true, true, false);
+    try testing.expectEqual(@as(u64, 100), split.split.trunk);
+    try testing.expectEqual(@as(u64, 200), split.split.vision);
+    try testing.expectEqual(@as(u64, 50), split.split.mtp);
 }

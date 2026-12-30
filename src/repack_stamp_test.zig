@@ -729,3 +729,48 @@ test "V2-29: stampedConfig replaces JSON-escaped pack_revision key instead of du
     try testing.expectEqual(@as(usize, 1), pr.get("unstamped").?.array.items.len);
     try testing.expectEqualStrings("x.safetensors", pr.get("unstamped").?.array.items[0].string);
 }
+
+test "repack stamp: partial rerun preserves existing unstamped entries and unions new ones" {
+    repack.skip_fsync_for_test = true;
+    defer repack.skip_fsync_for_test = false;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = try Tmp.make();
+    defer tmp.deinit();
+    try makePack(a, tmp.path);
+    try writeFile(tmp.path, "shared.bin", try shardBytes(a, null, 9, 8));
+    const target = try std.fmt.allocPrintSentinel(a, "{s}/shared.bin", .{tmp.path}, 0);
+    const link = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ tmp.path, linked_name }, 0);
+    try testing.expectEqual(@as(c_int, 0), symlink(target.ptr, link.ptr));
+    const linked_before = try readFile(a, tmp.path, "shared.bin");
+
+    // Initial partial stamp marks the symlink shard unstamped and stamps s1.
+    var r = try run(tmp.path, .{ .id = "2.0", .shards = &.{s1}, .unstamped = &.{linked_name} });
+    try testing.expectEqual(@as(usize, 1), r.stamped);
+
+    // Partial rerun on s2 without repeating --unstamped must succeed without clobbering linked_name.
+    r = try run(tmp.path, .{ .id = "2.0", .shards = &.{s2} });
+    try testing.expectEqual(@as(usize, 1), r.stamped);
+    {
+        const cfg = try std.json.parseFromSliceLeaky(std.json.Value, a, try readFile(a, tmp.path, "config.json"), .{});
+        const un = cfg.object.get("pack_revision").?.object.get("unstamped").?.array.items;
+        try testing.expectEqual(@as(usize, 1), un.len);
+        try testing.expectEqualStrings(linked_name, un[0].string);
+    }
+
+    // Rerun adding a duplicate of linked_name plus s3 preserves order and deduplicates.
+    r = try run(tmp.path, .{ .id = "2.0", .shards = &.{"*"}, .unstamped = &.{ linked_name, s3 } });
+    try testing.expectEqual(@as(usize, 0), r.stamped);
+    try testing.expectEqual(@as(usize, 2), r.skipped);
+    try testing.expect(null == try stampOf(a, try readFile(a, tmp.path, s3)));
+    try testing.expect(std.mem.eql(u8, linked_before, try readFile(a, tmp.path, "shared.bin")));
+    {
+        const cfg = try std.json.parseFromSliceLeaky(std.json.Value, a, try readFile(a, tmp.path, "config.json"), .{});
+        const un = cfg.object.get("pack_revision").?.object.get("unstamped").?.array.items;
+        try testing.expectEqual(@as(usize, 2), un.len);
+        try testing.expectEqualStrings(linked_name, un[0].string);
+        try testing.expectEqualStrings(s3, un[1].string);
+    }
+    try stamp.checkPack(testing.allocator, io(), tmp.path, "2.0", &.{}, &r);
+}

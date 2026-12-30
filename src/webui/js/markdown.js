@@ -55,6 +55,7 @@ function normalizeMarkdownNewlines(text) {
     !out.includes("\n") &&
     /\\r\\n|\\n(?:\\n|\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|```|>))/.test(out)
   ) {
+    out = out.replace(/[\uE002\uE003]/g, "");
     const parts = [];
     let masked = "";
     let i = 0;

@@ -183,7 +183,8 @@ fn collectPooledPrefixes(allocator: std.mem.Allocator, catalog: *const Checkpoin
         if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
             continue;
         matched_shards += 1;
-        for (catalog.shardTensors(@intCast(si))) |entry| {
+        for (catalog.shardTensors(@intCast(si))) |*entry| {
+            if (catalog.get(entry.name) != entry) continue;
             if (std.mem.endsWith(u8, entry.name, ".attn.compressor.wgate.weight")) {
                 const k = entry.name;
                 try pooled.appendSlice(allocator, k[0 .. k.len - "wgate.weight".len]);
@@ -363,6 +364,7 @@ pub fn streamedSplitFromCatalogWithParts(
     var banks: [3][bank_slots]u64 = .{ @splat(0), @splat(0), @splat(0) };
     for (catalog.shards, 0..) |_, si| {
         for (catalog.shardTensors(@intCast(si))) |*entry| {
+            if (catalog.get(entry.name) != entry) continue;
             const key = entry.name;
             const role = roleOf(key);
             const mine: Section = switch (role) {
@@ -1131,4 +1133,25 @@ test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors ou
     // Cooler trunk bill = permanent slab + widened head.weight (page-rounded) + engram.qk (f32 in pool).
     const want_trunk = permanent_slab + expert_io.pageRoundUp(8192 * 2) + 2048 * 2;
     try testing.expectEqual(want_trunk, try residentBytes(testing.io, testing.allocator, root));
+}
+
+test "dsv41 source: streamedSplitFromCatalogWithParts deduplicates shadowed tensors across shards" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const spec = [_]struct { []const u8, usize }{
+        .{ "embed.weight", 4096 },
+        .{ "mtp.0.attn.wq_a.weight", 7000 },
+        .{ "vision.patch_embed.proj.weight", 8192 },
+    };
+    try writeShard(tmp.dir, "model-00001.safetensors", &spec);
+    try writeShard(tmp.dir, "model-00002.safetensors", &spec);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+    var cat = try CheckpointCatalog.open(testing.allocator, testing.io, root);
+    defer cat.deinit();
+
+    const split = try streamedSplitFromCatalogWithParts(testing.allocator, &cat, true, true, true, true, null);
+    try testing.expectEqual(model_weights.WeightArena.plannedMappedBytes(&.{4096}), split.trunk);
+    try testing.expectEqual(expert_io.pageRoundUp(7000), split.mtp);
+    try testing.expectEqual(expert_io.pageRoundUp(8192), split.vision);
 }

@@ -640,17 +640,29 @@ pub fn rearmDeclinedTiers(
     }
     var busy = found.truncated;
     var armed = false;
+    var cleared_decline = false;
     for (found.items) |entry| {
         if (entry.refcount.load(.acquire) > 0) {
             busy = true;
             continue;
         }
-        if (!rearm_disk_tier(allocator, io, entry, attach, if (forced) "SSD-cache setting changed" else "free space returned")) continue;
+        if (!rearm_disk_tier(allocator, io, entry, attach, if (forced) "SSD-cache setting changed" else "free space returned")) {
+            registry.mutex.lockUncancelable(io);
+            const still_declined = isReadyDeclinedModel(entry);
+            registry.mutex.unlock(io);
+            if (!still_declined) cleared_decline = true;
+            continue;
+        }
         armed = true;
     }
     rearm.wait_ns = sched_policy.rearmWaitNs(busy);
     rearm.sw.reset();
-    if (!armed) return;
+    if (!armed) {
+        if (cleared_decline or (found.items.len == 0 and !busy and tiers_declined.load(.acquire) > 0)) {
+            publishDiskStats(io, registry, revise_target.residency.storage, tiers_declined);
+        }
+        return;
+    }
     reviseHotCacheBudgets(revise_target);
     // `reviseHotCacheBudgets` already publishes residency when a resolver is present.
     if (revise_target.prefix_cache_mem_resolver == null) publishHotCacheResidency(revise_target.residency);
@@ -1481,4 +1493,66 @@ test "flushLiveStates: preserves live_unflushed when dirty lazy RAM entry fails 
     try testing.expect(!hc.hasDirtyEntries());
     try testing.expect(!live_unflushed.load(.acquire));
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+}
+
+test "rearmDeclinedTiers republishes tiers_declined when decline clears without arming or when none remain" {
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+
+    var cfg: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .prefix_cache = .{ .disk_declined = true } };
+    const entry = try reg.registerStub("cleared", "/cleared", 1);
+    entry.state = .ready;
+    entry.config = &cfg;
+    defer {
+        entry.state = .unloaded;
+        entry.config = null;
+    }
+
+    const StubAttach = struct {};
+    const Hooks = struct {
+        fn clearWithoutArm(_: std.mem.Allocator, _: std.Io, m: *LoadedModel, _: StubAttach, _: []const u8) bool {
+            m.config.?.prefix_cache.setDiskDeclined(false);
+            return false;
+        }
+        fn syncParkedC(_: *LoadedModel) callconv(.c) void {}
+    };
+
+    var rearm: RearmState = .{
+        .forced = std.atomic.Value(bool).init(true),
+        .sw = io_util.Stopwatch.init(testing.io),
+        .wait_ns = sched_policy.REARM_PROBE_NS,
+    };
+    var declined = std.atomic.Value(u32).init(1);
+    var gen = std.atomic.Value(u64).init(0);
+    var digest_mu: std.Io.Mutex = .init;
+    var cached_sessions: [2]metrics_mod.Session = undefined;
+    var cached_count: usize = 0;
+
+    const target: BudgetReviseTarget = .{
+        .residency = .{
+            .io = testing.io,
+            .registry = reg,
+            .storage = .{},
+            .tiers_declined = &declined,
+            .metrics = null,
+            .digest_mu = &digest_mu,
+            .cached_sessions = &cached_sessions,
+            .cached_session_count = &cached_count,
+        },
+        .current_model = entry,
+        .prefix_cache_mem_resolver = null,
+        .budget_revise_gen = &gen,
+        .sync_parked = Hooks.syncParkedC,
+    };
+
+    // Case 1: rearm_disk_tier clears disk_declined and returns false -> tiers_declined must drop to 0.
+    rearmDeclinedTiers(StubAttach, testing.allocator, &rearm, &declined, .{}, target, Hooks.clearWithoutArm);
+    try testing.expect(!cfg.prefix_cache.diskDeclined());
+    try testing.expectEqual(@as(u32, 0), declined.load(.acquire));
+
+    // Case 2: stale tiers_declined > 0 when no declined ready models remain -> tiers_declined must drop to 0.
+    declined.store(2, .release);
+    rearm.forced.store(true, .release);
+    rearmDeclinedTiers(StubAttach, testing.allocator, &rearm, &declined, .{}, target, Hooks.clearWithoutArm);
+    try testing.expectEqual(@as(u32, 0), declined.load(.acquire));
 }
