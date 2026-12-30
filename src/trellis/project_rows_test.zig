@@ -889,8 +889,8 @@ pub fn testCase07() !void {
         const profile = device.withProfile(device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
         defer profile.end();
         try std.testing.expectEqual(@as(usize, 2), try dynTemplates(8192, 5120, 1, 80, exact, .{ .kph = 1, .nsplit = 8 }));
-        // Class.d (`ultra_all`) uses kph=1, nsplit=8 across all rates on 8192 -> 5120 to avoid the 160-TG cliff.
-        try std.testing.expectEqual(@as(usize, 2), try dynTemplates(8192, 5120, 1, 64, exact, .{ .kph = 1, .nsplit = 8 }));
+        // Class.d uses ultra_all (4, 8) on K4/K6 and ultra_k5 (1, 8) on K5 for 8192 -> 5120 (320 TGs).
+        try std.testing.expectEqual(@as(usize, 2), try dynTemplates(8192, 5120, 1, 64, exact, .{ .kph = 4, .nsplit = 8 }));
     }
     {
         const profile = device.withProfile(device.Profile.from("g17s", .{ .major = 26, .minor = 2 }, false));
@@ -948,13 +948,24 @@ pub fn testCase10() !void {
         const ultra = device.withProfile(device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
         defer ultra.end();
         const ultra_cases = [_]struct { in: c_int, out: c_int, kph: c_int, nsplit: c_int }{
-            .{ .in = 16384, .out = 3072, .kph = 4, .nsplit = 8 },
-            .{ .in = 8192, .out = 3072, .kph = 4, .nsplit = 8 },
+            .{ .in = 16384, .out = 3072, .kph = 4, .nsplit = 16 },
+            .{ .in = 8192, .out = 3072, .kph = 4, .nsplit = 16 },
             .{ .in = 1024, .out = 16384, .kph = 4, .nsplit = 1 },
-            .{ .in = 3072, .out = 16384, .kph = 4, .nsplit = 2 },
+            .{ .in = 3072, .out = 16384, .kph = 2, .nsplit = 3 },
             .{ .in = 3072, .out = 8192, .kph = 4, .nsplit = 2 },
             .{ .in = 3072, .out = 13824, .kph = 4, .nsplit = 2 },
             .{ .in = 13824, .out = 3072, .kph = 4, .nsplit = 9 },
+            .{ .in = 3072, .out = 1536, .kph = 2, .nsplit = 12 },
+            .{ .in = 1536, .out = 3072, .kph = 2, .nsplit = 6 },
+            .{ .in = 3072, .out = 1024, .kph = 4, .nsplit = 6 },
+            .{ .in = 1024, .out = 8192, .kph = 4, .nsplit = 2 },
+            .{ .in = 5120, .out = 2304, .kph = 4, .nsplit = 8 },
+            .{ .in = 5120, .out = 1024, .kph = 4, .nsplit = 10 },
+            .{ .in = 1280, .out = 4096, .kph = 4, .nsplit = 5 },
+            .{ .in = 512, .out = 128, .kph = 4, .nsplit = 4 },
+            .{ .in = 15360, .out = 5120, .kph = 4, .nsplit = 10 },
+            .{ .in = 2304, .out = 5120, .kph = 4, .nsplit = 6 },
+            .{ .in = 5120, .out = 4608, .kph = 4, .nsplit = 10 },
             .{ .in = 3072, .out = 120832, .kph = 1, .nsplit = 1 },
         };
         for (ultra_cases) |c| {
@@ -2369,7 +2380,8 @@ pub fn testCase20() !void {
         var row0_ref: [1792]u16 = undefined;
         for ([_]c_int{ 1, 2, 9 }) |rows| {
             const gp1 = rowsGeometry(5120, 1792, rows, 1, 64, .{ .exact = true, .wide = true });
-            try t.expect(gp1.nax and gp1.kph == 4 and gp1.nsplit == 5);
+            const want_nsplit: c_int = if (device.current().class == .d) 10 else 5;
+            try t.expect(gp1.nax and gp1.kph == 4 and gp1.nsplit == want_nsplit);
             const x16 = try host_side.made(mlx.mlx_array_new_data(rig_p1.xh.ptr, &.{ rows, 5120 }, 2, .float16));
             defer _ = mlx.mlx_array_free(x16);
             var xbf = mlx.mlx_array_new();

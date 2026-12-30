@@ -177,11 +177,20 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
         .{ .in_dim = 4096, .out_dim = 1024, .groups = 4, .n = 80 },
         .{ .in_dim = 4096, .out_dim = 1024, .groups = 2, .n = 80 },
         .{ .in_dim = 256, .out_dim = 256, .groups = 4, .n = 64 },
+        // DS4.1 NAX_TUNED ultra_all K4/K6 schedules (`5120->1792`, `1280->32768`, `8192->5120`).
+        .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .n = 64 },
+        .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .n = 64 },
+        .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .n = 64 },
+        .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .n = 96 },
     };
-    var shape_buf: [pol.NAX_TUNED.len + pol.NAX_ULTRA_K5.len + pol.NAX_ULTRA_K6.len + pol.NAX_ULTRA_K6_WIDE.len + pol.SIMD_TUNED.len + pol.SIMD_SCALAR_TUNED.len + extra_shapes.len]Shape = undefined;
+    var shape_buf: [pol.NAX_TUNED.len + pol.NAX_ULTRA_K4.len + pol.NAX_ULTRA_K5.len + pol.NAX_ULTRA_K6.len + pol.NAX_ULTRA_K6_WIDE.len + pol.SIMD_TUNED.len + pol.SIMD_SCALAR_TUNED.len + extra_shapes.len]Shape = undefined;
     var n_shapes: usize = 0;
     for (pol.NAX_TUNED) |t| {
         shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 80 };
+        n_shapes += 1;
+    }
+    for (pol.NAX_ULTRA_K4) |t| {
+        shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 64 };
         n_shapes += 1;
     }
     for (pol.NAX_ULTRA_K5) |t| {
