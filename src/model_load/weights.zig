@@ -348,8 +348,8 @@ pub fn warmExpertStreamCache(io: std.Io, xfm: *Trunk) !void {
     const layers = expert_plan.moeLayerCount(engine.geometry);
     const ranked = engine.warm_usage != null;
     const slots = expert_plan.warmedSlots(engine.plan.slots_per_layer, ranked);
-    const bytes = if (ranked) engine.plan.cache_bytes else @as(u64, slots) * layers * engine.plan.expert_bytes;
-    log.info("[expert-stream] cache warm: preloading {d:.3} GB ({s})\n", .{ @as(f64, @floatFromInt(bytes)) / 1e9, if (ranked) "every pool, most used experts first" else "80% of cache slots, lowest expert IDs" });
+    const bytes = @as(u64, slots) * layers * engine.plan.expert_bytes;
+    log.info("[expert-stream] cache warm: preloading {d:.3} GB ({s})\n", .{ @as(f64, @floatFromInt(bytes)) / 1e9, if (ranked) "80% of cache slots, most used experts first" else "80% of cache slots, lowest expert IDs" });
     const start = std.Io.Timestamp.now(io, .awake);
     const cache_t0 = load_clock.now();
     try engine.warmCache();

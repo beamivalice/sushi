@@ -42,7 +42,8 @@ pub fn warmSlotCount(slots_per_layer: u16) u16 {
 }
 
 pub fn warmedSlots(slots_per_layer: u16, ranked: bool) u16 {
-    return if (ranked) slots_per_layer else warmSlotCount(slots_per_layer);
+    _ = ranked;
+    return warmSlotCount(slots_per_layer);
 }
 
 pub fn mxfp4ExpertBytes(hidden: u32, intermediate: u32) !u64 {

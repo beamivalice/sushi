@@ -67,9 +67,10 @@ pub fn warmSlotCount(slots_per_layer: u16) u16 {
     return @intCast((@as(u32, slots_per_layer) * 4) / 5);
 }
 
-/// The slots per layer the load's warm fills: a usage-ranked warm fills every pool to its slots, the lowest-id one 80%.
+/// The slots per layer the load's warm fills: 80% of the cache whether ranked by usage or by lowest id.
 pub fn warmedSlots(slots_per_layer: u16, ranked: bool) u16 {
-    return if (ranked) slots_per_layer else warmSlotCount(slots_per_layer);
+    _ = ranked;
+    return warmSlotCount(slots_per_layer);
 }
 
 /// Native MXFP4 bytes per expert: two U32-packed gate/up weights, one U32
@@ -381,10 +382,16 @@ pub fn readCacheProfile(allocator: std.mem.Allocator, model_dir: []const u8, lay
     return parseCacheProfile(allocator, raw, layers, experts);
 }
 
-/// The experts a rate-grouped layer preloads: each pool's most used experts, as many as it has slots, least used first so
-/// the most used end up most recent in the pool's LRU.
-pub fn rankedWarm(allocator: std.mem.Allocator, out: *std.ArrayList(u16), groups: quant.LayerGroups, slots: []const u32, counts: []const u64, drop: ?*const expert_usage.Drop, layer: u16) !void {
+/// The experts a rate-grouped layer preloads: each pool's most used experts up to its slots and `target` total, least used
+/// first so the most used end up most recent in the pool's LRU. `target >= all slots` keeps every pool's top experts.
+pub fn rankedWarm(allocator: std.mem.Allocator, out: *std.ArrayList(u16), groups: quant.LayerGroups, slots: []const u32, counts: []const u64, drop: ?*const expert_usage.Drop, layer: u16, target: usize) !void {
+    if (target == 0) return;
+    const Cand = struct { count: u64, expert: u16, group: u8 };
+    var picked: std.ArrayList(Cand) = .empty;
+    defer picked.deinit(allocator);
+    var total_slots: usize = 0;
     for (0..groups.count) |g| {
+        total_slots +|= @intCast(slots[g]);
         const lo: u16 = @intCast(groups.base[g]);
         const order = try expert_usage.rank(allocator, counts[lo .. lo + groups.experts[g]]);
         defer allocator.free(order);
@@ -396,10 +403,30 @@ pub fn rankedWarm(allocator: std.mem.Allocator, out: *std.ArrayList(u16), groups
             kept += 1;
         }
         for (order[from..]) |o| {
-            if (drop) |d| if (d.isDropped(layer, lo + o)) continue;
-            try out.append(allocator, lo + o);
+            const expert = lo + o;
+            if (drop) |d| if (d.isDropped(layer, expert)) continue;
+            try picked.append(allocator, .{ .count = counts[expert], .expert = expert, .group = @intCast(g) });
         }
     }
+    const keep = if (target >= total_slots) picked.items.len else @min(target, picked.items.len);
+    if (keep < picked.items.len) {
+        std.mem.sort(Cand, picked.items, {}, struct {
+            fn less(_: void, a: Cand, b: Cand) bool {
+                if (a.count != b.count) return a.count > b.count;
+                if (a.expert != b.expert) return a.expert > b.expert;
+                return a.group < b.group;
+            }
+        }.less);
+        picked.shrinkRetainingCapacity(keep);
+    }
+    std.mem.sort(Cand, picked.items, {}, struct {
+        fn less(_: void, a: Cand, b: Cand) bool {
+            if (a.group != b.group) return a.group < b.group;
+            if (a.count != b.count) return a.count < b.count;
+            return a.expert < b.expert;
+        }
+    }.less);
+    for (picked.items) |c| try out.append(allocator, c.expert);
 }
 
 /// The experts an unranked rate-grouped layer preloads: lowest kept expert IDs per pool, capped at each pool's
@@ -981,7 +1008,7 @@ test "expert stream prefill peak bill covers a 501 expert union and k127 cache l
 
 test "the warm line reports the slots it filled: all of them ranked by usage, 80 percent by lowest id" {
     const t = std.testing;
-    try t.expectEqual(@as(u16, 262), warmedSlots(262, true));
+    try t.expectEqual(@as(u16, 209), warmedSlots(262, true));
     try t.expectEqual(@as(u16, 209), warmedSlots(262, false));
     try t.expectEqual(@as(u16, 0), warmedSlots(0, true));
 }
@@ -1165,8 +1192,16 @@ test "the warm set of a rate-grouped layer is each pool's most used experts, lea
     const counts = [_]u64{ 5, 9, 1, 0, 7, 7, 2, 8 };
     var out: std.ArrayList(u16) = .empty;
     defer out.deinit(t.allocator);
-    try rankedWarm(t.allocator, &out, groups, &slots, &counts, null, 0);
+    try rankedWarm(t.allocator, &out, groups, &slots, &counts, null, 0, 8);
     try t.expectEqualSlices(u16, &.{ 0, 1, 4, 5, 7 }, out.items);
+
+    // A target below the pool slots keeps the highest-usage experts across pools.
+    out.clearRetainingCapacity();
+    try rankedWarm(t.allocator, &out, groups, &slots, &counts, null, 0, 3);
+    try t.expectEqualSlices(u16, &.{ 1, 5, 7 }, out.items);
+    out.clearRetainingCapacity();
+    try rankedWarm(t.allocator, &out, groups, &slots, &counts, null, 0, 0);
+    try t.expectEqual(@as(usize, 0), out.items.len);
 }
 
 test "unrankedGroupedWarm caps each rate group at its pool slots and skips dropped experts" {
