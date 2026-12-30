@@ -246,6 +246,8 @@ pub fn PrefixTraits(comptime StateT: type, comptime CacheStateT: type) type {
         ram_backing: ?*const fn (*TrunkOpaque) RamBacking = null,
         parked_seat_bytes: ?*const fn (*TrunkOpaque, usize) ?u64 = null,
         capture_checkpoint: ?*const fn (std.mem.Allocator, *TrunkOpaque, *const ForwardCtx, usize, bool) err_name.Result(?trunk_types.SSMCheckpoint) = null,
+        /// Lends missing rows of a lean or seat-backed point for a single sibling lookup.
+        borrow_checkpoint: ?*const fn (std.mem.Allocator, *TrunkOpaque, *const ForwardCtx, *const trunk_types.SSMCheckpoint) err_name.Result(?trunk_types.SSMCheckpoint) = null,
         row_caps: ?*const fn (*TrunkOpaque, *const ForwardCtx, *@FieldType(trunk_types.Room, "rows")) err_name.Result(void) = null,
         bind_rows: ?*const fn (*TrunkOpaque, *const ForwardCtx, usize) err_name.Result(void) = null,
         checkpoint_max: ?*const fn (u32) u32 = null,

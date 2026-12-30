@@ -150,6 +150,7 @@ fn slotPrefixView(slot: *Slot) prefix_ops.PrefixSlot {
         .ring_cps = &slot.ring_cps,
         .prefill_progress = &slot.prefill_progress,
         .facts = slot.facts,
+        .share_prefill = if (slot.prefillDriver()) |sp| sp.sharedPrefix() else false,
         .vision_key = slot.vision_key,
         .cache_key = slot.cache_key,
         .no_store_prefix_cache = slot.no_store_prefix_cache,

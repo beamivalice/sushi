@@ -668,7 +668,7 @@ pub fn writeThrough(
         defer scope.end();
         prefix.dropLentRows(cp);
     };
-    const flush_bound: u64 = if (hc.ram_enabled) 1 else std.math.maxInt(u64);
+    const flush_bound: u64 = if (hc.ram_enabled and !slot.share_prefill) 1 else std.math.maxInt(u64);
     hc.writeThroughHybridWithChain(
         slot.cache.entries,
         slot.cache.config,

@@ -603,6 +603,56 @@ fn resolveCapVerdictsLocked(
     }
 }
 
+/// A follower must still forward its last token. Short prompts already share a packed forward.
+pub fn sharedPrefill(lead: *const Slot, follower: *const Slot) usize {
+    if (lead.model != follower.model or lead.no_store_prefix_cache or lead.skipPrefixCache() or follower.skipPrefixCache()) return 0;
+    if (lead.cancelled.load(.acquire) or follower.cancelled.load(.acquire)) return 0;
+    const cap = @min(lead.full_prompt.len, follower.full_prompt.len) -| 1;
+    if (cap < sched_policy.BURST_PREFILL_TOKENS) return 0;
+    const hc = if (lead.model.prefix_cache) |*h| h else return 0;
+    const has_disk = if (hc.disk) |*d| d.writer != null else false;
+    if (!hc.ram_enabled and !hc.seats_ram_enabled and !has_disk) return 0;
+    if (lead.model.ssm_checkpoint_stride == 0) return 0;
+    if (lead.model.config) |cfg| {
+        if (cfg.loop.active and cfg.loop.cd_omega > 0.0 and !lead.enable_thinking) return 0;
+        // A RAM-only KVCache follower with deferred media skips `prefillSource` to avoid pinning the producer across `.encode`.
+        if (!has_disk and follower.deferred_media != null and !@import("arch/prefix.zig").ownsState(cfg)) return 0;
+        // Offloaded rows require a sidecar staged with the checkpoint, never a loan of RAM views.
+        if (cfg.kv_offload_active and !(has_disk and hc.ssd_first and lead.facts.always_write_through)) return 0;
+    }
+    if (!std.meta.eql(lead.cache.config, follower.cache.config) or lead.enable_thinking != follower.enable_thinking) return 0;
+    if (arch_handle.requestAblated(&lead.request) or arch_handle.requestAblated(&follower.request)) return 0;
+    const media = prefix_cache_mod.mediaShareLimit(lead.vision_key, lead.media_start, follower.vision_key, follower.media_start, follower.media_chain) orelse return 0;
+    const n = @import("prefix_policy.zig").commonPrefixLen(lead.full_prompt, follower.full_prompt, @min(cap, media));
+    return if (n >= sched_policy.BURST_PREFILL_TOKENS) n else 0;
+}
+
+fn awaitPrefill(sch: *Scheduler, earlier: []const *Slot, s: *Slot) bool {
+    if (s.full_prompt.len <= sched_policy.BURST_PREFILL_TOKENS or s.skipPrefixCache() or s.model.prefix_cache == null) return false;
+    var ready: usize = 0;
+    var pending: usize = 0;
+    for (sch.prefilling.items) |lead| {
+        const n = sharedPrefill(lead, s);
+        if (n <= ready) continue;
+        if (lead.prefillDriver()) |sp| {
+            if (sp.activeJobConst()) |job| {
+                if (!job.want_ssm_cp) continue;
+                // A serial producer cannot lend an interior point until it yields at prompt end.
+                if (sp.isPrefixDone() or (scheduler_state.prefillInterleaveEnabled() and job.ssm_cp_offset + job.pos >= job.shareTarget(n))) {
+                    ready = n;
+                    continue;
+                }
+            } else if (sp.hot_matched >= n) {
+                ready = n;
+                continue;
+            }
+        }
+        pending = @max(pending, n);
+    }
+    for (earlier) |lead| if (sharedPrefill(lead, s) > ready) return true;
+    return pending > ready;
+}
+
 /// `queue_mu` held: this tick's admits and refusals from `sch.pending`, under each model's `max_concurrent` and
 /// `max_kv_tokens`. A candidate held only by retained entries first evicts them oldest-first (never one a live slot
 /// holds or has checked out) and is asked again; one over the cap alone is refused with the number it needs. Fills
@@ -631,6 +681,8 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
         switch (verdicts[i]) {
             .admit => {
                 if (std.mem.indexOfScalar(usize, memory_admitted_idx[0..n_memory], i) == null) continue;
+                // Defer execution, not FIFO capacity: later requests may only use spare slots and bytes.
+                if (awaitPrefill(sch, to_prefill[0..tick.admits], s)) continue;
                 if (tick.admits < to_prefill.len) {
                     to_prefill[tick.admits] = s;
                     tick.admits += 1;
@@ -1721,6 +1773,154 @@ fn kvCapModel(cfg: *ModelConfig, model: *model_registry_mod.LoadedModel) *@impor
     model.mtp = null;
     model.prefix_cache = @import("prefix_cache_client.zig").HotPrefixCache.initWithMem(testing.allocator, @import("prefix_cache_client.zig").unlimited_entries, 0);
     return &model.prefix_cache.?;
+}
+
+test "shared prefill: wait only for a compatible producer, including one admitted in this tick" {
+    const a = testing.allocator;
+    var cfg: ModelConfig = .{ .num_hidden_layers = 0 };
+    var model: LoadedModel = undefined;
+    const hc = kvCapModel(&cfg, &model);
+    defer hc.deinit();
+    model.ssm_checkpoint_stride = 4096;
+    var sch = submitTestScheduler(a, 4);
+    defer sch.pending.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.decoding.deinit(a);
+    var ids: [9242]u32 = @splat(1);
+    var fork = ids;
+    fork[8300] = 2;
+    var lead = kvCapSlot(&model, &ids, 16, 0);
+    var copy = kvCapSlot(&model, &ids, 32, 0);
+    var branch = kvCapSlot(&model, &fork, 16, 0);
+    var planned: [4]*Slot = undefined;
+    var refused: [4]*Slot = undefined;
+    var bypass = kvCapSlot(&model, ids[0..8], 4, 0);
+    bypass.setSkipPrefixCache(true);
+    cfg.max_concurrent = 2;
+    try sch.pending.appendSlice(a, &.{ &lead, &copy, &bypass });
+    try testing.expectEqual(@as(usize, 1), admitWithinCaps(&sch, &planned, &refused).admits);
+    try testing.expectEqual(&lead, planned[0]);
+    try sch.prefilling.append(a, sch.pending.orderedRemove(0));
+    try testing.expectEqual(@as(usize, 0), admitWithinCaps(&sch, &planned, &refused).admits);
+    cfg.max_concurrent = 3;
+    try testing.expectEqual(@as(usize, 1), admitWithinCaps(&sch, &planned, &refused).admits);
+    try testing.expectEqual(&bypass, planned[0]);
+    cfg.max_concurrent = 0;
+    sch.pending.items[1] = &branch;
+    try testing.expectEqual(@as(usize, 0), admitWithinCaps(&sch, &planned, &refused).admits);
+    lead.cancelled.store(true, .release);
+    try testing.expectEqual(@as(usize, 1), admitWithinCaps(&sch, &planned, &refused).admits);
+    try testing.expectEqual(&copy, planned[0]);
+    lead.cancelled.store(false, .release);
+    lead.no_store_prefix_cache = true;
+    copy.setSkipPrefixCache(true);
+    try testing.expectEqual(@as(usize, 2), admitWithinCaps(&sch, &planned, &refused).admits);
+    lead.no_store_prefix_cache = false;
+    lead.vision_key = 1;
+    lead.media_start = 8;
+    try testing.expectEqual(@as(usize, 2), admitWithinCaps(&sch, &planned, &refused).admits);
+    lead.vision_key = 0;
+    lead.media_start = null;
+    copy.setSkipPrefixCache(false);
+    cfg.kv_offload_active = true;
+    try testing.expectEqual(@as(usize, 2), admitWithinCaps(&sch, &planned, &refused).admits);
+    cfg.kv_offload_active = false;
+
+    // A warm start on a shorter branch cannot serve the two identical longer prompts.
+    lead.full_prompt = &fork;
+    branch.full_prompt = &ids;
+    const host = sch.prefillHost();
+    const sv = scheduler_mod.slotPrefillView(&lead);
+    const sp = try scheduler_mod.SlotPrefill.of(&host, &sv);
+    defer scheduler_mod.closePrefill(&lead);
+    sp.state = .plan;
+    sp.hot_matched = 8300;
+    try testing.expectEqual(@as(usize, 1), admitWithinCaps(&sch, &planned, &refused).admits);
+    sp.hot_matched = 9241;
+    lead.full_prompt = &ids;
+    try testing.expectEqual(@as(usize, 2), admitWithinCaps(&sch, &planned, &refused).admits);
+
+    // The next chunk would replace the only usable checkpoint before the prompts diverge.
+    fork[6000] = 2;
+    copy.full_prompt = &fork;
+    sp.hot_matched = 0;
+    sp.state = .{ .chunks = undefined };
+    defer sp.state = .plan;
+    const job = sp.activeJob().?;
+    job.phase = .stepping;
+    job.want_ssm_cp = true;
+    job.cp_grid = 4096;
+    job.ssm_cp_offset = 0;
+    job.loop_end = ids.len - 1;
+    job.pos = 4096;
+    const saved = scheduler_mod.prefill_driver.swapPrefillInterleaveForTest(true);
+    defer _ = scheduler_mod.prefill_driver.swapPrefillInterleaveForTest(saved);
+    try testing.expectEqual(@as(usize, 1), admitWithinCaps(&sch, &planned, &refused).admits);
+    try testing.expectEqual(&copy, planned[0]);
+    _ = scheduler_mod.prefill_driver.swapPrefillInterleaveForTest(false);
+    try testing.expectEqual(@as(usize, 0), admitWithinCaps(&sch, &planned, &refused).admits);
+    job.pos = job.loop_end;
+    job.phase = .prefix_done;
+    try testing.expectEqual(@as(usize, 2), admitWithinCaps(&sch, &planned, &refused).admits);
+    // The disk can stay attached after its writer failed to start.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    hc.disk = try @import("kv_disk_client.zig").DiskTier.init(a, testing.io, base, "shared", 0, 1024);
+    defer {
+        hc.disk.?.deinit();
+        hc.disk = null;
+    }
+    hc.ssd_first = true;
+    var points = [_]trunk.SSMCheckpoint{.{ .pos = 4096, .layers = &.{} }};
+    job.ssm_checkpoints = .initBuffer(&points);
+    job.ssm_checkpoints.items.len = 1;
+    const src = scheduler_mod.inference_loop_mod.prefillSource(&sch, &copy) orelse return error.MissingRamFallback;
+    try testing.expectEqual(&points[0], src.point);
+    hc.disk.?.enableBackgroundWriter();
+    try testing.expect(hc.disk.?.writer != null);
+    try testing.expect(scheduler_mod.inference_loop_mod.prefillSource(&sch, &copy) == null);
+    const reader = try scheduler_mod.SlotPrefill.of(&host, &scheduler_mod.slotPrefillView(&copy));
+    defer scheduler_mod.closePrefill(&copy);
+    reader.state = .{ .restore = .{ .target = null, .rec = .none } };
+    try testing.expect(scheduler_mod.inference_loop_mod.prefillSource(&sch, &copy) != null);
+    hc.ram_enabled = false;
+    try testing.expect(scheduler_mod.inference_loop_mod.prefillSource(&sch, &copy) == null);
+
+    // Both RAM and background SSD writer off: sharedPrefill declines to stall followers.
+    const saved_writer = hc.disk.?.writer;
+    hc.disk.?.writer = null;
+    defer hc.disk.?.writer = saved_writer;
+    try testing.expectEqual(@as(usize, 0), sharedPrefill(&lead, &copy));
+    hc.ram_enabled = true;
+
+    // Under kv_offload_active with a dead SSD writer, SSD-first always_write_through cannot stage `.kvp`.
+    cfg.kv_offload_active = true;
+    lead.facts.always_write_through = true;
+    try testing.expectEqual(@as(usize, 0), sharedPrefill(&lead, &copy));
+    cfg.kv_offload_active = false;
+    lead.facts.always_write_through = false;
+
+    // Deferred-media follower on a RAM-only KVCache model does not take a live KVCache loan or stall.
+    lead.cache.step = 4096;
+    copy.deferred_media = @ptrFromInt(8);
+    try testing.expect(scheduler_mod.inference_loop_mod.prefillSource(&sch, &copy) == null);
+    hc.disk.?.writer = null;
+    try testing.expectEqual(@as(usize, 0), sharedPrefill(&lead, &copy));
+    copy.deferred_media = null;
+    lead.cache.step = 0;
+    hc.disk.?.writer = saved_writer;
+
+    // Non-thinking LoopCD requests skip prefix cache and must not stall followers.
+    cfg.loop = .{ .active = true, .cd_omega = 0.5 };
+    lead.enable_thinking = false;
+    copy.enable_thinking = false;
+    try testing.expectEqual(@as(usize, 0), sharedPrefill(&lead, &copy));
+    lead.enable_thinking = true;
+    copy.enable_thinking = true;
+    try testing.expect(sharedPrefill(&lead, &copy) >= sched_policy.BURST_PREFILL_TOKENS);
+    cfg.loop = .{};
 }
 
 test "a stale last-restored entry never blocks eviction: nothing live, the candidate admits" {

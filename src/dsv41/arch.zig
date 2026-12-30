@@ -1084,6 +1084,7 @@ pub const prefix_traits: PrefixTypes = traits.make(
     .{
         .restore_point_model = prefix.restorePointModel,
         .capture_checkpoint = prefix.captureCheckpoint,
+        .borrow_checkpoint = prefix.borrowCheckpoint,
         .row_caps = prefix.rowCaps,
         .bind_rows = prefix.bindRows,
         .checkpoint_max = prefix.checkpointMax,

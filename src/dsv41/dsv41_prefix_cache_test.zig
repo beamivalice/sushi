@@ -3109,3 +3109,43 @@ test "dsv41 comp_i8 disables effective offload in bill, grown spec, namespace, a
     }
     try testing.expectEqual(full_cp.layers[2].conv_state.ctx != null, cp.layers[2].conv_state.ctx != null);
 }
+
+test "dsv41 borrowCheckpoint lends released point at current step and declines stale pos or offload" {
+    const a = testing.allocator;
+    var mc: @import("../model.zig").ModelConfig = .{ .model_type = "deepseek_v41" };
+    if (comptime !prefix_arch.has("dsv41")) return;
+    try mlx.requireGpu();
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    net.m.cfg.comp_i8 = true;
+    net.m.kv_offload = null;
+    mc.setOwnConfig(net.m.cfg);
+    var xfm: trunk_mod.Trunk = .{ .config = mc, .allocator = a, .cache = undefined };
+    const dsv41_state = @import("dsv41_state.zig");
+    dsv41_state.of(&xfm).model = net.m;
+    var ctx: trunk_mod.ForwardCtx = undefined;
+    ctx.arch_ctx = .{};
+    dsv41_state.ctxOf(&ctx).request = null;
+
+    var released: trunk_mod.SSMCheckpoint = .{ .pos = 0, .layers = &.{}, .released = true };
+    // Before any state exists on `net.m`, `borrowCheckpoint` returns null cleanly.
+    try testing.expect((try dsv41_prefix.borrowCheckpoint(a, &xfm, &ctx, &released)) == null);
+
+    // Initialize state at step 0 (mirroring a request holding a live state after prefill).
+    var seed = (try dsv41_prefix.captureCheckpoint(a, &xfm, &ctx, 0, false)).?;
+    seed.deinit(a);
+
+    const borrowed = try dsv41_prefix.borrowCheckpoint(a, &xfm, &ctx, &released);
+    try testing.expect(borrowed != null);
+    var cp = borrowed.?;
+    defer cp.deinit(a);
+    try testing.expectEqual(@as(usize, 0), cp.pos);
+
+    var stale: trunk_mod.SSMCheckpoint = .{ .pos = 4096, .layers = &.{}, .released = true };
+    try testing.expect((try dsv41_prefix.borrowCheckpoint(a, &xfm, &ctx, &stale)) == null);
+
+    net.m.cfg.comp_i8 = false;
+    xfm.config.kv_offload_active = true;
+    try testing.expect((try dsv41_prefix.borrowCheckpoint(a, &xfm, &ctx, &released)) == null);
+}

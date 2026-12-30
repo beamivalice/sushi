@@ -171,6 +171,7 @@ pub const SlotView = struct {
     has_deferred_media: bool = false,
     prefill_driver_started: bool = false,
     prefill_hot_matched: bool = false,
+    share_prefill: bool = false,
     /// Mutable pointer to `slot.exec_phase.prefilling.skip_prefix_cache` when in `.prefilling`, else null.
     skip_prefix_cache: ?*bool = null,
     /// True when the request asked not to persist KV/SSM state or occupy a live seat (`read-only` or `bypass`).

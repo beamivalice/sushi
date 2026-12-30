@@ -2134,7 +2134,7 @@ test "jaccl: repeated connection setup and teardown releases every queue, region
         const dev = list[i] orelse continue;
         const cand = std.mem.span(c.ibv_shim_get_device_name(dev) orelse continue);
         var probe = Connection.openReady(cand) catch |err| switch (err) {
-            error.JacclCreateQpFailed, error.JacclDeviceOpenFailed, error.JacclQpInitFailed => continue,
+            error.JacclDeviceOpenFailed, error.JacclAllocPdFailed, error.JacclCreateQpFailed, error.JacclQpInitFailed => continue,
             else => return err,
         };
         probe.deinit();
