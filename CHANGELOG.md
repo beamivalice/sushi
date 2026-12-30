@@ -12,7 +12,7 @@ earlier history is mlx-serve's, in that project's changelog.
 - Streamed Mistral 5 ragged-expert fills read weights directly into slot slabs and decode scales four codes per byte.
 - DeepSeek-V4.1 macro prefill writes each expanded MoE stream directly into its fixed sub-batch buffer when sole, skipping the arena-to-fixed copy.
 - Mistral 5 now bills the MTP gate scratch under SSD KV offload so offloaded loads do not under-bill.
-- DeepSeek-V4.1 cold restores defer their GPU drain and pool trim while another seat is decoding.
+- DeepSeek-V4.1 and Hy4.1-Flash seated `restoreEnd` defers its synchronous GPU drain and pool trim while another seat is active unless `restoreEnd` drops still-held state.
 - Mistral 5 Flash fills G17 attention index tiles for wide prefill above 524,288 tokens.
 - Hy4.1-Flash can opt into packed text prefill on a single GPU with resident experts using `SUSHI_HY4_PACKED_PREFILL=1` (covering >64K restored contexts up to 1,048,576 tokens with periodic batch logging).
 - **Hosts can send images**: `libsushi_engine.dylib` now serves images for every model with a vision tower (Qwen, DeepSeek-V4.1, Mistral 5, Hy4.1-Flash), so a host such as mlx-serve gets vision on Sushi packs. The tower loads only while it encodes.
