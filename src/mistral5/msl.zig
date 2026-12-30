@@ -4751,7 +4751,7 @@ pub const moe = struct {
         \\if(!lane) partial[sg]=subtotal;
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\float total=simd_sum(lane<8 ? partial[lane] : 0.f);
-        \\float inv=precise::rsqrt(total/float(D)+eps[0]);
+        \\float inv=precise::rsqrt(total/float(D)+as_type<float>(EPS));
         \\#pragma clang loop unroll(full)
         \\for(uint i=0;i<2;i++) {
         \\    uint c=base+i*256;
@@ -4780,10 +4780,11 @@ pub const moe = struct {
             .{ .name = "E_HI", .kind = .fc_int, .default_int = 0 },
         } },
         .{ .name = "sushi_m5_expert", .source = expert_source, .header = lossless.fp4_header, .inputs = &expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
-        .{ .header = mlp.rotation_header, .name = "sushi_m5_mix_norm", .source = mix_source, .inputs = &.{ input("values", .float32), input("weights", .float32), input("norm", .bfloat16), input("eps", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{
+        .{ .header = mlp.rotation_header, .name = "sushi_m5_mix_norm", .source = mix_source, .inputs = &.{ input("values", .float32), input("weights", .float32), input("norm", .bfloat16) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{
             .{ .name = "ROTATE", .kind = .fc_bool },
             .{ .name = "D", .kind = .fc_int },
             .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "EPS", .kind = .fc_int, .default_int = @bitCast(@as(f32, 1e-5)) },
         } },
         .{ .name = "sushi_m5_gate_logits", .header = gate_header, .source = gate_source, .inputs = &gate_inputs, .outputs = &.{output("logits", .float32)}, .params = &.{} },
         .{ .name = "sushi_m5_gate_logits_mma", .header = gate_header, .source = gate_mma_source, .inputs = &gate_inputs, .outputs = &.{output("logits", .float32)}, .params = &.{} },

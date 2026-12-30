@@ -189,14 +189,13 @@ pub fn mixNormRotated(values: A, weights: A, norm: A, eps: f32, latent_dim: c_in
     if (rotate and (latent_dim <= 0 or latent_dim > max_latent_dim or @rem(latent_dim, 128) != 0)) return error.TensorShape;
     if (api.getShape(values)[1] != latent_dim) return error.TensorShape;
     const t = api.getShape(weights)[0];
-    const epsilon = try api.newData(&eps, &.{1}, .float32);
-    defer api.free(epsilon);
     var cfg: api.KernelConfig = .{ .grid = .{ 256, t, 1 }, .group = .{ 256, 1, 1 } };
     try cfg.addOutput(&.{ t, latent_dim }, .bfloat16);
     try cfg.addTemplate("ROTATE", .{ .boolean = rotate });
     try cfg.addTemplate("D", .{ .int = latent_dim });
     try cfg.addTemplate("TOPK", .{ .int = topk });
-    return api.launch1(try mlp.kernel(specs[2]), &.{ values, weights, norm, epsilon }, &cfg);
+    try cfg.addTemplate("EPS", .{ .int = @bitCast(eps) });
+    return api.launch1(try mlp.kernel(specs[2]), &.{ values, weights, norm }, &cfg);
 }
 
 pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32, opts: RouteOpts) !A {
