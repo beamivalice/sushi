@@ -135,7 +135,7 @@ pub fn cachedFormatChat(
 /// The in-stream thinking bound needs atomic think markers.
 fn thinkMarkersAtomic(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer) bool {
     if (lm.handle == null) return false;
-    return request_arm.atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) != null;
+    return request_arm.hasAtomicThinkCloser(allocator, tok);
 }
 
 /// The budget of a request that omits `max_tokens`, never 0 and never pegged to the window:
@@ -2162,5 +2162,44 @@ test "issue #1502: no_think_word template never receives effort 'off' with enabl
             const rendered = try renderHi(a, hy4_tpl, t.enable, t.template);
             try testing.expect(std.mem.indexOf(u8, rendered, off_marker) != null);
         }
+    }
+}
+
+test "effortWordOnly returns false on Mistral 5 bracket-think tokenizer and true when non-atomic" {
+    const arch_handle = @import("arch/handle.zig");
+    const a = testing.allocator;
+    const tpl = "{% if reasoning_effort %}{{ reasoning_effort }}{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}";
+    var cc = chat_mod.ChatConfig{
+        .chat_template = tpl,
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+        .model_type = "mistral5",
+    };
+    try cc.compile();
+    defer cc.dropCompiled();
+    try testing.expect(chat_mod.templateConsumesEffort(&cc));
+
+    var dummy_trunk: trunk.Trunk = undefined;
+    var lm: LoadedModel = undefined;
+    lm.chat_config = &cc;
+    lm.handle = arch_handle.fixtureHandle(&dummy_trunk);
+
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{
+            "[THINK]", "[/THINK]", "[TOOL_CALLS]",
+        });
+        defer tokenizer_mod.deinitTestTokenizer(&tok);
+        try testing.expect(!effortWordOnly(a, &lm, &tok));
+    }
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{});
+        defer tokenizer_mod.deinitTestTokenizer(&tok);
+        try testing.expect(effortWordOnly(a, &lm, &tok));
     }
 }

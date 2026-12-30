@@ -269,7 +269,12 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
     }
     if (qwen4_loop.refusal(use.loop, null, config.num_hidden_layers)) |why| return why;
     if (use.loop.isRequested()) {
-        if ((config.tp.size orelse 1) > 1) return "--loop is not supported with tensor parallelism (--tp) on qwen4_exp yet; drop --loop or --tp";
+        const tp_active = blk_tp: {
+            const rs = @import("../tp/slice_plan.zig").resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices) catch
+                break :blk_tp (config.tp.size orelse 1) > 1 or config.tp.ibv_devices != null;
+            break :blk_tp rs.size > 1 or config.tp.ibv_devices != null;
+        };
+        if (tp_active) return "--loop is not supported with tensor parallelism (--tp) on qwen4_exp yet; drop --loop or --tp";
         if (cooler_side.formatGap(config) != null) {
             return "--loop requires Sushi Cooler on qwen4_exp (STQ/EXL3 packs and the BF16 checkpoint only); drop --loop";
         }
@@ -386,4 +391,32 @@ test "qwen4 flags: --kv-offload on refuses sym_i8 KV8 and accepts affine 4/6 and
     for ([_]kv_mod.KVQuantConfig{ .dense, kv_mod.KVQuantConfig.affine(6), kv_mod.KVQuantConfig.affine(4) }) |ok| {
         try std.testing.expect(flags.archFlagRefusal(&cfg, .{ .kv_offload = true, .kv_quant_config = ok }) == null);
     }
+}
+
+test "qwen4 flags: --loop refuses MLX_WORLD_SIZE=2" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const name: [*:0]const u8 = "MLX_WORLD_SIZE";
+    const prev_raw = std.c.getenv(name);
+    var prev_buf: [64]u8 = undefined;
+    const prev_copy: ?[:0]const u8 = if (prev_raw) |p| blk: {
+        const s = std.mem.span(p);
+        if (s.len >= prev_buf.len) break :blk null;
+        @memcpy(prev_buf[0..s.len], s);
+        prev_buf[s.len] = 0;
+        break :blk prev_buf[0..s.len :0];
+    } else null;
+    defer _ = if (prev_copy) |p| env.setenv(name, p.ptr, 1) else env.unsetenv(name);
+
+    try std.testing.expectEqual(@as(c_int, 0), env.setenv(name, "2", 1));
+    const c: model.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 48,
+        .expert_layout = .trellis_k4,
+        .expert_quant_codebook = .spec1,
+    };
+    const why = flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.indexOf(u8, why, "--tp") != null);
 }

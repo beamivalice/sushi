@@ -7,6 +7,7 @@ const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const shared = @import("../arch/cooler_pipelines.zig");
+const dsv41_bill = @import("dsv41_bill.zig");
 const dsv41_loop = @import("dsv41_loop.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -137,10 +138,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
     if (dsv41_config.verifyMaskTau() > 0.0) d.addInt("verify mask", 1);
     const has_slack = config.drafterOn() or c.lookupSpecOn(config.drafterOn());
     if (has_slack) {
-        const tp_active = @import("../tp_types.zig").on() or
-            (if (config.tp.size) |sz| sz > 1 else false) or
-            config.tp.ibv_devices != null;
-        const vslack = dsv41_config.verifySlackFor(config.expert_resident, tp_active, @import("sushi_trellis").kernels.gemmNaxOn());
+        const vslack = dsv41_config.verifySlackFor(config.expert_resident, dsv41_bill.tpActiveForConfig(config), @import("sushi_trellis").kernels.gemmNaxOn());
         if (vslack > dsv41_config.ring_slack) d.addInt("burst edit slack", vslack);
     }
     if (c.lookupSpecOn(config.drafterOn())) {
@@ -163,7 +161,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
             (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos)
         else
             dsv41_loop.resolveEarlyExitCos(config.loop.spec) > 0;
-        if (!@import("../tp_types.zig").on() and eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
+        if (!dsv41_bill.tpActiveForConfig(config) and eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
         const rw = dsv41_loop.ringWindow();
         if (rw != 0) d.addInt("loop ring window", rw);
     }

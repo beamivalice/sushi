@@ -6987,3 +6987,85 @@ test "gpuWarmNextWaitNs preserves fixed 500ms warm cadence near warm_ns without 
     try testing.expectEqual(500 * ms, scheduler.inference_loop_mod.gpuWarmNextWaitNs(29_500 * ms, 29_500 * ms, tick_ns, warm_ns, inf));
     try testing.expectEqual(200 * ms, scheduler.inference_loop_mod.gpuWarmNextWaitNs(29_800 * ms, 29_500 * ms, tick_ns, warm_ns, inf));
 }
+
+test "resetLeaderModelsAfterTpReconnectWith clears parked seats with lead suppressed and syncs residency when hc.entries is empty" {
+    const tp = @import("tp.zig");
+    const prev_sup = tp.leadSuppressed();
+    defer tp.setSuppressLead(prev_sup);
+    tp.setSuppressLead(false);
+
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    defer {
+        sch.decoding.deinit(testing.allocator);
+        sch.prefilling.deinit(testing.allocator);
+        sch.pending.deinit(testing.allocator);
+    }
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    sch.registry = reg;
+
+    var cfg: ModelConfig = .{ .num_hidden_layers = 0 };
+    var tr = testTrunk("test");
+    tr.config = cfg;
+    var lm: LoadedModel = undefined;
+    lm.state = .ready;
+    lm.config = &cfg;
+    lm.handle = arch_handle.fixtureHandle(&tr);
+    lm.prefix_cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 4);
+    defer if (lm.prefix_cache) |*hc| hc.deinit();
+    try testing.expectEqual(@as(usize, 0), lm.prefix_cache.?.entries.items.len);
+    try reg.entries.put("test-model", &lm);
+    defer _ = reg.entries.remove("test-model");
+
+    const State = struct {
+        var parked_bytes: u64 = 128 << 20;
+        var events: [8]Event = undefined;
+        var event_n: usize = 0;
+        var release_saw_suppressed: bool = false;
+        var release_flush_to_disk: bool = true;
+        var release_bytes_ask: u64 = 0;
+        var reset_saw_suppressed: bool = true;
+
+        const Event = enum { release_parked, sync_parked, reset_cache, publish_residency };
+
+        fn record(ev: Event) void {
+            if (event_n < events.len) {
+                events[event_n] = ev;
+                event_n += 1;
+            }
+        }
+        pub fn parkedStateBytes(_: *LoadedModel) u64 {
+            return parked_bytes;
+        }
+        pub fn releaseParked(_: *LoadedModel, ask: sched.ParkedAsk) void {
+            release_saw_suppressed = tp.leadSuppressed();
+            release_flush_to_disk = ask.flush_to_disk;
+            release_bytes_ask = ask.bytes;
+            parked_bytes = 0;
+            record(.release_parked);
+        }
+        pub fn syncParkedModel(_: *LoadedModel) void {
+            record(.sync_parked);
+        }
+        pub fn publishResidency(_: *Scheduler) void {
+            record(.publish_residency);
+        }
+        pub fn resetCache(_: arch_handle.Handle) !void {
+            reset_saw_suppressed = tp.leadSuppressed();
+            record(.reset_cache);
+        }
+    };
+
+    try scheduler.inference_loop_mod.resetLeaderModelsAfterTpReconnectWith(&sch, State);
+
+    try testing.expect(State.release_saw_suppressed);
+    try testing.expect(!State.release_flush_to_disk);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), State.release_bytes_ask);
+    try testing.expect(!State.reset_saw_suppressed);
+    try testing.expect(!tp.leadSuppressed());
+    try testing.expectEqualSlices(
+        State.Event,
+        &.{ .release_parked, .sync_parked, .reset_cache, .publish_residency },
+        State.events[0..State.event_n],
+    );
+}

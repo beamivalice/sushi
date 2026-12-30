@@ -5200,3 +5200,153 @@ test "qwen4 dynamic vision: hasVisionWeights, visionAttachBytes (affine-8 vs --v
         try t.expect(dynamic.visionEnabled());
     }
 }
+
+test "qwen4 visionAttachBytes covers concurrent DYNAMIC_REQUANT_CHUNK_BYTES peak" {
+    const t = std.testing;
+    const a = t.allocator;
+    const qmedia = @import("qwen4_media.zig");
+    const expert_io = @import("../expert_io.zig");
+
+    const cfg_json =
+        \\{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe",
+        \\ "vision_config":{"depth":17,"hidden_size":512,"num_heads":8,"intermediate_size":1536,"patch_size":16,
+        \\   "temporal_patch_size":2,"spatial_merge_size":2,"num_position_embeddings":2304,"out_hidden_size":1024},
+        \\ "text_config":{"model_type":"qwen4_moe_text","hidden_size":1024,"num_hidden_layers":4,
+        \\   "num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"full_attention_interval":4,
+        \\   "num_experts":64,"num_experts_per_tok":4,"moe_intermediate_size":256,"shared_expert_intermediate_size":256,
+        \\   "ple_layer_ids":[],"vocab_size":151936},
+        \\ "image_token_id":151655,"video_token_id":151656,"vision_start_token_id":151652,"vision_end_token_id":151653}
+    ;
+    const cfg = try model_parse.parseConfigFromJson(a, cfg_json);
+
+    // 17 blocks * 5 MiB + merger.fc1 (8 MiB) + merger.fc2 (4 MiB) = 97 MiB BF16 requantized matrices,
+    // largest single matrix is 8 MiB (< DYNAMIC_REQUANT_CHUNK_BYTES = 32 MiB).
+    var cat = try buildSyntheticQwenVisionCatalog(a, "model.visual.", 17, 512, 1536, 1024, 2304, false);
+    defer cat.deinit();
+
+    const billed = qmedia.visionAttachBytes(&cat, &cfg, false).?;
+
+    // Compute exact physical peak of `attachDynamic`:
+    // kept tensors stay resident throughout, and each chunk allocates up to DYNAMIC_REQUANT_CHUNK_BYTES
+    // (32 MiB) of simultaneous unpinned BF16 regions while all previous chunks' affine-8 slabs remain live.
+    const dynamic_requant_chunk_bytes: u64 = 32 << 20;
+    var kept_bytes: u64 = 0;
+    var req_nbytes: std.ArrayList(u64) = .empty;
+    defer req_nbytes.deinit(a);
+    var req_qbytes: std.ArrayList(u64) = .empty;
+    defer req_qbytes.deinit(a);
+
+    // Put merger.linear_fc1.weight first, mirroring attachDynamic.
+    for (cat.tensors) |*e| {
+        if (e.ndim == 2 and !std.mem.endsWith(u8, e.name, "pos_embed.weight")) {
+            if (std.mem.endsWith(u8, e.name, "merger.linear_fc1.weight")) {
+                try req_nbytes.insert(a, 0, e.nbytes);
+                try req_qbytes.insert(a, 0, e.shape[0] * e.shape[1] + 4 * e.shape[0] * (e.shape[1] / 128));
+            } else {
+                try req_nbytes.append(a, e.nbytes);
+                try req_qbytes.append(a, e.shape[0] * e.shape[1] + 4 * e.shape[0] * (e.shape[1] / 128));
+            }
+        } else {
+            kept_bytes += e.nbytes;
+        }
+    }
+
+    var resident_q: u64 = 0;
+    var peak_phys: u64 = 0;
+    var idx: usize = 0;
+    while (idx < req_nbytes.items.len) {
+        var end = idx;
+        var chunk_raw: u64 = 0;
+        var chunk_alloc: u64 = 0;
+        var chunk_q: u64 = 0;
+        while (end < req_nbytes.items.len) {
+            const b = req_nbytes.items[end];
+            if (end > idx and chunk_raw +| b > dynamic_requant_chunk_bytes) break;
+            chunk_raw +|= b;
+            chunk_alloc +|= expert_io.pageRoundUp(b);
+            chunk_q +|= req_qbytes.items[end];
+            end += 1;
+        }
+        peak_phys = @max(peak_phys, kept_bytes + resident_q + chunk_alloc);
+        resident_q += chunk_q;
+        idx = end;
+    }
+
+    try t.expect(billed >= peak_phys);
+}
+
+test "qwen4 macro eligible declines when runtime lora is bound" {
+    const qwen4_macro = @import("qwen4_macro.zig");
+    const qwen4_common = @import("qwen4_common.zig");
+    const qwen4_state = @import("qwen4_state.zig");
+    const trunk_mod = @import("../trunk.zig");
+    const mlx = @import("../tensor.zig");
+    const Trunk = trunk_mod.Trunk;
+    const ForwardCtx = trunk_mod.ForwardCtx;
+    const none: mlx.mlx_array = .{ .ctx = null };
+
+    const EnginePtr = @typeInfo(@FieldType(Trunk, "expert_stream")).optional.child;
+    const Engine = @typeInfo(EnginePtr).pointer.child;
+    const LayerState = @typeInfo(@FieldType(Engine, "layers")).pointer.child;
+
+    var layer_states = [_]LayerState{undefined};
+    layer_states[0].active = true;
+    var eng: Engine = undefined;
+    eng.plan = std.mem.zeroes(@TypeOf(eng.plan));
+    eng.geometry = .{ .layers = 1, .experts = 8, .hidden = 2560, .intermediate = 640 };
+    eng.layers = &layer_states;
+
+    var plans: qwen4_state.Plans = .{ .gpa = std.testing.allocator, .reach = 8192, .ids_cap = 2048, .region_rows = 2048 };
+    var moe_layers = [_]trunk_mod.MoeLayerWeights{undefined};
+    moe_layers[0].mlp = .{ .moe = undefined };
+    moe_layers[0].hc_attn = @as(trunk_mod.HcWeights, undefined);
+    moe_layers[0].hc_mlp = @as(trunk_mod.HcWeights, undefined);
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{
+        .model_type = "qwen4_exp",
+        .expert_layout = .trellis_k4,
+        .hidden_size = 2560,
+        .hc_count = 4,
+        .num_experts_per_tok = 10,
+        .num_hidden_layers = 1,
+    };
+    xfm.arch_state = .{};
+    xfm.imatrix = null;
+    xfm.expert_stream = &eng;
+    xfm.moe_layers = &moe_layers;
+    qwen4_state.of(&xfm).plans = &plans;
+
+    var cache: trunk_mod.KVCache = undefined;
+    cache.config = trunk_mod.KVQuantConfig.dense;
+    var offset: usize = 0;
+    var ssm_entries = [_]trunk_mod.SSMCacheEntry{.{ .conv_state = none, .ssm_state = none, .initialized = false }};
+    var ctx: ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &offset,
+        .ssm_entries = &ssm_entries,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    try std.testing.expect(qwen4_macro.eligible(&xfm, &ctx));
+
+    var dummy_lora: qwen4_common.Qwen4LoraRuntime = .{
+        .gpa = std.testing.allocator,
+        .rank = 8,
+        .scale = 1.0,
+        .w_dtype = .bfloat16,
+        .w_dtype_tag = 1,
+        .round = .sushi,
+        .round_tag = 0,
+        .digest = 0x1234,
+        .resident_bytes = 4096,
+        .active_layers = 1,
+        .active_pairs = 1,
+    };
+    qwen4_state.of(&xfm).lora = &dummy_lora;
+    defer qwen4_state.of(&xfm).lora = null;
+
+    try std.testing.expect(!qwen4_macro.eligible(&xfm, &ctx));
+    try std.testing.expectEqual(@as(usize, 2048), qwen4_macro.chunkMaxFor(&xfm, &ctx, 2048));
+}

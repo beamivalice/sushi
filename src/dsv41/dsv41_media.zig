@@ -111,7 +111,7 @@ fn processor(vp: chat.VisionPreproc) dsv41_vision.Processor {
 
 pub fn maxImagePatches(vp: chat.VisionPreproc) u64 {
     const merge: u64 = @max(vp.merge, 1);
-    return merge * merge * (vp.max_tokens - 2);
+    return merge *| merge *| @as(u64, vp.max_tokens -| 2);
 }
 
 /// A span never exceeds the processor's token budget, delimiters included.
@@ -131,7 +131,10 @@ pub fn planImage(vp: chat.VisionPreproc, src_w: u32, src_h: u32) ?arch_media.Ima
 
 /// The release letterboxes into a canvas of whole patches.
 pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32, vp: chat.VisionPreproc) ?chat.ImageData {
-    const pv = dsv41_vision.preprocess(allocator, rgb[0 .. @as(usize, src_h) * src_w * 3], src_h, src_w, processor(vp)) catch return null;
+    const rgb_pixels = std.math.mul(usize, src_h, src_w) catch return null;
+    const rgb_len = std.math.mul(usize, rgb_pixels, 3) catch return null;
+    if (rgb.len < rgb_len) return null;
+    const pv = dsv41_vision.preprocess(allocator, rgb[0..rgb_len], src_h, src_w, processor(vp)) catch return null;
     log.info("  Decoded {d}x{d} image → deepseek grid {d}x{d} ({d} tokens, canvas {d}x{d})\n", .{ src_w, src_h, pv.grid_h, pv.grid_w, dsv41_vision.spanRows(pv.grid_h, pv.grid_w, vp.merge), pv.w, pv.h });
     return .{ .pixels = pv.bytes, .width = pv.w, .height = pv.h, .grid_h = pv.grid_h, .grid_w = pv.grid_w };
 }

@@ -3874,3 +3874,73 @@ test "dsv41 arch: ExpertBiasSpec contract, sealed token, unified scale, and trel
     var cfg_mxfp4 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
     try t.expectEqual(@as(?contract.RouterScoreKind, null), arch.ExpertBiasSpec.routerScoreKind(&cfg_mxfp4));
 }
+
+test "dsv41: tpActiveForConfig, verifySlackForConfig, and scopeKey match --tp 2 under MLX_WORLD_SIZE=2" {
+    const t = std.testing;
+    const device = @import("sushi_device");
+    const dsv41_pipelines = @import("dsv41_pipelines.zig");
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    const keys = [_][*:0]const u8{ "MLX_WORLD_SIZE", "MLX_RANK", "WORLD_SIZE", "RANK", "SLURM_NTASKS", "SLURM_PROCID", "MLX_IBV_DEVICES", "JACCL_IBV_DEVICES" };
+    var saved: [keys.len]?[:0]u8 = @splat(null);
+    defer for (keys, saved) |k, s| {
+        if (s) |v| {
+            _ = env.setenv(k, v, 1);
+            t.allocator.free(v);
+        } else {
+            _ = env.unsetenv(k);
+        }
+    };
+    for (keys, 0..) |k, i| {
+        if (std.c.getenv(k)) |v| saved[i] = try t.allocator.dupeSentinel(u8, std.mem.span(v), 0);
+        _ = env.unsetenv(k);
+    }
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_resident = true,
+        .expert_streaming = false,
+        .max_position_embeddings = 1_048_576,
+        .max_concurrent = 1,
+    };
+    cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
+    cfg.stream_mtp_head = true;
+
+    const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax.end();
+
+    // Single-node baseline with loop-depth 3 early-exit active.
+    var loop_single = cfg;
+    loop_single.loop.active = true;
+    loop_single.loop.depth = 3;
+    loop_single.loop.exit_cos = 0.99;
+    try t.expect(!dsv41_bill.tpActiveForConfig(&loop_single));
+    const single_loop_key = dsv41_pipelines.scopeKey(&loop_single);
+
+    // Enable TP2 purely via MLX_WORLD_SIZE/MLX_RANK env vars.
+    _ = env.setenv("MLX_WORLD_SIZE", "2", 1);
+    _ = env.setenv("MLX_RANK", "0", 1);
+
+    const plan = (try cfg.tpSlicePlan()).?;
+    try t.expectEqual(@as(u32, 2), plan.size);
+    try t.expect(dsv41_bill.tpActiveForConfig(&cfg));
+
+    var cli_tp_cfg = cfg;
+    cli_tp_cfg.tp = .{ .rank = 0, .size = 2 };
+    try t.expect(dsv41_bill.tpActiveForConfig(&cli_tp_cfg));
+    try t.expectEqual(dsv41_config.ring_slack, dsv41_bill.verifySlackForConfig(&cli_tp_cfg));
+    try t.expectEqual(dsv41_config.ring_slack, dsv41_bill.verifySlackForConfig(&cfg));
+    try t.expectEqualStrings(&dsv41_pipelines.scopeKey(&cli_tp_cfg), &dsv41_pipelines.scopeKey(&cfg));
+
+    // Loop-depth 3 early-exit scopeKey parity under both --tp 2 and MLX_WORLD_SIZE=2.
+    var loop_env_tp = loop_single;
+    var loop_cli_tp = loop_single;
+    loop_cli_tp.tp = .{ .rank = 0, .size = 2 };
+    const env_loop_key = dsv41_pipelines.scopeKey(&loop_env_tp);
+    const cli_loop_key = dsv41_pipelines.scopeKey(&loop_cli_tp);
+    try t.expectEqualStrings(&cli_loop_key, &env_loop_key);
+    try t.expect(!std.mem.eql(u8, &single_loop_key, &env_loop_key));
+}
