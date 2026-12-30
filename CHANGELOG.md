@@ -10,6 +10,7 @@ earlier history is mlx-serve's, in that project's changelog.
 - SSD prefix-cache restores stage multi-slice `>= 64 KiB` pack runs through 16 KiB-aligned `pread` windows (capped at 2 MiB per worker) and keep up to `max_open_packs = 64` pack descriptors open to stay on Darwin's `F_NOCACHE` DMA fast path.
 - Hy4.1-Flash wide NAX range prefill (`rows >= 64`) hands off `q_lat` and `u_lat` in BF16 and uses `KT = 16` in `sushi_hy4_attn_range_bf16` to cut threadgroup SRAM and register pressure.
 - Streamed Mistral 5 ragged-expert fills read weights directly into slot slabs and decode scales four codes per byte.
+- DeepSeek-V4.1 macro prefill writes each expanded MoE stream directly into its fixed sub-batch buffer when sole, skipping the arena-to-fixed copy.
 - Mistral 5 Flash fills G17 attention index tiles for wide prefill above 524,288 tokens.
 - Hy4.1-Flash can opt into packed text prefill on a single GPU with resident experts using `SUSHI_HY4_PACKED_PREFILL=1` (covering >64K restored contexts up to 1,048,576 tokens with periodic batch logging).
 - **Hosts can send images**: `libsushi_engine.dylib` now serves images for every model with a vision tower (Qwen, DeepSeek-V4.1, Mistral 5, Hy4.1-Flash), so a host such as mlx-serve gets vision on Sushi packs. The tower loads only while it encodes.

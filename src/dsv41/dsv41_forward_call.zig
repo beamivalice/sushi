@@ -237,6 +237,7 @@ pub const Sigs = struct {
     pub const hcMixSplitZ = fn (*Scope, A, *const Config) anyerror!qat_mod.Split;
     pub const appendStateArrays = fn (std.mem.Allocator, *std.ArrayList(A), *const LState) anyerror!void;
     pub const hcExpand = fn (*Scope, bool, A, A, A, A) anyerror!A;
+    pub const hcExpandIntoFixed = fn (*Scope, bool, ?A, A, A, A, A) anyerror!?A;
     pub const hcPre = fn (*Scope, *const Config, bool, bool, A, ?HcPrev, A, *const Hc, A) anyerror!HcPre;
 
     // dsv41_kernels queries & helpers
@@ -580,6 +581,9 @@ pub fn appendStateArrays(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *con
 }
 pub fn hcExpand(sc: *Scope, fused: bool, x: A, y: A, post: A, comb: A) anyerror!A {
     return call("hcExpand", .{ sc, fused, x, y, post, comb });
+}
+pub fn hcExpandIntoFixed(sc: *Scope, fused: bool, dst: ?A, x: A, y: A, post: A, comb: A) anyerror!?A {
+    return call("hcExpandIntoFixed", .{ sc, fused, dst, x, y, post, comb });
 }
 pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, ex: ?HcPrev, cpre: A, hc: *const Hc, norm_w: A) anyerror!HcPre {
     return call("hcPre", .{ sc, c, fused, hc_mix_nax, x, ex, cpre, hc, norm_w });

@@ -368,6 +368,9 @@ pub const fns = struct {
     pub fn hcExpand(sc: *Scope, fused: bool, x: A, y: A, post: A, comb: A) anyerror!A {
         return dsv41_weights.hcExpand(sc, fused, x, y, post, comb);
     }
+    pub fn hcExpandIntoFixed(sc: *Scope, fused: bool, dst: ?A, x: A, y: A, post: A, comb: A) anyerror!?A {
+        return dsv41_weights.hcExpandIntoFixed(sc, fused, dst, x, y, post, comb);
+    }
     pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, ex: ?HcPrev, cpre: A, hc: *const Hc, norm_w: A) anyerror!HcPre {
         return dsv41_weights.hcPre(sc, c, fused, hc_mix_nax, x, ex, cpre, hc, norm_w);
     }

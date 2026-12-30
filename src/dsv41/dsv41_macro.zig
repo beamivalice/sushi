@@ -1139,8 +1139,8 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                         try sc.take(resident_rr.?.map, try sc.keep(try store_mod.viewFixed(sb.idx_buf.?, &.{ ci(sb.len), ci(top_k) }, sc.s)), 0);
                     const y_raw = try moe_mod.stqRoutedEarly(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, h2, local, wts, .{ .layer = m.sharedLayer(li, null) }, null, null);
                     const y = try sc.astype(y_raw, m.act);
-                    const x_next = try w_mod.hcExpand(&sc, m.fused, x1, y, post, comb);
-                    const vx = try store_mod.storeFixed(&tmp_x, x_next, cap_x, sc.s);
+                    const vx = (try w_mod.hcExpandIntoFixed(&sc, m.fused, tmp_x, x1, y, post, comb)) orelse
+                        try store_mod.storeFixed(&tmp_x, try w_mod.hcExpand(&sc, m.fused, x1, y, post, comb), cap_x, sc.s);
                     defer _ = mlx.mlx_array_free(vx);
                     try sc_mod.evalAll(&.{vx});
                 }
@@ -1230,8 +1230,8 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                         const x1 = try sc.keep(try store_mod.viewFixed(sb.x_buf.?, &.{ ci(sb.len), ci(hc), ci(D) }, sc.s));
                         const post = try sc.keep(try store_mod.viewFixed(sb.post_buf.?, &.{ ci(sb.len), ci(hc) }, sc.s));
                         const comb = try sc.keep(try store_mod.viewFixed(sb.comb_buf.?, &.{ ci(sb.len), ci(hc), ci(hc) }, sc.s));
-                        const x_next = try w_mod.hcExpand(&sc, m.fused, x1, y_sub, post, comb);
-                        const vx = try store_mod.storeFixed(&tmp_x, x_next, cap_x, sc.s);
+                        const vx = (try w_mod.hcExpandIntoFixed(&sc, m.fused, tmp_x, x1, y_sub, post, comb)) orelse
+                            try store_mod.storeFixed(&tmp_x, try w_mod.hcExpand(&sc, m.fused, x1, y_sub, post, comb), cap_x, sc.s);
                         defer _ = mlx.mlx_array_free(vx);
                         try sc_mod.evalAll(&.{vx});
                     }
