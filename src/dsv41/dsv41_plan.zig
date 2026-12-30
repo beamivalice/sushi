@@ -4820,7 +4820,6 @@ test "dsv41_plan: non-NAX wide DSv4.1 default shared_smat threshold injects 3 an
         var nbuf: [plan_host.cliffs.narrow_buf_len]usize = undefined;
         const widths = appendDsv41SmatCliff(&nbuf, plan_host.cliffs.narrowCliffWidths(16, &nbuf), 16, 1, min_r);
         try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9, 16, 3, 4 }, widths);
-        m.dspark_exact = true;
     }
     {
         const sc = exl3.device.withProfile(exl3.device.Profile.from("applegpu_g17s", ok_os, false));
