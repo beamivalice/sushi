@@ -186,6 +186,7 @@ fn scanTpSplit(
             continue;
         matched_shards += 1;
         for (catalog.shardTensors(@intCast(si))) |*entry| {
+            if (catalog.get(entry.name) != entry) continue;
             const key = entry.name;
             if (std.mem.startsWith(u8, key, pad_prefix)) continue;
             const role = (census.roleOf(c, key) catch |err| {

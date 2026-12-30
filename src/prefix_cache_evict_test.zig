@@ -3300,3 +3300,165 @@ test "HotPrefixCache: evictOldestForTokens and evictOldestForTokensDeferringSpil
         try testing.expectEqual(before_slru.evicted_bytes[hot_idx] + bytes_prob, after_slru.evicted_bytes[hot_idx]);
     }
 }
+
+test "trimVictim and trimRowHoldingVictim refuse media entries with unknown boundary and sync snapshot step" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const ssm_cache = @import("ssm_cache.zig");
+
+    // 1. Standard snapshot entry with vision_key != 0 and media_start == null is refused.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        defer hc.deinit();
+        var slot = try KVCache.init(testing.allocator, 1);
+        defer slot.deinit();
+        try testFillCache(&slot, s, 1, 600);
+        var snap = try slot.snapshot();
+        var snap_owned = true;
+        errdefer if (snap_owned) snap.deinit();
+        const snap_bytes = HotPrefixCache.snapshotBytes(&snap);
+        const toks = try testing.allocator.alloc(u32, 600);
+        for (toks, 0..) |*t, i| t.* = @intCast(i + 1);
+        try hc.entries.append(testing.allocator, .{
+            .tokens = toks,
+            .has_tools = false,
+            .vision_key = 0xCAFE,
+            .media_start = null,
+            .snapshot = snap,
+            .last_used = 1,
+            .quant_config = slot.config,
+            .kv_bytes = snap_bytes,
+        });
+        snap_owned = false;
+        hc.current_kv_bytes = snap_bytes;
+        const why = hc.trimVictim(0, "test", snap_bytes / 2);
+        try testing.expect(why != null);
+        try testing.expectEqualStrings("media boundary unknown", why.?);
+    }
+
+    // 2. Row-holding entry refuses unknown media boundary, and updates snapshot.step on trim.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        defer hc.deinit();
+        var empty_cache = try KVCache.init(testing.allocator, 0);
+        defer empty_cache.deinit();
+        var snap = try empty_cache.snapshot();
+        snap.step = 1024;
+        var snap_owned = true;
+        errdefer if (snap_owned) snap.deinit();
+
+        const rows_data = try testing.allocator.alloc(u8, 1024 * 4);
+        defer testing.allocator.free(rows_data);
+        @memset(rows_data, 7);
+        const shape = [_]c_int{ 1024, 4 };
+        const holder_layers = try testing.allocator.alloc(ssm_cache.SSMCacheEntrySnapshot, 1);
+        holder_layers[0] = .{
+            .conv_state = mlx.mlx_array_new_data(rows_data.ptr, &shape, 2, .uint8),
+            .ssm_state = mlx.mlx_array_new_data(rows_data.ptr, &shape, 2, .uint8),
+            .initialized = true,
+        };
+        const lean_layers = try testing.allocator.alloc(ssm_cache.SSMCacheEntrySnapshot, 1);
+        lean_layers[0] = .{
+            .conv_state = mlx.mlx_array_new(),
+            .ssm_state = mlx.mlx_array_new(),
+            .initialized = false,
+        };
+        const cps = try testing.allocator.alloc(SSMCheckpoint, 2);
+        cps[0] = .{ .pos = 512, .layers = lean_layers, .lean = true };
+        cps[1] = .{ .pos = 1024, .layers = holder_layers, .lean = false };
+        const ssm_bytes = ssmCheckpointBytes(&cps[0]) + ssmCheckpointBytes(&cps[1]);
+        const toks = try testing.allocator.alloc(u32, 1024);
+        for (toks, 0..) |*t, i| t.* = @intCast(i + 1);
+        try hc.entries.append(testing.allocator, .{
+            .tokens = toks,
+            .has_tools = false,
+            .vision_key = 0xBEEF,
+            .media_start = null,
+            .snapshot = snap,
+            .last_used = 1,
+            .quant_config = empty_cache.config,
+            .kv_bytes = ssm_bytes,
+            .ssm_checkpoints = cps,
+            .ssm_bytes = ssm_bytes,
+        });
+        snap_owned = false;
+        hc.current_kv_bytes = ssm_bytes;
+
+        const why = hc.trimVictim(0, "test", ssm_bytes / 2);
+        try testing.expect(why != null);
+        try testing.expectEqualStrings("media boundary unknown", why.?);
+
+        hc.entries.items[0].vision_key = 0;
+        const ok = hc.trimVictim(0, "test", ssm_bytes / 2);
+        try testing.expect(ok == null);
+        try testing.expectEqual(@as(usize, 512), hc.entries.items[0].tokens.len);
+        try testing.expectEqual(@as(usize, 512), hc.entries.items[0].snapshot.step);
+        try testing.expectEqual(@as(usize, 1), hc.entries.items[0].ssm_checkpoints.?.len);
+        try testing.expect(!hc.entries.items[0].ssm_checkpoints.?[0].lean);
+    }
+}
+
+test "sliceRowHolderOntoLean fault unwind preserves pre-existing destination state" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const evict = @import("prefix_cache_evict.zig");
+    const ssm_cache = @import("ssm_cache.zig");
+
+    const rows_data = try testing.allocator.alloc(u8, 1024 * 4);
+    defer testing.allocator.free(rows_data);
+    @memset(rows_data, 3);
+    const holder_shape = [_]c_int{ 1024, 4 };
+    var holder_layers: [2]ssm_cache.SSMCacheEntrySnapshot = .{
+        .{
+            .conv_state = mlx.mlx_array_new_data(rows_data.ptr, &holder_shape, 2, .uint8),
+            .ssm_state = mlx.mlx_array_new_data(rows_data.ptr, &holder_shape, 2, .uint8),
+            .initialized = true,
+        },
+        .{
+            .conv_state = mlx.mlx_array_new_data(rows_data.ptr, &holder_shape, 2, .uint8),
+            .ssm_state = mlx.mlx_array_new_data(rows_data.ptr, &holder_shape, 2, .uint8),
+            .initialized = true,
+        },
+    };
+    defer for (&holder_layers) |*hl| {
+        _ = mlx.mlx_array_free(hl.conv_state);
+        _ = mlx.mlx_array_free(hl.ssm_state);
+    };
+    const holder: SSMCheckpoint = .{ .pos = 1024, .layers = &holder_layers, .lean = false };
+
+    const pre_data = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
+    const pre_shape = [_]c_int{ 1, 4 };
+    const pre_conv = mlx.mlx_array_new_data(&pre_data, &pre_shape, 2, .uint8);
+    var dst_layers: [2]ssm_cache.SSMCacheEntrySnapshot = .{
+        .{ .conv_state = pre_conv, .ssm_state = mlx.mlx_array_new(), .initialized = false },
+        .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+    };
+    defer for (&dst_layers) |*dl| {
+        if (dl.conv_state.ctx != null) _ = mlx.mlx_array_free(dl.conv_state);
+        if (dl.ssm_state.ctx != null) _ = mlx.mlx_array_free(dl.ssm_state);
+    };
+    var dst: SSMCheckpoint = .{ .pos = 512, .layers = &dst_layers, .lean = true };
+
+    var saw_fault = false;
+    var k: u64 = 1;
+    while (k <= 8) : (k += 1) {
+        mlx.armLatchingFaultForTest(k);
+        defer mlx.armLatchingFaultForTest(0);
+        const res = evict.sliceRowHolderOntoLean(&dst, &holder, s);
+        if (res) |_| {
+            break;
+        } else |_| {
+            if (!mlx.latchingFaultFiredForTest()) return error.UnexpectedError;
+            saw_fault = true;
+            mlx.dropLatchedErrorUnless(false);
+            try testing.expect(dst.lean);
+            try testing.expectEqual(pre_conv.ctx, dst.layers[0].conv_state.ctx);
+            try testing.expect(dst.layers[0].ssm_state.ctx == null);
+            try testing.expect(!dst.layers[0].initialized);
+            try testing.expect(dst.layers[1].conv_state.ctx == null);
+            try testing.expect(dst.layers[1].ssm_state.ctx == null);
+            try testing.expect(!dst.layers[1].initialized);
+        }
+    }
+    try testing.expect(saw_fault);
+}

@@ -1033,6 +1033,10 @@ fn downloadOneFile(
             return dl;
         } else |retry_err| {
             if (retry_err == error.Cancelled) return error.Cancelled;
+            if (allow_not_found and retry_err == error.NotFound) {
+                anon_fallback.* = true;
+                return error.NotFound;
+            }
             if (retry_status == 401 or retry_status == 403 or retry_status == 404) {
                 if (detail) |d| d.set("HTTP 401: Hugging Face token rejected or expired; run `hf auth login` or check HF_TOKEN", .{});
                 return error.DownloadFailed;
@@ -2847,6 +2851,87 @@ test "issue #1601: loop download and upstream manifest check retry anonymously o
         try testing.expect(st.error_msg != null and std.mem.indexOf(u8, st.error_msg.?, "HTTP 401") != null);
         try testing.expect(std.mem.indexOf(u8, st.error_msg.?, "token rejected or expired") != null);
     }
+}
+
+test "loop_download: anonymous 401 retry preserves optional folded_trunk 404 skip" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const StubServer = struct {
+        listener: std.Io.net.Server,
+        io: std.Io,
+        stop_srv: std.atomic.Value(bool) = .init(false),
+        auth_401_hits: std.atomic.Value(u32) = .init(0),
+        anon_404_hits: std.atomic.Value(u32) = .init(0),
+
+        fn serve(self: *@This()) void {
+            while (!self.stop_srv.load(.acquire)) {
+                var stream = self.listener.accept(self.io) catch break;
+                defer stream.close(self.io);
+                if (self.stop_srv.load(.acquire)) break;
+                var req_buf: [2048]u8 = undefined;
+                const n_raw = std.c.read(stream.socket.handle, &req_buf, req_buf.len);
+                if (n_raw <= 0) continue;
+                const req = req_buf[0..@intCast(n_raw)];
+                var wbuf: [1024]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                if (std.mem.indexOf(u8, req, "Bearer expired-opt-tok") != null) {
+                    _ = self.auth_401_hits.fetchAdd(1, .monotonic);
+                    writer.interface.writeAll("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch continue;
+                } else {
+                    _ = self.anon_404_hits.fetchAdd(1, .monotonic);
+                    const body = "Not found";
+                    var hbuf: [256]u8 = undefined;
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 404 Not Found\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(body) catch continue;
+                }
+                writer.interface.flush() catch continue;
+            }
+        }
+    };
+
+    const listener = try http_conn.startListener("127.0.0.1", 0);
+    const port = listener.socket.address.ip4.port;
+    var stub: StubServer = .{ .listener = listener, .io = io };
+    const srv_thread = try std.Thread.spawn(.{}, StubServer.serve, .{&stub});
+    defer {
+        stub.stop_srv.store(true, .release);
+        const wake_addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (std.Io.net.IpAddress.connect(&wake_addr, io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        srv_thread.join();
+        stub.listener.deinit(io);
+    }
+
+    const old_tok: ?[:0]u8 = if (std.c.getenv("HF_TOKEN")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    defer {
+        if (old_tok) |z| {
+            _ = setenv("HF_TOKEN", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("HF_TOKEN");
+    }
+    _ = setenv("HF_TOKEN", "expired-opt-tok", 1);
+
+    const entry = loop_catalog.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+    const job = try Job.create(a, "test-opt-401-404", dir_path, .unset, entry, false);
+    defer job.destroy();
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/folded_trunk.safetensors", .{port});
+    defer a.free(url);
+    const dest = try std.fmt.allocPrint(a, "{s}/folded_trunk.safetensors", .{dir_path});
+    defer a.free(dest);
+
+    var anon_fallback = false;
+    var detail: FailDetail = .{};
+    try expectError(error.NotFound, downloadOneFile(a, io, job, dir_path, url, dest, false, true, &anon_fallback, &detail));
+    try testing.expect(anon_fallback);
+    try testing.expectEqual(@as(u32, 1), stub.auth_401_hits.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), stub.anon_404_hits.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), detail.slice().len);
 }
 
 test "loop_download: a cancelled worker keeps the folder reserved through staging cleanup" {

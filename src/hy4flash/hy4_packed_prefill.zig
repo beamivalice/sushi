@@ -266,6 +266,13 @@ fn copyTokens(tokens: Arr, ids: []u32, vocab: u32) !void {
     for (ids) |id| if (id >= vocab) return error.InvalidHy4Input;
 }
 
+pub fn rollbackRows(rows: []const *Row, prev_spans: []const usize) void {
+    for (rows, prev_spans) |row, prev| {
+        for (row.spans[prev..row.n_spans]) |*sp| sp.deinit();
+        row.n_spans = prev;
+    }
+}
+
 pub fn forwardPrefillRows(xfm: *trunk.Trunk, tokens: []const Arr, ctxs: []const *trunk.ForwardCtx, rows: []const *Row) !void {
     const n = tokens.len;
     if (n == 0 or n > max_rows or ctxs.len != n or rows.len != n or !supported(xfm)) return error.PackedPrefillUnsupported;
@@ -302,11 +309,16 @@ pub fn forwardPrefillRows(xfm: *trunk.Trunk, tokens: []const Arr, ctxs: []const 
         total += len;
     }
 
+    var prev_spans: [max_rows]usize = undefined;
+    for (rows, 0..) |row, i| prev_spans[i] = row.n_spans;
     // Never replay a partially written group, including after an arena failure.
-    errdefer for (groups, ctxs) |g, ctx| {
-        g.request.reset();
-        ctx.cache.step = 0;
-    };
+    errdefer {
+        rollbackRows(rows, prev_spans[0..n]);
+        for (groups, ctxs) |g, ctx| {
+            g.request.reset();
+            ctx.cache.step = 0;
+        }
+    }
     const single_tokens = !skip and total == n and n <= p.joined and n <= fwd.joinedRowsMax();
     if (!matching or (!wide and !single_tokens)) {
         for (groups, tokens, ctxs, rows) |g, input, ctx, row| {

@@ -416,6 +416,14 @@ fn checkEngramI8Reusable(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, file
         bounds[1].integer == expected and (try f.stat(io)).size - 8 - hdr_len == expected;
 }
 
+fn engramDstName(a: std.mem.Allocator, shard_name: []const u8) ![]u8 {
+    const dst = try std.fmt.allocPrint(a, "engram-{s}", .{shard_name});
+    for (dst["engram-".len..]) |*c| {
+        if (c.* == '/') c.* = '-';
+    }
+    return dst;
+}
+
 fn transcodeEngramSymI8(
     a: std.mem.Allocator,
     io: std.Io,
@@ -439,7 +447,7 @@ fn transcodeEngramSymI8(
         const dst_name = if (e.value_ptr.layer) |l|
             try std.fmt.allocPrint(a, "engram-layer-{d:0>2}.safetensors", .{l})
         else
-            try std.fmt.allocPrint(a, "engram-{s}", .{shard_name});
+            try engramDstName(a, shard_name);
         errdefer a.free(dst_name);
 
         const rows: u64 = loc.shape[0];
@@ -485,7 +493,7 @@ fn cloneEngram(
         if (e.value_ptr.role != .engram_table) continue;
         const loc = src.tensors.get(e.key_ptr.*).?;
         const shard_name = src.shards[loc.shard_idx];
-        const dst_name = try std.fmt.allocPrint(a, "engram-{s}", .{shard_name});
+        const dst_name = try engramDstName(a, shard_name);
         var known = false;
         for (clones.items) |c| known = known or std.mem.eql(u8, c, dst_name);
         if (known) {
@@ -498,7 +506,7 @@ fn cloneEngram(
         }
         const tensor = try a.dupe(u8, e.key_ptr.*);
         errdefer a.free(tensor);
-        const file = try std.fmt.allocPrint(a, "engram-{s}", .{shard_name});
+        const file = try engramDstName(a, shard_name);
         errdefer a.free(file);
         try extra.append(a, .{ .tensor = tensor, .file = file });
         if (loc.end < loc.start) return error.InvalidGeometry;

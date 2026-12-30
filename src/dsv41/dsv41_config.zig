@@ -1246,6 +1246,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
         var e: Engram = .{ .n = @intCast(ids.array.items.len) };
         for (ids.array.items, rows, 0..) |l, r, i| {
             if (l != .integer or l.integer < 0 or l.integer >= c.layers or r != .integer or r.integer <= 0) return refuse("engram layer {d}", .{i});
+            if (r.integer > std.math.maxInt(u32)) return refuse("engram_num_embeddings[{d}] exceeds u32 row limit", .{i});
             e.layers[i] = @intCast(l.integer);
             // DeepSeek's engram.py draws a module's multipliers from its layer index, with no seed.
             e.hash_ids[i] = @intCast(l.integer);
@@ -2027,4 +2028,17 @@ test "dsv41 config: rejects oversized c_int dimensions and u16 routed experts" {
         try testing.expect(!std.mem.eql(u8, json, release_config));
         try expectError(error.UnsupportedDsv41Config, parseText(json));
     }
+}
+
+test "dsv41 config: engram_num_embeddings rejects values above u32 max and accepts u32 max" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, release_config, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const text = root.get("text_config").?.object;
+    const rows = text.get("engram_num_embeddings").?.array.items;
+    rows[0].integer = @as(i64, std.math.maxInt(u32));
+    const ok = try parse(text, root);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u32)), ok.engram.rows[0]);
+    rows[0].integer = @as(i64, std.math.maxInt(u32)) + 1;
+    try expectError(error.UnsupportedDsv41Config, parse(text, root));
 }

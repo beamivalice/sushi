@@ -1266,7 +1266,9 @@ fn writeCanonical(ctx: *Ctx, buf: *std.ArrayListUnmanaged(u8), value: std.json.V
         },
         .number_string => |s| try buf.appendSlice(arena, s),
         .float => |f| {
-            try buf.print(arena, "{d}", .{f});
+            if (!std.math.isFinite(f)) return error.InvalidSchema;
+            const norm: f64 = if (f == 0.0) 0.0 else f;
+            try buf.print(arena, "{d}", .{norm});
         },
         .string => |s| try writeJsonString(arena, buf, s),
         .array => |arr| {
@@ -1882,5 +1884,18 @@ test "R5C-05: computeMinDepths tracks container depth through anyOf/oneOf and re
         var s = try parseStr(a, s_str);
         defer s.deinit();
         try testing.expect(s.root.min_depth >= 2);
+    }
+}
+
+test "writeCanonical normalizes negative zero and rejects non-finite floats" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx: Ctx = .{ .arena = arena.allocator(), .root = .null };
+    try testing.expectEqualStrings("0", try canonicalJson(&ctx, .{ .float = -0.0 }));
+    try testing.expectEqualStrings("0", try canonicalJson(&ctx, .{ .float = 0.0 }));
+    for ([_]f64{ std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64) }) |bad| {
+        try testing.expectEqual(error.InvalidSchema, blk: {
+            if (canonicalJson(&ctx, .{ .float = bad })) |_| break :blk error.TestExpectedError else |err| break :blk err;
+        });
     }
 }

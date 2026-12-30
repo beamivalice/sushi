@@ -482,16 +482,37 @@ pub fn stampPack(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, opts: Opti
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const ctx = try loadContext(a, io, dir);
-    if (try configRevision(a, ctx.config)) |have| if (!std.mem.eql(u8, have.id, opts.id)) {
+    const existing = try configRevision(a, ctx.config);
+    if (existing) |have| if (!std.mem.eql(u8, have.id, opts.id)) {
         report.say("config.json already says pack_revision {s}, not {s}; re-run with --pack-revision {s} or remove the member", .{ have.id, opts.id, have.id });
         return error.RepackStampConflict;
     };
-    try checkNames(ctx.shards, opts.unstamped, opts.shards, report);
+    const effective_unstamped: []const []const u8 = if (existing) |have| blk: {
+        var merged: std.ArrayList([]const u8) = .empty;
+        for (have.unstamped) |name| {
+            var dup = false;
+            for (merged.items) |prev| if (std.mem.eql(u8, prev, name)) {
+                dup = true;
+                break;
+            };
+            if (!dup) try merged.append(a, name);
+        }
+        for (opts.unstamped) |name| {
+            var dup = false;
+            for (merged.items) |prev| if (std.mem.eql(u8, prev, name)) {
+                dup = true;
+                break;
+            };
+            if (!dup) try merged.append(a, name);
+        }
+        break :blk merged.items;
+    } else opts.unstamped;
+    try checkNames(ctx.shards, effective_unstamped, opts.shards, report);
 
     var todo: std.ArrayList(Shard) = .empty;
     var biggest: u64 = 0;
     for (ctx.shards) |s| {
-        if (contains(opts.unstamped, s.name) or !selects(opts.shards, s.name)) continue;
+        if (contains(effective_unstamped, s.name) or !selects(opts.shards, s.name)) continue;
         if (try shardStamp(a, dir, s.name)) |have| {
             if (std.mem.eql(u8, have, opts.id)) {
                 report.skipped += 1;
@@ -504,7 +525,7 @@ pub fn stampPack(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, opts: Opti
         biggest = @max(biggest, s.size);
     }
 
-    const new_config = try stampedConfig(a, ctx.config_raw, opts.id, opts.unstamped);
+    const new_config = try stampedConfig(a, ctx.config_raw, opts.id, effective_unstamped);
     if (todo.items.len == 0 and std.mem.eql(u8, new_config, ctx.config_raw)) return;
     if (todo.items.len > 0) {
         const free = opts.free_bytes orelse (disk_placement.volumeSpaceNear(dir) orelse return error.RepackNoSpace).free;

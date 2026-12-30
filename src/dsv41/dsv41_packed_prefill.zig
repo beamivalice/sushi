@@ -109,11 +109,19 @@ pub fn forwardPrefillRows(
         narrow += @intFromBool(len <= weights.NARROW_ROWS);
     }
 
+    var prev_spans: [max_rows]usize = undefined;
+    for (rows, 0..) |row, i| prev_spans[i] = row.n_spans;
     // No prefix can be published from a partially written ring or history.
-    errdefer for (segs, ctxs) |sg, ctx| {
-        sg.request.dropState();
-        ctx.cache.step = 0;
-    };
+    errdefer {
+        for (rows, prev_spans[0..n]) |row, prev| {
+            for (row.spans[prev..row.n_spans]) |*sp| sp.deinit();
+            row.n_spans = prev;
+        }
+        for (segs, ctxs) |sg, ctx| {
+            sg.request.dropState();
+            ctx.cache.step = 0;
+        }
+    }
 
     // MLA's decode and wide kernels return different HC representations.
     // Never mix them in one layer or exceed the joined decode kernel limit.

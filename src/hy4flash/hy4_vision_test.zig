@@ -1003,3 +1003,44 @@ test "hy4 vision: dynamic attach/encode/detach 5x loop is zero-leak, bit-exact w
         try testing.expectEqual(late0, api.engine.latePipelines());
     }
 }
+
+test "hy4 vision: warmPatchShape aligns non-GEMV patch counts to merge cell multiples" {
+    const gemv_cells: u32 = 8;
+    for ([_]u32{ 1, 2, 3 }) |merge| {
+        const cell = merge * merge;
+        for (0..gemv_cells) |i| {
+            const s = hy4_vision.warmPatchShape(i, gemv_cells, merge);
+            try testing.expectEqual(@as(u32, @intCast(i + 1)), s.cells);
+            try testing.expectEqual(s.cells * cell, s.n);
+        }
+        for (0..8) |k| {
+            const s = hy4_vision.warmPatchShape(gemv_cells + k, gemv_cells, merge);
+            try testing.expect(s.cells >= 1);
+            try testing.expectEqual(s.cells * cell, s.n);
+            try testing.expectEqual(@as(u32, 0), s.n % cell);
+        }
+    }
+    const m3_first = hy4_vision.warmPatchShape(gemv_cells, gemv_cells, 3);
+    try testing.expectEqual(@as(u32, 1), m3_first.cells);
+    try testing.expectEqual(@as(u32, 9), m3_first.n);
+    const m3_60 = hy4_vision.warmPatchShape(gemv_cells + 2, gemv_cells, 3);
+    try testing.expectEqual(@as(u32, 7), m3_60.cells);
+    try testing.expectEqual(@as(u32, 63), m3_60.n);
+}
+
+test "hy4 vision: selectWarmBlock covers mixed per-projection codec combinations" {
+    var seen_bf16: u6 = 0;
+    var seen_fast8: u6 = 0;
+    // Block 0: all fast8 except fc2 (bit 5).
+    try testing.expect(hy4_vision.selectWarmBlock(&seen_bf16, &seen_fast8, 0b011111));
+    // Block 1: identical mask adds no new (slot, codec) pair.
+    try testing.expect(!hy4_vision.selectWarmBlock(&seen_bf16, &seen_fast8, 0b011111));
+    // Block 2: same q (bit 0 = fast8), but fc2 (bit 5) is now fast8 and k (bit 1) is bf16 -> MUST be selected!
+    try testing.expect(hy4_vision.selectWarmBlock(&seen_bf16, &seen_fast8, 0b111101));
+    // Block 3: covers remaining bf16 bits (0, 2, 3, 4).
+    try testing.expect(hy4_vision.selectWarmBlock(&seen_bf16, &seen_fast8, 0b000000));
+    try testing.expectEqual(std.math.maxInt(u6), seen_bf16);
+    try testing.expectEqual(std.math.maxInt(u6), seen_fast8);
+    // Fully covered: no further block selected.
+    try testing.expect(!hy4_vision.selectWarmBlock(&seen_bf16, &seen_fast8, 0b101010));
+}

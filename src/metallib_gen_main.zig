@@ -815,6 +815,22 @@ fn runTool(io: std.Io, a: std.mem.Allocator, argv: []const []const u8) !void {
     }
 }
 
+fn publishCasAtomic(
+    io: std.Io,
+    a: std.mem.Allocator,
+    cwd: std.Io.Dir,
+    out_path: []const u8,
+    cas_path: []const u8,
+) !void {
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand = std.fmt.bytesToHex(rand_bytes, .lower);
+    const tmp_path = try std.fmt.allocPrint(a, "{s}.tmp.{d}.{s}", .{ cas_path, std.c.getpid(), &rand });
+    errdefer cwd.deleteFile(io, tmp_path) catch {};
+    try cwd.copyFile(out_path, cwd, tmp_path, io, .{ .make_path = true, .replace = true });
+    try cwd.rename(tmp_path, cwd, cas_path, io);
+}
+
 fn compileCached(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -852,7 +868,7 @@ fn compileCached(
     try argv.append(a, "-o");
     try argv.append(a, out_path);
     try runTool(io, a, argv.items);
-    try cwd.copyFile(out_path, cwd, cas_path, io, .{ .make_path = true, .replace = true });
+    try publishCasAtomic(io, a, cwd, out_path, cas_path);
 }
 
 fn stitchCached(
@@ -894,7 +910,7 @@ fn stitchCached(
     try argv.append(a, "-o");
     try argv.append(a, out_path);
     try runTool(io, a, argv.items);
-    try cwd.copyFile(out_path, cwd, cas_path, io, .{ .make_path = true, .replace = true });
+    try publishCasAtomic(io, a, cwd, out_path, cas_path);
 }
 
 pub fn main(init: std.process.Init) !void {

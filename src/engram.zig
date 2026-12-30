@@ -573,6 +573,7 @@ pub const Hash = struct {
                 h.rshift[l][c] = rc.s;
                 h.offsets[l][c] = off;
                 off = std.math.add(u64, off, head_p) catch return error.EngramTableRows;
+                if (off > std.math.maxInt(u32)) return error.EngramTableRows;
             }
             if (off != e.rows[l]) return error.EngramTableRows;
         }
@@ -967,6 +968,7 @@ pub const Table = struct {
 
     /// The table `names` resolved from an already-opened `CheckpointCatalog`.
     pub fn openFromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, names: Names, rows: u64, head_dim: u32) !Table {
+        if (rows > std.math.maxInt(u32)) return error.EngramTableSize;
         const w = try locateInCatalog(catalog, names.weight, &.{"F8_E4M3"});
         const s = try locateInCatalog(catalog, names.scale, &.{"F8_E8M0"});
         if (!std.mem.eql(u8, w.file, s.file)) return error.EngramTableSplit;
@@ -980,6 +982,7 @@ pub const Table = struct {
 
     /// The table `names` in the checkpoint at `dir_path`.
     pub fn open(gpa: std.mem.Allocator, dir_path: []const u8, names: Names, rows: u64, head_dim: u32) !Table {
+        if (rows > std.math.maxInt(u32)) return error.EngramTableSize;
         if (CheckpointCatalog.currentFor(dir_path)) |cat| {
             return openFromCatalog(gpa, cat, names, rows, head_dim);
         }
@@ -999,6 +1002,7 @@ pub const Table = struct {
 
     /// The BF16 table `name` resolved from an already-opened `CheckpointCatalog`.
     pub fn openBf16FromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, name: []const u8, rows: u64, head_dim: u32) !Table {
+        if (rows > std.math.maxInt(u32)) return error.EngramTableSize;
         const w = try locateInCatalog(catalog, name, &.{"BF16"});
         if (w.shape[0] != rows) return error.EngramTableSize;
         if (w.shape[1] != head_dim) return error.EngramTableGeometry;
@@ -1010,6 +1014,7 @@ pub const Table = struct {
 
     /// The BF16 table `name` (`[rows, head_dim]`, no scales) in the checkpoint at `dir_path`.
     pub fn openBf16(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) !Table {
+        if (rows > std.math.maxInt(u32)) return error.EngramTableSize;
         if (CheckpointCatalog.currentFor(dir_path)) |cat| {
             return openBf16FromCatalog(gpa, cat, name, rows, head_dim);
         }
@@ -1026,6 +1031,7 @@ pub const Table = struct {
 
     fn openSingleTensorRow(gpa: std.mem.Allocator, dir_path: []const u8, w: TensorAt, rows: u64, head_dim: u32, enc: Table.Encoding) !Table {
         if (head_dim == 0) return error.EngramTableGeometry;
+        if (rows > std.math.maxInt(u32)) return error.EngramTableSize;
         if (w.shape[0] != rows) return error.EngramTableSize;
         const w_row: u32 = switch (enc) {
             .bf16 => blk: {
@@ -6782,4 +6788,31 @@ test "engram: sym_i8_row parallel dequant matches serial bit-for-bit across wide
         Table.dequantSymI8RowParallel(dt, raw_w, n, d, w_row, parallel);
         try testing.expectEqualSlices(u8, serial, parallel);
     }
+}
+
+test "engram: Table open entry points reject row counts above u32 max" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const over: u64 = @as(u64, std.math.maxInt(u32)) + 1;
+
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writePatternShard(io, td.dir, 8);
+    var pbuf: [512]u8 = undefined;
+    const dir = pbuf[0..try td.dir.realPath(io, &pbuf)];
+    var cat = try CheckpointCatalog.open(a, io, dir);
+    defer cat.deinit();
+
+    const dummy_at: Table.TensorAt = .{
+        .file = "model.safetensors",
+        .start = 0,
+        .shape = .{ over, 64 },
+        .dtype = 0,
+    };
+    try expectError(error.EngramTableSize, Table.open(a, dir, layer1, over, 64));
+    try expectError(error.EngramTableSize, Table.openFromCatalog(a, &cat, layer1, over, 64));
+    try expectError(error.EngramTableSize, Table.openBf16(a, dir, layer1.weight, over, 64));
+    try expectError(error.EngramTableSize, Table.openBf16FromCatalog(a, &cat, layer1.weight, over, 64));
+    try expectError(error.EngramTableSize, Table.openSingleTensorRow(a, dir, dummy_at, over, 64, .bf16));
+    try expectError(error.EngramTableSize, Table.openSingleTensorRow(a, dir, dummy_at, over, 62, .sym_i8_row));
 }

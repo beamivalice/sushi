@@ -3030,3 +3030,14 @@ test "repro: cyclic $ref in enum siblings respects visit budget and re-filters r
         }
     }
 }
+
+test "numeric equivalence treats negative zero and zero as identical in const and enum" {
+    const a = testing.allocator;
+    const s1 = "{\"const\":0,\"enum\":[-0.0]}";
+    try testing.expect(try conforms(a, s1, "0"));
+    try testing.expect(!try conforms(a, s1, "1"));
+
+    const s2 = "{\"const\":-0.0,\"enum\":[0]}";
+    try testing.expect(try conforms(a, s2, "0"));
+    try testing.expect(!try conforms(a, s2, "1"));
+}

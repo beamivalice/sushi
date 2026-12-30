@@ -407,6 +407,16 @@ pub const TensorLoc = struct {
     shape: []usize,
 };
 
+fn isSafeRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/') return false;
+    if (std.mem.indexOfAny(u8, path, "\\\x00") != null) return false;
+    var segs = std.mem.splitScalar(u8, path, '/');
+    while (segs.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 pub const SafetensorsSource = struct {
     allocator: std.mem.Allocator,
     root_path: []u8,
@@ -438,10 +448,13 @@ pub const SafetensorsSource = struct {
             while (it.next()) |e| {
                 if (e.value_ptr.* != .string) return error.BadSafetensorsIndex;
                 const fname = e.value_ptr.*.string;
+                if (!isSafeRelativePath(fname)) return error.BadSafetensorsIndex;
                 if (!seen.contains(fname)) {
+                    try shard_names.ensureUnusedCapacity(allocator, 1);
                     const dup = try allocator.dupe(u8, fname);
-                    try shard_names.append(allocator, dup);
+                    errdefer allocator.free(dup);
                     try seen.put(dup, {});
+                    shard_names.appendAssumeCapacity(dup);
                 }
             }
         } else |_| {
@@ -499,12 +512,14 @@ pub const SafetensorsSource = struct {
                 const start = std.math.cast(u64, lo.integer) orelse return error.BadSafetensorsHeader;
                 const end = std.math.cast(u64, hi.integer) orelse return error.BadSafetensorsHeader;
                 if (end < start) return error.BadSafetensorsHeader;
+                const data_start = std.math.add(u64, 8, hdr_len) catch return error.BadSafetensorsHeader;
+                _ = std.math.add(u64, data_start, end) catch return error.BadSafetensorsHeader;
                 try tensors.ensureUnusedCapacity(1);
                 const key = try allocator.dupe(u8, entry.key_ptr.*);
                 errdefer allocator.free(key);
                 tensors.putAssumeCapacity(key, .{
                     .shard_idx = s_idx,
-                    .data_start = 8 + hdr_len,
+                    .data_start = data_start,
                     .start = start,
                     .end = end,
                     .dtype = try allocator.dupe(u8, dt.string),
@@ -534,14 +549,18 @@ pub const SafetensorsSource = struct {
     }
 
     pub fn readRange(self: *const SafetensorsSource, loc: TensorLoc, rel_offset: u64, dst: []u8) !void {
-        if (rel_offset + dst.len > loc.end - loc.start) return error.TruncatedSafetensors;
+        if (loc.end < loc.start) return error.TruncatedSafetensors;
+        const end_rel = std.math.add(u64, rel_offset, dst.len) catch return error.TruncatedSafetensors;
+        if (end_rel > loc.end - loc.start) return error.TruncatedSafetensors;
+        const base_off = std.math.add(u64, loc.data_start, loc.start) catch return error.TruncatedSafetensors;
+        const file_off = std.math.add(u64, base_off, rel_offset) catch return error.TruncatedSafetensors;
         var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const s = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ self.root_path, self.shards[loc.shard_idx] });
         path_buf[s.len] = 0;
         const fd = std.c.open(path_buf[0..s.len :0].ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         if (fd < 0) return error.SourceOpenFailed;
         defer _ = std.c.close(fd);
-        try preadAll(fd, dst, loc.data_start + loc.start + rel_offset);
+        try preadAll(fd, dst, file_off);
     }
 
     /// Streams one routed expert's public weight `[in_dim, out_dim]` in f32 without loading the whole shard.
@@ -557,7 +576,8 @@ pub const SafetensorsSource = struct {
         out_dim: usize,
         dst_public: []f32,
     ) !void {
-        if (dst_public.len != in_dim * out_dim) return error.ShapeMismatch;
+        const elems = std.math.mul(usize, in_dim, out_dim) catch return error.ShapeMismatch;
+        if (dst_public.len != elems) return error.ShapeMismatch;
         var key_buf: [192]u8 = undefined;
         switch (arch) {
             .qwen4_exp => {
@@ -566,11 +586,15 @@ pub const SafetensorsSource = struct {
                 const key = try std.fmt.bufPrint(&key_buf, "{s}.{d}.mlp.experts.{s}", .{ pfx, layer, leaf });
                 const loc = self.tensors.get(key) orelse return error.MissingTensor;
                 if (!std.mem.eql(u8, loc.dtype, "BF16") or loc.shape.len != 3) return error.UnknownDtype;
-                const exp_rows: usize = if (role == .down) out_dim else out_dim * 2;
+                const exp_rows: usize = if (role == .down) out_dim else std.math.mul(usize, out_dim, 2) catch return error.BadShape;
                 if (expert >= loc.shape[0] or loc.shape[1] != exp_rows or loc.shape[2] != in_dim) return error.BadShape;
                 const row_offset: usize = if (role == .up) out_dim else 0;
-                const byte_offset: u64 = @intCast(((expert * exp_rows) + row_offset) * in_dim * 2);
-                const raw_u16 = try allocator.alloc(u16, out_dim * in_dim);
+                const exp_base = std.math.mul(usize, expert, exp_rows) catch return error.BadShape;
+                const total_rows = std.math.add(usize, exp_base, row_offset) catch return error.BadShape;
+                const byte_elems = std.math.mul(usize, total_rows, in_dim) catch return error.BadShape;
+                const byte_off_usize = std.math.mul(usize, byte_elems, 2) catch return error.BadShape;
+                const byte_offset: u64 = std.math.cast(u64, byte_off_usize) orelse return error.BadShape;
+                const raw_u16 = try allocator.alloc(u16, elems);
                 defer allocator.free(raw_u16);
                 try self.readRange(loc, byte_offset, std.mem.sliceAsBytes(raw_u16));
                 try publicFromBf16(raw_u16, out_dim, in_dim, dst_public);
@@ -582,11 +606,15 @@ pub const SafetensorsSource = struct {
                 const key = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.experts.{s}", .{ layer, leaf });
                 const loc = self.tensors.get(key) orelse return error.MissingTensor;
                 if (!std.mem.eql(u8, loc.dtype, "BF16") or loc.shape.len != 3) return error.UnknownDtype;
-                const exp_rows: usize = if (role == .down) out_dim else out_dim * 2;
+                const exp_rows: usize = if (role == .down) out_dim else std.math.mul(usize, out_dim, 2) catch return error.BadShape;
                 if (expert >= loc.shape[0] or loc.shape[1] != exp_rows or loc.shape[2] != in_dim) return error.BadShape;
                 const row_offset: usize = if (role == .up) out_dim else 0;
-                const byte_offset: u64 = @intCast(((expert * exp_rows) + row_offset) * in_dim * 2);
-                const raw_u16 = try allocator.alloc(u16, out_dim * in_dim);
+                const exp_base = std.math.mul(usize, expert, exp_rows) catch return error.BadShape;
+                const total_rows = std.math.add(usize, exp_base, row_offset) catch return error.BadShape;
+                const byte_elems = std.math.mul(usize, total_rows, in_dim) catch return error.BadShape;
+                const byte_off_usize = std.math.mul(usize, byte_elems, 2) catch return error.BadShape;
+                const byte_offset: u64 = std.math.cast(u64, byte_off_usize) orelse return error.BadShape;
+                const raw_u16 = try allocator.alloc(u16, elems);
                 defer allocator.free(raw_u16);
                 try self.readRange(loc, byte_offset, std.mem.sliceAsBytes(raw_u16));
                 try publicFromBf16(raw_u16, out_dim, in_dim, dst_public);
@@ -620,7 +648,9 @@ pub const SafetensorsSource = struct {
         out_dim: usize,
         dst_bf16: []u16,
     ) !void {
-        if (dst_bf16.len != in_dim * out_dim) return error.ShapeMismatch;
+        const elems = std.math.mul(usize, in_dim, out_dim) catch return error.ShapeMismatch;
+        if (dst_bf16.len != elems) return error.ShapeMismatch;
+        if (in_dim == 0 or in_dim % 32 != 0) return error.BadShape;
         var key_buf: [192]u8 = undefined;
         var skey_buf: [192]u8 = undefined;
         const name = switch (role) {
@@ -636,9 +666,11 @@ pub const SafetensorsSource = struct {
         if (!std.mem.eql(u8, wloc.dtype, "I8") or !std.mem.eql(u8, sloc.dtype, "F8_E8M0")) return error.UnknownDtype;
         if (wloc.shape.len != 2 or sloc.shape.len != 2) return error.BadShape;
         if (wloc.shape[0] != out_dim or wloc.shape[1] != in_dim / 2 or sloc.shape[0] != out_dim or sloc.shape[1] != in_dim / 32) return error.BadShape;
-        const w_bytes = try allocator.alloc(u8, out_dim * (in_dim / 2));
+        const w_len = std.math.mul(usize, out_dim, in_dim / 2) catch return error.BadShape;
+        const s_len = std.math.mul(usize, out_dim, in_dim / 32) catch return error.BadShape;
+        const w_bytes = try allocator.alloc(u8, w_len);
         defer allocator.free(w_bytes);
-        const s_bytes = try allocator.alloc(u8, out_dim * (in_dim / 32));
+        const s_bytes = try allocator.alloc(u8, s_len);
         defer allocator.free(s_bytes);
         try self.readRange(wloc, 0, w_bytes);
         try self.readRange(sloc, 0, s_bytes);
@@ -648,12 +680,13 @@ pub const SafetensorsSource = struct {
     /// A dense linear `<base>.weight` `[out, in]` as the public `[in, out]` f32: BF16, or F8_E4M3 codes with one
     /// F8_E8M0 scale per square block (the block from the scale's shape: DeepSeek-V4.1's are 32 x 32).
     pub fn readLinearPublic(self: *const SafetensorsSource, allocator: std.mem.Allocator, base: []const u8, out_dim: usize, in_dim: usize, dst_public: []f32) !void {
-        if (dst_public.len != in_dim * out_dim) return error.ShapeMismatch;
+        const elems = std.math.mul(usize, in_dim, out_dim) catch return error.ShapeMismatch;
+        if (dst_public.len != elems) return error.ShapeMismatch;
         var key_buf: [192]u8 = undefined;
         const wloc = self.tensors.get(try std.fmt.bufPrint(&key_buf, "{s}.weight", .{base})) orelse return error.MissingTensor;
         if (wloc.shape.len != 2 or wloc.shape[0] != out_dim or wloc.shape[1] != in_dim) return error.BadShape;
         if (std.mem.eql(u8, wloc.dtype, "BF16")) {
-            const raw = try allocator.alloc(u16, out_dim * in_dim);
+            const raw = try allocator.alloc(u16, elems);
             defer allocator.free(raw);
             try self.readRange(wloc, 0, std.mem.sliceAsBytes(raw));
             return publicFromBf16(raw, out_dim, in_dim, dst_public);
@@ -678,13 +711,14 @@ pub const SafetensorsSource = struct {
         };
         if ((std.math.divCeil(usize, out_dim, block) catch return error.BadShape) != s_rows or
             (std.math.divCeil(usize, in_dim, block) catch return error.BadShape) != s_cols) return error.BadShape;
-        const codes = try allocator.alloc(u8, out_dim * in_dim);
+        const s_elems = std.math.mul(usize, s_rows, s_cols) catch return error.BadShape;
+        const codes = try allocator.alloc(u8, elems);
         defer allocator.free(codes);
-        const scale_codes = try allocator.alloc(u8, s_rows * s_cols);
+        const scale_codes = try allocator.alloc(u8, s_elems);
         defer allocator.free(scale_codes);
         try self.readRange(wloc, 0, codes);
         try self.readRange(sloc, 0, scale_codes);
-        const scales = try allocator.alloc(f32, s_rows * s_cols);
+        const scales = try allocator.alloc(f32, s_elems);
         defer allocator.free(scales);
         for (scales, scale_codes) |*o, c| o.* = try e8m0Value(c);
         const tile = 32;
@@ -720,14 +754,19 @@ pub const SafetensorsSource = struct {
         in_dim: usize,
         dst_public: []f32,
     ) !void {
+        const elems = std.math.mul(usize, in_dim, out_dim) catch return error.ShapeMismatch;
+        if (dst_public.len != elems) return error.ShapeMismatch;
+        if (in_dim == 0 or in_dim % 32 != 0) return error.BadShape;
         const wloc = self.tensors.get(weight_key) orelse return error.MissingTensor;
         const sloc = self.tensors.get(scale_key) orelse return error.MissingTensor;
         if (!std.mem.eql(u8, wloc.dtype, weight_dtype) or !std.mem.eql(u8, sloc.dtype, scale_dtype)) return error.UnknownDtype;
         if (wloc.shape.len != 2 or sloc.shape.len != 2) return error.BadShape;
         if (wloc.shape[0] != out_dim or wloc.shape[1] != in_dim / 2 or sloc.shape[0] != out_dim or sloc.shape[1] != in_dim / 32) return error.BadShape;
-        const w_bytes = try allocator.alloc(u8, out_dim * (in_dim / 2));
+        const w_len = std.math.mul(usize, out_dim, in_dim / 2) catch return error.BadShape;
+        const s_len = std.math.mul(usize, out_dim, in_dim / 32) catch return error.BadShape;
+        const w_bytes = try allocator.alloc(u8, w_len);
         defer allocator.free(w_bytes);
-        const s_bytes = try allocator.alloc(u8, out_dim * (in_dim / 32));
+        const s_bytes = try allocator.alloc(u8, s_len);
         defer allocator.free(s_bytes);
         try self.readRange(wloc, 0, w_bytes);
         try self.readRange(sloc, 0, s_bytes);
@@ -1263,4 +1302,68 @@ test "source: FP8 readLinearPublic infers partial square tile blocks and refuses
             try expectError(error.BadShape, src.readLinearPublic(t.allocator, "bad", bc[0], bc[1], got));
         }
     }
+}
+
+test "source: safetensors index rejects path traversal shard names" {
+    const t = std.testing;
+    const io = t.io;
+    const bad_names = [_][]const u8{
+        "../secret.safetensors",
+        "/etc/passwd",
+        "sub/../escape.safetensors",
+        "sub//dup.safetensors",
+        "sub/./cur.safetensors",
+        "sub\\\\win.safetensors",
+        "",
+    };
+    for (bad_names) |bad| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const idx = try std.fmt.allocPrint(t.allocator, "{{\"weight_map\":{{\"w\":\"{s}\"}}}}", .{bad});
+        defer t.allocator.free(idx);
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx });
+        try expectError(error.BadSafetensorsIndex, SafetensorsSource.open(t.allocator, io, tmp.dir));
+    }
+}
+
+test "source: overflowing rel_offset and dimension products fail safely" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const hdr =
+        \\{"model.language_model.layers.0.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[1,2,2],"data_offsets":[0,8]},"model.layers.0.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[1,2,2],"data_offsets":[8,16]},"lin.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[16,24]}}
+    ;
+    var bytes: [8 + hdr.len + 24]u8 = @splat(0);
+    std.mem.writeInt(u64, bytes[0..8], hdr.len, .little);
+    @memcpy(bytes[8..][0..hdr.len], hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &bytes });
+
+    var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+    defer src.deinit();
+
+    const loc = src.tensors.get("lin.weight").?;
+    var buf: [4]u8 = undefined;
+    try expectError(error.TruncatedSafetensors, src.readRange(loc, std.math.maxInt(u64) - 1, &buf));
+
+    const big: usize = (@as(usize, 1) << 33);
+    var empty: [0]f32 = .{};
+    try expectError(error.ShapeMismatch, src.readExpertPublic(t.allocator, .qwen4_exp, 0, false, .gate, 0, big, big, &empty));
+    try expectError(error.ShapeMismatch, src.readExpertPublic(t.allocator, .hy_v4_flash, 0, false, .gate, 0, big, big, &empty));
+    try expectError(error.ShapeMismatch, src.readLinearPublic(t.allocator, "lin", big, big, &empty));
+
+    // Non-overflowing product matching dst_public.len == 0 still trips BadShape on out_dim * 2 overflow.
+    const half_max: usize = (std.math.maxInt(usize) / 2) + 1;
+    try expectError(error.BadShape, src.readExpertPublic(t.allocator, .qwen4_exp, 0, false, .gate, 0, 0, half_max, &empty));
+    try expectError(error.BadShape, src.readExpertPublic(t.allocator, .hy_v4_flash, 0, false, .gate, 0, 0, half_max, &empty));
+
+    // MXFP4 readers reject zero or non-multiple-of-32 in_dim before dividing or looking up tensors.
+    var empty_bf16: [0]u16 = .{};
+    try expectError(error.BadShape, src.readExpertPublicBf16(t.allocator, 0, false, .gate, 0, 0, 1, &empty_bf16));
+    try expectError(error.BadShape, src.readExpertPublic(t.allocator, .deepseek_v41, 0, false, .gate, 0, 0, 1, &empty));
+    var out_small: [16]u16 = undefined;
+    try expectError(error.BadShape, src.readExpertPublicBf16(t.allocator, 0, false, .gate, 0, 16, 1, &out_small));
+    var out_small_f32: [16]f32 = undefined;
+    try expectError(error.BadShape, src.readExpertPublic(t.allocator, .deepseek_v41, 0, false, .gate, 0, 16, 1, &out_small_f32));
 }

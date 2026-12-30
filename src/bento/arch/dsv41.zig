@@ -1513,6 +1513,14 @@ fn buildConfig(a: std.mem.Allocator, dec: format.Decode, source_config: []const 
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 }
 
+fn engramDstName(a: std.mem.Allocator, shard_name: []const u8) ![]u8 {
+    const dst = try std.fmt.allocPrint(a, "engram-{s}", .{shard_name});
+    for (dst["engram-".len..]) |*c| {
+        if (c.* == '/') c.* = '-';
+    }
+    return dst;
+}
+
 /// The Engram tables, untouched: each source shard holding one is cloned (copy-on-write) under a name the
 /// resident loader skips; the index points the table at it. Returns the summed tensor byte length.
 fn cloneEngram(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, opts: *const Options, out: std.Io.Dir, entries: *std.ArrayList(pack.IndexEntry)) !u64 {
@@ -1528,7 +1536,7 @@ fn cloneEngram(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsS
         if (std.mem.indexOf(u8, e.key_ptr.*, ".engram.embed.") == null) continue;
         const shard_name = src.shards[e.value_ptr.shard_idx];
         const dst_name: []const u8 = cloned.get(shard_name) orelse blk: {
-            const name = try std.fmt.allocPrint(a, "engram-{s}", .{shard_name});
+            const name = try engramDstName(a, shard_name);
             errdefer a.free(name);
             if (!exists(io, out, name)) {
                 var sd = try std.Io.Dir.cwd().openDir(io, opts.model_dir, .{});

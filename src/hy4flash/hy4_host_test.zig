@@ -1886,3 +1886,122 @@ test "hy4 packed prefill: boundedLiveMatchPos covers >1024 and >64K continuation
     sv.skip_prefix_cache = true;
     try testing.expect(!packed_prefill.liveSeatHintEligible(&sv));
 }
+
+test "hy4 engram: Hash.initWithPrimes and hy4_config.parseText enforce u32 row limit" {
+    const engram_types = @import("../engram_types.zig");
+    var geo: engram_store.Geometry = .{
+        .n = 1,
+        .seed = 0,
+        .max_ngram = 2,
+        .vocab_size = 120832,
+        .heads = 2,
+        .head_dim = 96,
+        .pad_id = 0,
+        .compressed_vocab = 120832,
+    };
+    const max_u32: u64 = std.math.maxInt(u32);
+    var primes: [engram_store.max_modules][engram_store.MAX_COLS]u64 = @splat(@splat(0));
+
+    geo.rows[0] = max_u32 + 1;
+    primes[0][0] = max_u32 - 16;
+    primes[0][1] = 17;
+    try expectError(error.EngramTableRows, engram_types.Hash.initWithPrimes(geo, 0, &primes));
+
+    geo.rows[0] = max_u32;
+    primes[0][0] = max_u32 - 17;
+    primes[0][1] = 17;
+    const h = try engram_types.Hash.initWithPrimes(geo, 0, &primes);
+    try testing.expectEqual(@as(u64, max_u32 - 17), h.offsets[0][1]);
+
+    const rel = try hy4_config.parseText(hy4_config.release_config);
+    const rest = rel.engram.rows[0] - 10312007;
+    var ok_buf: [32]u8 = undefined;
+    var bad_buf: [32]u8 = undefined;
+    const ok_str = try std.fmt.bufPrint(&ok_buf, "{d}", .{max_u32 - rest});
+    const bad_str = try std.fmt.bufPrint(&bad_buf, "{d}", .{max_u32 - rest + 1});
+    const cfg_ok = try parseEdited("10312007", ok_str);
+    try testing.expectEqual(max_u32, cfg_ok.engram.rows[0]);
+    try expectError(error.UnsupportedHy4Config, parseEdited("10312007", bad_str));
+}
+
+test "hy4 macro: bufferFootprintWithEngram and bufferFootprintWave cover BF16 and sym_i8_row staging" {
+    const hy4_macro = @import("hy4_macro.zig");
+    const c_bf16 = try hy4_config.parseText(hy4_config.release_config);
+    const c_i8 = try parseEdited("\"dtype\": \"bfloat16\",", "\"dtype\": \"bfloat16\", \"engram_tables\": \"sym_i8_row\",");
+    try testing.expectEqual(@as(u32, 192), c_bf16.engram.rowBytes());
+    try testing.expectEqual(@as(u32, 98), c_i8.engram.rowBytes());
+
+    const step: usize = 4096;
+    const cols = c_bf16.engram.primeCount();
+    const base = hy4_macro.bufferFootprint(step, c_bf16.dim, c_bf16.hc_mult, c_bf16.top_k);
+    const wave_base = hy4_macro.bufferFootprintWave(step, c_bf16.dim, c_bf16.hc_mult, c_bf16.moe_inter, 2, c_bf16.top_k, 0, 0, 0);
+
+    for ([_]u32{ c_bf16.engram.rowBytes(), c_i8.engram.rowBytes() }) |rb| {
+        const want_min: u64 = @as(u64, step) * c_bf16.engram.n * cols * (@as(u64, rb) + 4);
+        const with_e = hy4_macro.bufferFootprintWithEngram(step, c_bf16.dim, c_bf16.hc_mult, c_bf16.top_k, c_bf16.engram.n, cols, rb);
+        const wave_e = hy4_macro.bufferFootprintWave(step, c_bf16.dim, c_bf16.hc_mult, c_bf16.moe_inter, 2, c_bf16.top_k, c_bf16.engram.n, cols, rb);
+        try testing.expect(with_e.per_chunk - base.per_chunk >= want_min);
+        try testing.expect(wave_e.per_chunk - wave_base.per_chunk >= want_min);
+    }
+}
+
+test "hy4 load: scanTpSplit deduplicates shadowed tensors across unindexed multi-shard catalogs" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const catalog_mod = @import("../checkpoint_catalog.zig");
+    const hy4_load = @import("hy4_load.zig");
+
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    const v = c.vision.?;
+    var cfg: model.ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .has_vision = true,
+        .tp = .{ .rank = 0, .size = 2 },
+    };
+    hy4_config.set(&cfg, c);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    for ([_][]const u8{ "model-00001.safetensors", "model-00002.safetensors" }) |fname| {
+        var hdr: std.ArrayList(u8) = .empty;
+        defer hdr.deinit(a);
+        try hdr.append(a, '{');
+        var off: u64 = 0;
+        var first = true;
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "model.norm.weight", "BF16", 2, &.{c.dim});
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "vit.embeddings.patch_embedding.weight", "BF16", 2, &.{ v.hidden, 3, v.patch, v.patch });
+        try hdr.append(a, '}');
+        const raw = try a.alloc(u8, 8 + hdr.items.len);
+        defer a.free(raw);
+        std.mem.writeInt(u64, raw[0..8], hdr.items.len, .little);
+        @memcpy(raw[8..], hdr.items);
+        try tmp.dir.writeFile(io, .{ .sub_path = fname, .data = raw });
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var cat = try catalog_mod.CheckpointCatalog.openWithOptions(a, io, dir_path, .{ .strict_file_bounds = false });
+    defer cat.deinit();
+
+    const want_trunk: u64 = @as(u64, c.dim) * 2;
+    const want_vision: u64 = @as(u64, v.hidden) * 3 * v.patch * v.patch * 2;
+    const split = (try hy4_load.catalogResidentSplit(a, &cat, &cfg, true, true, false, false)).?;
+    try testing.expectEqual(want_trunk, split.trunk);
+    try testing.expectEqual(want_vision, split.vision);
+}
+
+test "hy4 packed prefill: rollbackRows clears appended spans and preserves prior spans" {
+    const packed_prefill = @import("hy4_packed_prefill.zig");
+    const Row = @import("../model_handle.zig").PrefilledRow;
+    var r0: Row = .{ .n_spans = 2, .spans = .{ .{ .len = 4 }, .{ .len = 8 } } };
+    var r1: Row = .{ .n_spans = 1, .spans = .{ .{ .len = 5 }, .{} } };
+    const rows = [_]*Row{ &r0, &r1 };
+    const prev = [_]usize{ 1, 0 };
+    packed_prefill.rollbackRows(&rows, &prev);
+    try testing.expectEqual(@as(usize, 1), r0.n_spans);
+    try testing.expectEqual(@as(usize, 4), r0.spans[0].len);
+    try testing.expectEqual(@as(usize, 0), r0.spans[1].len);
+    try testing.expectEqual(@as(usize, 0), r1.n_spans);
+    try testing.expectEqual(@as(usize, 0), r1.spans[0].len);
+}

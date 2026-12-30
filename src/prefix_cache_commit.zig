@@ -1971,7 +1971,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 var trimmed_ok = false;
                 var decline: TrimDecline = .no_restorable_prefix;
                 var decline_err: ?anyerror = null;
-                var limit = if (eff_media_start) |ms| @min(tokens.len, ms) else tokens.len;
+                var limit = if (eff_media_start) |ms|
+                    @min(tokens.len, ms)
+                else if (eff_vision_key != 0)
+                    (if (eff_media_chain.len > 0) @min(tokens.len, eff_media_chain[0].start) else 0)
+                else
+                    tokens.len;
                 var inputs_logged = false;
                 trim_blk: while (true) {
                     const row_bytes = snapshotRowBytes(&new_snap);

@@ -852,7 +852,7 @@ pub fn respellMatchSegmented(
             // the run with a matching adjacent media span.
             const r_next = got.record + span.len;
             const p_next = span.start + span.len;
-            const record_continues_run = r_next < r_cap and record[r_next] == p_atom[0] and sp.isSpecial(record[r_next]);
+            const record_continues_run = r_next < record.len and record[r_next] == p_atom[p_atom.len - 1] and sp.isSpecial(record[r_next]);
             if (record_continues_run) {
                 const next_adjacent = s_idx + 1 < prompt_spans.len and prompt_spans[s_idx + 1].start == p_next;
                 if (p_next >= p_cap or prompt[p_next] != record[r_next] or !next_adjacent) {
@@ -2631,4 +2631,53 @@ test "repro: mediaShareLimit leaks post-media rows when req_start is null with m
 
     // Case C: equal-key shifted media request with req_start = null and chain[0].start = 50 vs entry_start = 10.
     try t.expectEqual(@as(?usize, 10), mediaShareLimit(0xBB, 10, 0xBB, null, &chain));
+}
+
+test "respellMatchSegmented partial-run guard checks full record and span tail token" {
+    const t = std.testing;
+    const a = t.allocator;
+    const opener: u32 = 8; // distinct special token
+    const P: u32 = 9; // special placeholder token
+
+    // 1-span run with r_cap < record.len: record[2] still continues the placeholder run past r_cap.
+    {
+        const prompt = [_]u32{ 12, P, P };
+        const record = [_]u32{ 10, 11, P, P, P };
+        const spans = [_]MediaSpan{.{ .start = 1, .len = 2, .key = 0x11 }};
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const m = try respellMatchSegmented(a, &prompt, prompt.len, &record, 4, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(@as(usize, 0), m.matched_spans);
+        try t.expectEqual(@as(usize, 1), m.prompt);
+        try t.expectEqual(@as(usize, 2), m.record);
+    }
+
+    // 2-span adjacent run with r_cap < record.len: record[4] continues past r_cap, so both spans roll back.
+    {
+        const prompt = [_]u32{ 12, P, P, P, P };
+        const record = [_]u32{ 10, 11, P, P, P, P, P };
+        const spans = [_]MediaSpan{
+            .{ .start = 1, .len = 2, .key = 0x11 },
+            .{ .start = 3, .len = 2, .key = 0x22 },
+        };
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const m = try respellMatchSegmented(a, &prompt, prompt.len, &record, 6, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(@as(usize, 0), m.matched_spans);
+        try t.expectEqual(@as(usize, 1), m.prompt);
+        try t.expectEqual(@as(usize, 2), m.record);
+    }
+
+    // Non-uniform [opener, P, P] media atom: guard must compare against the atom's trailing token P, not opener.
+    {
+        const prompt = [_]u32{ 12, opener, P, P };
+        const record = [_]u32{ 10, 11, opener, P, P, P };
+        const spans = [_]MediaSpan{.{ .start = 1, .len = 3, .key = 0x33 }};
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const m = try respellMatchSegmented(a, &prompt, prompt.len, &record, record.len, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(@as(usize, 0), m.matched_spans);
+        try t.expectEqual(@as(usize, 1), m.prompt);
+        try t.expectEqual(@as(usize, 2), m.record);
+    }
 }

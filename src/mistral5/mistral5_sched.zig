@@ -175,10 +175,18 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
     const total = layout.total;
     const pp = group_sched.ScopedPassPhase.enter(.prefill, n, total);
     defer pp.end();
-    errdefer for (groups, ctxs) |g, ctx| {
-        g.req.reset();
-        ctx.cache.step = 0;
-    };
+    var prev_spans: [types.max_batch]usize = undefined;
+    for (rows, 0..) |row, i| prev_spans[i] = row.n_spans;
+    errdefer {
+        for (rows, prev_spans[0..n]) |row, prev| {
+            for (row.spans[prev..row.n_spans]) |*sp| sp.deinit();
+            row.n_spans = prev;
+        }
+        for (groups, ctxs) |g, ctx| {
+            g.req.reset();
+            ctx.cache.step = 0;
+        }
+    }
     var goals: [types.max_batch]usize = undefined;
     var resets: [types.max_batch]bool = undefined;
     var will_reserve = false;
