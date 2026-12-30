@@ -143,6 +143,61 @@ pub const History = struct {
     }
 };
 
+/// Descending scan of `prompt[lo..hi+1]` for 3-gram `(ctx0, ctx1, ctx2)` followed by a token, observing the
+/// token after each match; `lo >= 2` and `hi + 1 < prompt.len`. Same order and stop rule as `History.at`.
+fn scanPrompt3Desc(prompt: []const u32, lo: usize, hi: usize, ctx0: u32, ctx1: u32, ctx2: u32, votes: *Top2) void {
+    var p = hi + 1;
+    while (p > lo and votes.total < 32) {
+        if (p - lo >= 8) {
+            const start = p - 8;
+            const chunk: @Vector(8, u32) = prompt[start..][0..8].*;
+            if (@reduce(.Or, chunk == @as(@Vector(8, u32), @splat(ctx2)))) {
+                var j: usize = 8;
+                while (j > 0) : (j -= 1) {
+                    const idx = start + j - 1;
+                    if (prompt[idx] == ctx2 and prompt[idx - 1] == ctx1 and prompt[idx - 2] == ctx0) {
+                        votes.observe(prompt[idx + 1], idx + 1);
+                        if (votes.total >= 32) return;
+                    }
+                }
+            }
+            p = start;
+        } else {
+            p -= 1;
+            if (prompt[p] == ctx2 and prompt[p - 1] == ctx1 and prompt[p - 2] == ctx0) {
+                votes.observe(prompt[p + 1], p + 1);
+            }
+        }
+    }
+}
+
+/// Descending scan of `prompt[lo..hi+1]` for 2-gram `(b0, b1)` followed by a token; `lo >= 1`, `hi + 1 < prompt.len`.
+fn scanPrompt2Desc(prompt: []const u32, lo: usize, hi: usize, b0: u32, b1: u32, votes: *Top2) void {
+    var p = hi + 1;
+    while (p > lo and votes.total < 32) {
+        if (p - lo >= 8) {
+            const start = p - 8;
+            const chunk: @Vector(8, u32) = prompt[start..][0..8].*;
+            if (@reduce(.Or, chunk == @as(@Vector(8, u32), @splat(b1)))) {
+                var j: usize = 8;
+                while (j > 0) : (j -= 1) {
+                    const idx = start + j - 1;
+                    if (prompt[idx] == b1 and prompt[idx - 1] == b0) {
+                        votes.observe(prompt[idx + 1], idx + 1);
+                        if (votes.total >= 32) return;
+                    }
+                }
+            }
+            p = start;
+        } else {
+            p -= 1;
+            if (prompt[p] == b1 and prompt[p - 1] == b0) {
+                votes.observe(prompt[p + 1], p + 1);
+            }
+        }
+    }
+}
+
 pub const GlobalMatch = struct { len: usize, suffix: u32 };
 
 const Tally = runtime_cells.LookupTally;
@@ -408,12 +463,24 @@ pub fn hsaFallbackDraft(h: History, drafts: []u32, cap: usize) Pick {
         const ctx1 = h.at(n - 2);
         const ctx2 = h.at(n - 1);
         var votes: Top2 = .{};
-        var pos: usize = n - 1;
         const scan_lo: usize = n -| 65536;
-        while (pos > scan_lo + 2 and votes.total < 32) {
-            pos -= 1;
-            if (h.at(pos) == ctx2 and h.at(pos - 1) == ctx1 and h.at(pos - 2) == ctx0) {
-                votes.observe(h.at(pos + 1), pos + 1);
+        const min_pos = scan_lo + 2;
+        const last_pos = n - 2;
+        const bulk_hi = if (h.prompt.len >= 2) @min(last_pos, h.prompt.len - 2) else 0;
+        if (h.prompt.len >= 2 and min_pos <= bulk_hi) {
+            var pos = last_pos;
+            while (pos > bulk_hi and votes.total < 32) : (pos -= 1) {
+                if (h.at(pos) == ctx2 and h.at(pos - 1) == ctx1 and h.at(pos - 2) == ctx0) {
+                    votes.observe(h.at(pos + 1), pos + 1);
+                }
+            }
+            if (votes.total < 32) scanPrompt3Desc(h.prompt, min_pos, bulk_hi, ctx0, ctx1, ctx2, &votes);
+        } else {
+            var pos = last_pos;
+            while (pos >= min_pos and votes.total < 32) : (pos -= 1) {
+                if (h.at(pos) == ctx2 and h.at(pos - 1) == ctx1 and h.at(pos - 2) == ctx0) {
+                    votes.observe(h.at(pos + 1), pos + 1);
+                }
             }
         }
 
@@ -459,12 +526,24 @@ pub fn hsaFallbackDraft(h: History, drafts: []u32, cap: usize) Pick {
         const b0 = h.at(n - 2);
         const b1 = h.at(n - 1);
         var votes: Top2 = .{};
-        var pos: usize = n - 1;
         const lo2 = n -| 16384;
-        while (pos > lo2 + 1 and votes.total < 32) {
-            pos -= 1;
-            if (h.at(pos) == b1 and h.at(pos - 1) == b0) {
-                votes.observe(h.at(pos + 1), pos + 1);
+        const min_pos2 = lo2 + 1;
+        const last_pos2 = n - 2;
+        const bulk_hi2 = if (h.prompt.len >= 2) @min(last_pos2, h.prompt.len - 2) else 0;
+        if (h.prompt.len >= 2 and min_pos2 <= bulk_hi2) {
+            var pos = last_pos2;
+            while (pos > bulk_hi2 and votes.total < 32) : (pos -= 1) {
+                if (h.at(pos) == b1 and h.at(pos - 1) == b0) {
+                    votes.observe(h.at(pos + 1), pos + 1);
+                }
+            }
+            if (votes.total < 32) scanPrompt2Desc(h.prompt, min_pos2, bulk_hi2, b0, b1, &votes);
+        } else {
+            var pos = last_pos2;
+            while (pos >= min_pos2 and votes.total < 32) : (pos -= 1) {
+                if (h.at(pos) == b1 and h.at(pos - 1) == b0) {
+                    votes.observe(h.at(pos + 1), pos + 1);
+                }
             }
         }
         const recent_2of2 = votes.cnt1 == 2 and votes.total == 2 and votes.pos1 > h.prompt.len and (n - votes.pos1) <= 512;
@@ -791,6 +870,56 @@ test "global_tokens defaults to 0 with zero global allocation; opt-in global ind
     deinitGlobal();
     try testing.expectEqual(@as(usize, 0), st.index.toks.items.len);
     try testing.expect(st.tri == null);
+}
+
+test "hsaFallbackDraft: long prompt bulk scan matches the windowed scan for 3-grams and 2-grams" {
+    resetForTest();
+    defer resetForTest();
+    const a = testing.allocator;
+    const n: usize = 70000;
+    const prompt = try a.alloc(u32, n);
+    defer a.free(prompt);
+    @memset(prompt, 5);
+    // Outside the 65536-token 3-gram window: must not vote.
+    prompt[10] = 1;
+    prompt[11] = 2;
+    prompt[12] = 3;
+    prompt[13] = 99;
+    // Inside the bulk prompt region: two 70s and one 60; descending order keeps 70's majority.
+    prompt[50000] = 1;
+    prompt[50001] = 2;
+    prompt[50002] = 3;
+    prompt[50003] = 60;
+    prompt[60000] = 1;
+    prompt[60001] = 2;
+    prompt[60002] = 3;
+    prompt[60003] = 70;
+    prompt[65000] = 1;
+    prompt[65001] = 2;
+    prompt[65002] = 3;
+    prompt[65003] = 70;
+    var drafts: [4]u32 = @splat(0);
+    const h3: History = .{ .prompt = prompt, .generated = &.{ 1, 2 }, .t1 = 3 };
+    const pick3 = hsaFallbackDraft(h3, &drafts, drafts.len);
+    try testing.expect(pick3.k >= 1);
+    try testing.expectEqual(@as(u32, 70), drafts[0]);
+
+    // No 3-gram match: 2-gram (1,2) majority in the bulk region drafts 80.
+    @memset(prompt, 5);
+    prompt[50000] = 1;
+    prompt[50001] = 2;
+    prompt[50002] = 80;
+    prompt[55000] = 1;
+    prompt[55001] = 2;
+    prompt[55002] = 80;
+    prompt[60000] = 1;
+    prompt[60001] = 2;
+    prompt[60002] = 80;
+    @memset(&drafts, 0);
+    const h2: History = .{ .prompt = prompt, .generated = &.{1}, .t1 = 2 };
+    const pick2 = hsaFallbackDraft(h2, &drafts, drafts.len);
+    try testing.expect(pick2.k >= 1);
+    try testing.expectEqual(@as(u32, 80), drafts[0]);
 }
 
 test "hsaFallbackDraft: 3rd distinct token majority beats earlier 1-off noise via Misra-Gries Top2 tracking" {
