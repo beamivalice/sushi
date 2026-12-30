@@ -4318,12 +4318,12 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     try t.expect(!dsv41_moe.isTightResidency(32, 64));
     try t.expect(!dsv41_moe.isTightResidency(234, 384));
     try t.expectEqual(!nax, dsv41_moe.prefetchRow1OnFor(false, false));
-    try t.expectEqual(!nax, dsv41_moe.prefetchRow1OnFor(false, true));
+    try t.expect(dsv41_moe.prefetchRow1OnFor(false, true));
     try t.expectEqual(!nax, dsv41_moe.prefetchRow1OnFor(true, false));
     try t.expect(dsv41_moe.prefetchRow1OnFor(true, true));
     try t.expectEqual(@as(u8, if (nax) 6 else 7), dsv41_moe.effectivePrefetchLead(3, 1, true, true));
     try t.expectEqual(@as(u8, if (nax) 3 else 7), dsv41_moe.effectivePrefetchLead(3, 1, true, false));
-    try t.expectEqual(@as(u8, if (nax) 3 else 7), dsv41_moe.effectivePrefetchLead(3, 1, false, true));
+    try t.expectEqual(@as(u8, if (nax) 6 else 7), dsv41_moe.effectivePrefetchLead(3, 1, false, true));
     m.prefetch_lead_rows = 0;
     eng.cache_bias = 0.5;
     const k_bias = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);

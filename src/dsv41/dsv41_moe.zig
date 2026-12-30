@@ -1246,11 +1246,11 @@ pub fn isTightResidency(slots_per_layer: u32, experts: u32) bool {
 }
 
 /// Whether 1-row SSD expert prefetch is active for a target layer.
-/// Defaults on for non-NAX GPUs (all bias modes) and for NAX GPUs only when `--expert-cache-bias > 0`
-/// and cache residency is tight (<50% resident, e.g. 64 GB); at high residency (e.g. 96 GB, ~61%
-/// resident) cache hit rate is ~99% so 1-row P1 prefetch adds net overhead.
+/// Defaults on for non-NAX GPUs and for NAX GPUs when cache residency is tight (<50% resident);
+/// at high residency cache hit rate is high enough that 1-row P1 prefetch adds net overhead.
 pub fn prefetchRow1OnFor(cache_bias_on: bool, tight_residency: bool) bool {
-    return envBoolDefault("SUSHI_DSV41_PREFETCH_ROW1", !exl3.kernels.gemmNaxOn() or (cache_bias_on and tight_residency));
+    _ = cache_bias_on;
+    return envBoolDefault("SUSHI_DSV41_PREFETCH_ROW1", !exl3.kernels.gemmNaxOn() or tight_residency);
 }
 
 pub fn prefetchRow1Early() bool {
