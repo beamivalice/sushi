@@ -215,11 +215,9 @@ pub fn gelu(x: f32) f32 {
 }
 const Rope = struct { cos: Arr, sin: Arr };
 
-fn tables(a: Allocator, o: *Ops, h: u32, w: u32) !Rope {
+fn fillRope(buf: []f32, h: u32, w: u32) void {
     const n = h * w;
     const plane = n * (hd / 2);
-    const buf = try a.alloc(f32, 2 * plane);
-    defer a.free(buf);
     for (0..hd / 2) |j| {
         const freq = angle(1, 1, j);
         for (0..n) |i| {
@@ -228,6 +226,63 @@ fn tables(a: Allocator, o: *Ops, h: u32, w: u32) !Rope {
             buf[plane + i * 64 + j] = @sin(t);
         }
     }
+}
+
+/// Small host-side LRU of RoPE cos/sin tables keyed by patch grid, bounded to two grids.
+const RopeCache = struct {
+    const capacity = 2;
+    const Entry = struct { h: u32, w: u32, buf: []f32 };
+    mu: std.Io.Mutex = .init,
+    entries: [capacity]?Entry = @splat(null),
+    next: usize = 0,
+
+    fn lock(self: *RopeCache) void {
+        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    }
+    fn unlock(self: *RopeCache) void {
+        self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    }
+    fn load(self: *RopeCache, dst: []f32, h: u32, w: u32) bool {
+        self.lock();
+        defer self.unlock();
+        for (self.entries) |entry| {
+            const e = entry orelse continue;
+            if (e.h == h and e.w == w and e.buf.len == dst.len) {
+                @memcpy(dst, e.buf);
+                return true;
+            }
+        }
+        return false;
+    }
+    fn store(self: *RopeCache, a: Allocator, src: []const f32, h: u32, w: u32) void {
+        const copy = a.dupe(f32, src) catch return;
+        self.lock();
+        defer self.unlock();
+        for (self.entries) |entry| if (entry) |e| if (e.h == h and e.w == w) {
+            a.free(copy);
+            return;
+        };
+        if (self.entries[self.next]) |old| a.free(old.buf);
+        self.entries[self.next] = .{ .h = h, .w = w, .buf = copy };
+        self.next = (self.next + 1) % capacity;
+    }
+    fn deinit(self: *RopeCache, a: Allocator) void {
+        self.lock();
+        defer self.unlock();
+        for (&self.entries) |*entry| {
+            if (entry.*) |e| a.free(e.buf);
+            entry.* = null;
+        }
+        self.next = 0;
+    }
+};
+
+fn tables(a: Allocator, o: *Ops, h: u32, w: u32) !Rope {
+    const n = h * w;
+    const plane = n * (hd / 2);
+    const buf = try a.alloc(f32, 2 * plane);
+    defer a.free(buf);
+    fillRope(buf, h, w);
     const shape = [_]c_int{ @intCast(n), 1, 64, 1 };
     return .{ .cos = try o.own(try api.newData(buf.ptr, &shape, .float32)), .sin = try o.own(try api.newData(buf[plane..].ptr, &shape, .float32)) };
 }
@@ -340,6 +395,7 @@ pub const Tower = struct {
     v: VisionConfig,
     weights: [count]Arr,
     scales: [count]Arr = @splat(api.none),
+    rope_cache: RopeCache = .{},
 
     pub fn init(a: Allocator, v: VisionConfig, weights: *const mw.Weights) !Tower {
         return initImpl(a, v, weights, false);
@@ -369,6 +425,7 @@ pub const Tower = struct {
         return self;
     }
     pub fn deinit(self: *Tower) void {
+        self.rope_cache.deinit(self.a);
         for (&self.weights, &self.scales) |*x, *sc| {
             api.free(sc.*);
             sc.* = api.none;
@@ -430,11 +487,11 @@ pub const Tower = struct {
     /// Precompiles all Cooler vision pipelines (1-block encodes over `warm_grids`, media write/scatter
     /// ops, and >4096-key looped softmax) before `core.seal()` so the first image request compiles none.
     /// A settled manifest holding this tower's marker skips the warm.
-    pub fn warmEngine(self: *const Tower) !void {
+    pub fn warmEngine(self: *Tower) !void {
         return self.warmEngineWith(false);
     }
 
-    fn warmEngineWith(self: *const Tower, dynamic_runtime: bool) !void {
+    fn warmEngineWith(self: *Tower, dynamic_runtime: bool) !void {
         if (!api.engine.isEnabled()) return;
         var key_buf: [64]u8 = undefined;
         const key = try warmMarkerKey(self.v, self.codecTag(), &key_buf);
@@ -605,12 +662,25 @@ pub const Tower = struct {
         try api.eval(ctx);
     }
 
+    fn ropeTables(self: *Tower, o: *Ops, h: u32, w: u32) !Rope {
+        const n = h * w;
+        const plane = n * (hd / 2);
+        const buf = try self.a.alloc(f32, 2 * plane);
+        defer self.a.free(buf);
+        if (!self.rope_cache.load(buf, h, w)) {
+            fillRope(buf, h, w);
+            self.rope_cache.store(self.a, buf, h, w);
+        }
+        const shape = [_]c_int{ @intCast(n), 1, 64, 1 };
+        return .{ .cos = try o.own(try api.newData(buf.ptr, &shape, .float32)), .sin = try o.own(try api.newData(buf[plane..].ptr, &shape, .float32)) };
+    }
+
     /// Raster patches [N,3*14*14] in CHW order -> owned BF16 [N/4,dim].
-    pub fn encode(self: *const Tower, patches: Arr, h: u32, w: u32) !Arr {
+    pub fn encode(self: *Tower, patches: Arr, h: u32, w: u32) !Arr {
         return self.encodeBlocks(patches, h, w, layers);
     }
 
-    fn encodeBlocks(self: *const Tower, patches: Arr, h: u32, w: u32, num_blocks: usize) !Arr {
+    fn encodeBlocks(self: *Tower, patches: Arr, h: u32, w: u32, num_blocks: usize) !Arr {
         const rows = try rowsOf(h, w);
         const n: c_int = @intCast(h * w);
         const scope = api.enter(api.stream());
@@ -618,7 +688,7 @@ pub const Tower = struct {
         if (!std.mem.eql(c_int, api.getShape(patches), &.{ n, features })) return error.InvalidVisionPatches;
         var o: Ops = .{ .s = api.stream() };
         defer o.deinit();
-        const r = try tables(self.a, &o, h, w);
+        const r = try self.ropeTables(&o, h, w);
         const conv = try o.reshape(self.weights[0], &.{ d, features });
         const projected = try linear(&o, try o.cast(patches, .bfloat16), conv, api.none);
         var x = try o.result(try o.rms(projected, self.weights[1], eps));
@@ -638,6 +708,30 @@ pub const Tower = struct {
         return o.result(out);
     }
 };
+
+test "mistral5 Pixtral rope cache copies exact tables and evicts the oldest grid" {
+    const a = std.testing.allocator;
+    var cache: RopeCache = .{};
+    defer cache.deinit(a);
+    const h: u32 = 4;
+    const w: u32 = 6;
+    const plane = h * w * (hd / 2);
+    const src = try a.alloc(f32, 2 * plane);
+    defer a.free(src);
+    fillRope(src, h, w);
+    const dst = try a.alloc(f32, 2 * plane);
+    defer a.free(dst);
+    try std.testing.expect(!cache.load(dst, h, w));
+    cache.store(a, src, h, w);
+    try std.testing.expect(cache.load(dst, h, w));
+    try std.testing.expectEqualSlices(f32, src, dst);
+    try std.testing.expect(!cache.load(dst, h + 1, w));
+    cache.store(a, src, h + 1, w);
+    cache.store(a, src, h + 2, w);
+    try std.testing.expect(!cache.load(dst, h, w));
+    try std.testing.expect(cache.load(dst, h + 1, w));
+    try std.testing.expect(cache.load(dst, h + 2, w));
+}
 
 test "mistral5 Pixtral adjacent complex pairs use alternating height and width frequencies" {
     const t = std.testing;

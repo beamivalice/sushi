@@ -105,7 +105,7 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
 ## 4. Vision (`Pixtral`) & Chat Template (`Tekken v15`)
 
 - **Vision (`mistral5_vision.zig`, `mistral5_media.zig`):**
-  - `30`-layer Pixtral ViT: `hidden = 2048`, `intermediate = 6144`, `16` heads (`head_dim = 128`), `patch = 14`, `spatial_merge = 2`, `max_image_size = 1540` (`110×110` patches -> max `3,025` merged rows), 2D RoPE `theta = 10000`, pre-projector LayerNorm + `patch_merge` (`8192 -> 2048`) + 2-layer tanh-GELU adapter (`2048 -> dim -> dim`, no bias).
+  - `30`-layer Pixtral ViT: `hidden = 2048`, `intermediate = 6144`, `16` heads (`head_dim = 128`), `patch = 14`, `spatial_merge = 2`, `max_image_size = 1540` (`110×110` patches -> max `3,025` merged rows), 2D RoPE `theta = 10000`, pre-projector LayerNorm + `patch_merge` (`8192 -> 2048`) + 2-layer tanh-GELU adapter (`2048 -> dim -> dim`, no bias). Host RoPE cos/sin tables are cached per patch grid in a two-entry LRU on `Tower`, avoiding the scalar trig pass when grids repeat; uploaded bytes and encoded output are unchanged.
   - Preprocessing matches `mistral_common`: scale longest side to `<= 1540`, round dimensions up to multiples of `28` (`patch * merge`), float32 **bicubic (`INTER_CUBIC`, `a = -0.75`)** resize, CLIP normalization (`mean = [0.48145466, 0.4578275, 0.40821073]`, `std = [0.26862954, 0.26130258, 0.27577711]`).
   - Token expansion: each merged row emits `(w/2)` copies of `[IMG]` (`10`) followed by `[IMG_BREAK]` (`12`), or `[IMG_END]` (`13`) on the final row. Video is not served (`serves_video = false`).
 - **Chat Template & Effort (`mistral5_chat.zig`, `mistral5_flags.zig`):**
