@@ -6377,6 +6377,24 @@ test "L-101: oversized ?model= (>512 bytes) returns HTTP 400 on /props and /v1/m
     }
 }
 
+test "accepted TCP connections disable Nagle (TCP_NODELAY)" {
+    var listener = try http_conn.startListener("127.0.0.1", 0);
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const server_fd = std.c.accept(listener.socket.handle, null, null);
+    if (server_fd < 0) return error.AcceptFailed;
+    defer _ = std.c.close(server_fd);
+    var on: c_int = 0;
+    var len: std.c.socklen_t = @sizeOf(c_int);
+    try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(server_fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, @ptrCast(&on), &len));
+    try testing.expectEqual(@as(c_int, 0), on);
+    server.setTcpNoDelay(server_fd);
+    len = @sizeOf(c_int);
+    try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(server_fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, @ptrCast(&on), &len));
+    try testing.expect(on != 0);
+}
+
 /// Connect over a real `AF_INET` loopback TCP socket pair, handing the accepted server fd to `spawnConnection`.
 fn connectTcp() !std.posix.fd_t {
     var listener = try http_conn.startListener("127.0.0.1", 0);
