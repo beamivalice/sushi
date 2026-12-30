@@ -59,11 +59,25 @@ pub fn keyEncoded(grid_h: u32, grid_w: u32, raw_bytes: []const u8) Key {
     return hashPayload(1, grid_h, grid_w, raw_bytes);
 }
 
+/// Digest of decoded patch pixels plus their image/grid dimensions, used as the prefix-cache media
+/// identity so a cached encoded image can be keyed without decoding it again.
+pub fn imageDigest(width: u32, height: u32, grid_h: u32, grid_w: u32, pixels: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0x696d616765);
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, width)));
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, height)));
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, grid_h)));
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, grid_w)));
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, pixels.len)));
+    h.update(pixels);
+    return h.final();
+}
+
 pub const CachedImage = struct {
     bytes: []const u8,
     rows: u32,
     out_dim: u32,
     dtype_raw: u32,
+    decoded_digest: ?u64 = null,
 };
 
 const Entry = struct {
@@ -72,6 +86,7 @@ const Entry = struct {
     out_dim: u32,
     dtype_raw: u32,
     last_used: u64,
+    decoded_digest: ?u64 = null,
 };
 
 pub const VisionEmbCache = struct {
@@ -136,10 +151,24 @@ pub const VisionEmbCache = struct {
                 .rows = e.rows,
                 .out_dim = e.out_dim,
                 .dtype_raw = e.dtype_raw,
+                .decoded_digest = e.decoded_digest,
             };
         }
         self.misses += 1;
         return null;
+    }
+
+    /// Decoded-pixel digest stored beside `key`, without touching LRU recency or hit/miss stats.
+    pub fn decodedDigest(self: *const VisionEmbCache, key: Key) ?u64 {
+        if (self.max_bytes == 0) return null;
+        const e = self.entries.get(key) orelse return null;
+        return e.decoded_digest;
+    }
+
+    /// Records the decoded-pixel digest for a live `key`; a no-op if the entry was skipped or evicted.
+    pub fn setDecodedDigest(self: *VisionEmbCache, key: Key, digest: u64) void {
+        if (self.max_bytes == 0) return;
+        if (self.entries.getPtr(key)) |e| e.decoded_digest = digest;
     }
 
     /// Insert `owned_bytes` (allocated with `self.allocator`) under `key`.

@@ -480,6 +480,8 @@ pub const MediaTarget = struct {
     config: *const model_mod.ModelConfig,
     tokenizer: ?*const tokenizer_mod.Tokenizer = null,
     has_vision_encoder: bool = false,
+    /// Layout-compatible view of the loaded model's vision encoder (for its embedding cache); null without one.
+    vision_encoder: ?*const VisionEncoder = null,
 
     pub fn from(lm: anytype) MediaTarget {
         const T = @TypeOf(lm);
@@ -489,6 +491,7 @@ pub const MediaTarget = struct {
             .config = lm.config.?,
             .tokenizer = lm.tokenizer,
             .has_vision_encoder = lm.vision_encoder != null,
+            .vision_encoder = if (lm.vision_encoder) |ve| @ptrCast(@alignCast(ve)) else null,
         };
     }
 };

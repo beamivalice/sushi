@@ -19,6 +19,7 @@ const json_text = @import("text/json_text.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const ms = @import("media_state.zig");
 const mt = @import("media_types.zig");
+const vision_emb_cache = @import("vision_emb_cache.zig");
 const stb = @import("stb");
 const webp = @import("webp");
 const expectError = @import("test_expect.zig").expectError;
@@ -626,7 +627,7 @@ test "keying keeps a single-window request's decoded pixels for its encode" {
             decoded.deinit(a);
             std.debug.assert(shared().retained_decoded_budget.used() == base_used);
         }
-        const got = try keyMediaRetaining(a, config, &placed, &held, &.{}, &bad, &decoded);
+        const got = try keyMediaRetaining(a, config, &placed, &held, &.{}, &bad, &decoded, null);
         defer a.free(got);
         try std.testing.expectEqualSlices(prefix_cache_mod.MediaSpan, want, got);
         try std.testing.expectEqual(@as(usize, n), decoded.images.len);
@@ -672,7 +673,7 @@ test "keying retains mixed pre-decoded and undecoded images at their exact indic
     var bad: usize = 0;
     var decoded: mt.RetainedDecoded = .{};
     defer decoded.deinit(a);
-    const got = try keyMediaRetaining(a, &cfg, &placed, &mixed, &.{}, &bad, &decoded);
+    const got = try keyMediaRetaining(a, &cfg, &placed, &mixed, &.{}, &bad, &decoded, null);
     defer a.free(got);
     try std.testing.expectEqualSlices(prefix_cache_mod.MediaSpan, want, got);
     try std.testing.expectEqual(@as(usize, n), decoded.images.len);
@@ -743,7 +744,7 @@ test "global retained decoded pixel budget caps queued requests and releases on 
     // Request 1 fits the cap and retains its decoded pixels inside DeferredMedia.
     var dec1: mt.RetainedDecoded = .{};
     errdefer dec1.deinit(a);
-    const c1 = try keyMediaRetaining(a, &cfg, &placed, &held, &.{}, &bad, &dec1);
+    const c1 = try keyMediaRetaining(a, &cfg, &placed, &held, &.{}, &bad, &dec1, null);
     defer a.free(c1);
     try std.testing.expectEqualSlices(prefix_cache_mod.MediaSpan, want, c1);
     try std.testing.expectEqual(@as(usize, n), dec1.images.len);
@@ -756,7 +757,7 @@ test "global retained decoded pixel budget caps queued requests and releases on 
     // Request 2 arrives while Request 1 is queued: budget is full, so it keys normally without retaining.
     var dec2: mt.RetainedDecoded = .{};
     defer dec2.deinit(a);
-    const c2 = try keyMediaRetaining(a, &cfg, &placed, &held, &.{}, &bad, &dec2);
+    const c2 = try keyMediaRetaining(a, &cfg, &placed, &held, &.{}, &bad, &dec2, null);
     defer a.free(c2);
     try std.testing.expectEqualSlices(prefix_cache_mod.MediaSpan, want, c2);
     try std.testing.expectEqual(@as(usize, 0), dec2.images.len);
@@ -773,7 +774,7 @@ test "global retained decoded pixel budget caps queued requests and releases on 
     // Request 3 can retain again, and DeferredMedia.deinit() releases its reservation cleanly.
     var dec3: mt.RetainedDecoded = .{};
     errdefer dec3.deinit(a);
-    const c3 = try keyMediaRetaining(a, &cfg, &placed, &held, &.{}, &bad, &dec3);
+    const c3 = try keyMediaRetaining(a, &cfg, &placed, &held, &.{}, &bad, &dec3, null);
     defer a.free(c3);
     try std.testing.expectEqual(@as(usize, n), dec3.images.len);
     try std.testing.expectEqual(base_used + req_bytes, budget.used());
@@ -800,7 +801,7 @@ test "keying frees decoded pixels when the request spans decode windows" {
     var bad: usize = 0;
     var decoded: mt.RetainedDecoded = .{};
     defer decoded.deinit(a);
-    const got = try keyMediaRetaining(a, &cfg, &placed, &held, &.{}, &bad, &decoded);
+    const got = try keyMediaRetaining(a, &cfg, &placed, &held, &.{}, &bad, &decoded, null);
     defer a.free(got);
     try std.testing.expectEqual(@as(usize, 0), decoded.images.len);
     try std.testing.expectEqual(@as(u64, 0), decoded.budget_bytes);
@@ -819,7 +820,7 @@ test "the chain key of a decoded image is pinned and content-addressed (start-in
     defer a.free(chain);
     try std.testing.expectEqual(@as(usize, 3), chain[0].start);
     try std.testing.expectEqual(@as(usize, 1), chain[0].len);
-    try std.testing.expectEqual(@as(u64, 16399211001707593167), chain[0].key);
+    try std.testing.expectEqual(@as(u64, 16383613489257029543), chain[0].key);
 
     // Moving `start` preserves the exact content-addressed key while updating `span.start`.
     const moved = try mediaChain(a, &.{.{ .kind = .image, .start = 99, .rows = 1, .token_len = 1 }}, &.{img}, &.{}, null);
@@ -856,6 +857,38 @@ test "a request whose image will not decode is refused naming it when it is keye
     var bad: usize = 0;
     try expectError(error.ImageUndecodable, keyMedia(a, &cfg, &placed, &images, &.{}, &bad));
     try std.testing.expectEqual(@as(usize, 1), bad);
+}
+
+test "keying a cached encoded image uses its decoded digest and skips decode" {
+    const a = std.testing.allocator;
+    const cfg = arch_media.testConfig("deepseek_v41") orelse return;
+    const vp = visionPreprocFromConfig(&cfg);
+    const eager = parseImageUrlContent(a, test_png_0, vp) orelse return error.DecodeFailed;
+    defer a.free(eager.pixels);
+    const held = imageUrlContent(a, test_png_0, vp) orelse return error.DecodeFailed;
+    defer a.free(held.pixels);
+    var bogus = held;
+    bogus.pixels = "not-an-image";
+    const placed = [_]PlacedMedia{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }};
+    const want = try mediaChain(a, &placed, &.{eager}, &.{}, null);
+    defer a.free(want);
+
+    const key = vision_emb_cache.keyEncoded(held.grid_h, held.grid_w, bogus.pixels);
+    var cache = vision_emb_cache.VisionEmbCache.init(a, 64 << 20);
+    defer cache.deinit();
+    cache.putCopy(key, 1, 4, 1, "dummy");
+    try std.testing.expect(cache.decodedDigest(key) == null);
+    cache.setDecodedDigest(key, vision_emb_cache.imageDigest(eager.width, eager.height, eager.grid_h, eager.grid_w, eager.pixels));
+    var bad: usize = 0;
+    const got = try keyMediaRetaining(a, &cfg, &placed, &.{bogus}, &.{}, &bad, null, &cache);
+    defer a.free(got);
+    try std.testing.expectEqualSlices(prefix_cache_mod.MediaSpan, want, got);
+
+    var no_digest = vision_emb_cache.VisionEmbCache.init(a, 64 << 20);
+    defer no_digest.deinit();
+    no_digest.putCopy(key, 1, 4, 1, "dummy");
+    try expectError(error.ImageUndecodable, keyMediaRetaining(a, &cfg, &placed, &.{bogus}, &.{}, &bad, null, &no_digest));
+    try std.testing.expectEqual(@as(usize, 0), bad);
 }
 
 /// A request carrying images/video/audio on a model serving WITHOUT its tower
@@ -1327,6 +1360,17 @@ fn mediaChain(
     videos: []const chat_mod.VideoData,
     window: ?*vision_queue.ImageDecodeWindow,
 ) ![]prefix_cache_mod.MediaSpan {
+    return mediaChainCached(allocator, placed, images, videos, window, null);
+}
+
+fn mediaChainCached(
+    allocator: std.mem.Allocator,
+    placed: []const PlacedMedia,
+    images: []const chat_mod.ImageData,
+    videos: []const chat_mod.VideoData,
+    window: ?*vision_queue.ImageDecodeWindow,
+    emb_cache: ?*const vision_emb_cache.VisionEmbCache,
+) ![]prefix_cache_mod.MediaSpan {
     const out = try allocator.alloc(prefix_cache_mod.MediaSpan, placed.len);
     errdefer allocator.free(out);
     // A bf16 tower and the requantized one give other rows for the same pixels.
@@ -1341,20 +1385,24 @@ fn mediaChain(
         h.update(std.mem.asBytes(&p.token_len));
         switch (p.kind) {
             .image => {
-                // An undecoded image is keyed by the pixels its decode makes, a window of them at a time.
+                // An undecoded image is keyed by the pixels its decode makes, a window of them at a time;
+                // a cached encoded image carries the decoded-pixel digest so its key needs no decode.
                 const im = images[next_image];
                 const at = next_image;
-                const px: vision_queue.VisionImagePixels = if (window) |w|
-                    w.view(at) orelse return error.ImageUndecodable
-                else
-                    .{ .pixels = im.pixels, .width = im.width, .height = im.height, .grid_h = im.grid_h, .grid_w = im.grid_w };
-                defer if (window) |w| w.release(at);
                 next_image += 1;
-                h.update(std.mem.asBytes(&px.width));
-                h.update(std.mem.asBytes(&px.height));
-                h.update(std.mem.asBytes(&px.grid_h));
-                h.update(std.mem.asBytes(&px.grid_w));
-                h.update(px.pixels);
+                var digest: ?u64 = null;
+                if (im.undecoded) if (emb_cache) |c| if (im.grid_h > 0 and im.grid_w > 0) {
+                    if (c.decodedDigest(vision_emb_cache.keyEncoded(im.grid_h, im.grid_w, im.pixels))) |d| digest = d;
+                };
+                if (digest == null) {
+                    const px: vision_queue.VisionImagePixels = if (window) |w|
+                        w.view(at) orelse return error.ImageUndecodable
+                    else
+                        .{ .pixels = im.pixels, .width = im.width, .height = im.height, .grid_h = im.grid_h, .grid_w = im.grid_w };
+                    defer if (window) |w| w.release(at);
+                    digest = vision_emb_cache.imageDigest(px.width, px.height, px.grid_h, px.grid_w, px.pixels);
+                }
+                h.update(std.mem.asBytes(&digest.?));
             },
             .video => {
                 const vd = videos[next_video];
@@ -1383,6 +1431,7 @@ fn keyMediaRetaining(
     videos: []const chat_mod.VideoData,
     bad_image: *usize,
     decoded_out: ?*mt.RetainedDecoded,
+    emb_cache: ?*const vision_emb_cache.VisionEmbCache,
 ) ![]prefix_cache_mod.MediaSpan {
     const views = try allocator.alloc(vision_queue.VisionImagePixels, images.len);
     defer allocator.free(views);
@@ -1392,16 +1441,16 @@ fn keyMediaRetaining(
         any_undecoded = any_undecoded or im.undecoded;
     }
     if (decoded_out) |out| out.* = .{};
-    if (!any_undecoded) return mediaChain(allocator, placed, images, videos, null);
+    if (!any_undecoded) return mediaChainCached(allocator, placed, images, videos, null, emb_cache);
     shared().key_window_gate.acquire();
     defer shared().key_window_gate.release();
     const keep = decoded_out != null and
         vision_queue.singleDecodeWindow(views, config) and
         shared().retained_decoded_budget.hasRoom();
-    var window = vision_queue.ImageDecodeWindow{ .allocator = allocator, .config = config, .decode = ms.VisionHooks.wrapImageDecode(decodeEncodedImage), .images = views, .keep = keep };
+    var window = vision_queue.ImageDecodeWindow{ .allocator = allocator, .config = config, .decode = ms.VisionHooks.wrapImageDecode(decodeEncodedImage), .images = views, .emb_cache = emb_cache, .keep = keep };
     defer window.deinit();
     defer media_decode_ns += window.decode_ns;
-    const chain = mediaChain(allocator, placed, images, videos, &window) catch |err| {
+    const chain = mediaChainCached(allocator, placed, images, videos, &window, emb_cache) catch |err| {
         bad_image.* = window.failed;
         return err;
     };
@@ -1429,7 +1478,7 @@ fn keyMedia(
     videos: []const chat_mod.VideoData,
     bad_image: *usize,
 ) ![]prefix_cache_mod.MediaSpan {
-    return keyMediaRetaining(allocator, config, placed, images, videos, bad_image, null);
+    return keyMediaRetaining(allocator, config, placed, images, videos, bad_image, null, null);
 }
 
 /// What a request's media hands its slot. Whatever the slot has not taken is
@@ -1512,7 +1561,8 @@ pub fn prepareRequestMediaTarget(
     const key_images: []const chat_mod.ImageData = if (has_expanded) expanded_images.items else flat.images;
     var decoded: mt.RetainedDecoded = .{};
     errdefer decoded.deinit(allocator);
-    const chain = keyMediaRetaining(allocator, config, placed.items, key_images, flat.videos, &bad_image, &decoded) catch |err| switch (err) {
+    const emb_cache: ?*const vision_emb_cache.VisionEmbCache = if (target.vision_encoder) |ve| &ve.emb_cache else null;
+    const chain = keyMediaRetaining(allocator, config, placed.items, key_images, flat.videos, &bad_image, &decoded, emb_cache) catch |err| switch (err) {
         error.ImageUndecodable => {
             const user_idx = if (has_expanded and bad_image < tile_user_idx.items.len) tile_user_idx.items[bad_image] else bad_image;
             return .{ .refused = MediaFault.init(false, "image {d} could not be decoded: the payload is not a readable JPEG, PNG, GIF, BMP or WebP image", .{user_idx + 1}) };

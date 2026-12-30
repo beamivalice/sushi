@@ -874,6 +874,7 @@ pub const EncodeRun = struct {
         const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
         const allow_cache = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
         var image_cache_key: ?vision_emb_cache.Key = null;
+        var raw_digest: ?u64 = null;
         const emb = (if (is_image) blk: {
             const im = req.images[self.next_image];
             const raw_key: ?vision_emb_cache.Key = if (allow_cache and vision_enc.emb_cache.max_bytes > 0 and im.undecoded and im.grid_h > 0 and im.grid_w > 0)
@@ -899,6 +900,9 @@ pub const EncodeRun = struct {
                 return image_undecodable_error;
             };
             defer self.window.release(self.next_image);
+            if (raw_key != null and px.grid_h == im.grid_h and px.grid_w == im.grid_w) {
+                raw_digest = vision_emb_cache.imageDigest(px.width, px.height, px.grid_h, px.grid_w, px.pixels);
+            }
             if (allow_cache and vision_enc.emb_cache.max_bytes > 0) {
                 const use_raw = raw_key != null and px.grid_h == im.grid_h and px.grid_w == im.grid_w;
                 const key = if (use_raw) raw_key.? else vision_emb_cache.keyDecoded(px.grid_h, px.grid_w, px.pixels);
@@ -929,6 +933,7 @@ pub const EncodeRun = struct {
                         if (max_insert > 0) {
                             if (encode_media.readRowsBytes(vision_enc.emb_cache.allocator, md.*, self.media_row, rows, max_insert) catch |err| return mlx.settledErrorName(err)) |r| {
                                 cachePutOwned(&vision_enc.emb_cache, req.model.config, key, rows_u32, r.out_dim, r.dtype_raw, r.bytes);
+                                if (raw_digest) |digest| vision_enc.emb_cache.setDecodedDigest(key, digest);
                             }
                         }
                     }
@@ -964,6 +969,7 @@ pub const EncodeRun = struct {
                     freeVisionArray(emb);
                     return mlx.settledErrorName(err);
                 };
+                if (raw_digest) |digest| vision_enc.emb_cache.setDecodedDigest(key, digest);
             }
             self.n_vision += rows;
         } else {
@@ -1236,6 +1242,10 @@ test "EncodeRun with predecoded images still populates and hits VisionEmbCache c
         try testing.expectEqual(@as(usize, 0), enc1.req.cached_images);
     }
     try testing.expectEqual(@as(usize, 0), media1.decoded.len);
+    try testing.expectEqual(
+        vision_emb_cache.imageDigest(16, 16, 2, 2, "\x2a"),
+        encoder.emb_cache.decodedDigest(vision_emb_cache.keyEncoded(2, 2, "\x2a")) orelse return error.MissingDigest,
+    );
 
     // Turn 2: same image with predecoded hits emb_cache (0 decodes, 0 tower calls) and still releases predecoded.
     const dec2 = try testing.allocator.alloc(?chat_mod.ImageData, 1);
