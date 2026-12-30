@@ -6377,6 +6377,49 @@ test "L-101: oversized ?model= (>512 bytes) returns HTTP 400 on /props and /v1/m
     }
 }
 
+test "accepted TCP connections disable Nagle (TCP_NODELAY)" {
+    var listener = try http_conn.startListener("127.0.0.1", 0);
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    var client_open = true;
+    defer if (client_open) client.close(io);
+    const accepted = try listener.accept(io);
+    var server_owned = true;
+    defer if (server_owned) accepted.close(io);
+
+    // Dup the accepted socket so getsockopt stays valid and race-free after spawnConnection takes ownership.
+    const probe_fd = std.c.dup(accepted.socket.handle);
+    if (probe_fd < 0) return error.DupFailed;
+    defer _ = std.c.close(probe_fd);
+
+    var on: c_int = 0;
+    var len: std.c.socklen_t = @sizeOf(c_int);
+    try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(probe_fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, @ptrCast(&on), &len));
+    try testing.expectEqual(@as(c_int, 0), on);
+
+    server_owned = false;
+    server.spawnConnection(testing.allocator, io, accepted);
+    var drained = false;
+    defer if (!drained) {
+        if (client_open) {
+            client.close(io);
+            client_open = false;
+        }
+        var w: @import("test_wait.zig").Bounded = .{ .what = "spawnConnection thread to drain" };
+        while (server.activeConnections() != 0) w.tick() catch break;
+    };
+
+    len = @sizeOf(c_int);
+    try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(probe_fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, @ptrCast(&on), &len));
+    try testing.expect(on != 0);
+
+    client.close(io);
+    client_open = false;
+    var w: @import("test_wait.zig").Bounded = .{ .what = "spawnConnection thread to drain" };
+    while (server.activeConnections() != 0) try w.tick();
+    drained = true;
+}
+
 /// Connect over a real `AF_INET` loopback TCP socket pair, handing the accepted server fd to `spawnConnection`.
 fn connectTcp() !std.posix.fd_t {
     var listener = try http_conn.startListener("127.0.0.1", 0);

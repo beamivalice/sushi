@@ -699,9 +699,16 @@ fn rejectOverloadedConnection(io: std.Io, accepted_stream: std.Io.net.Stream) vo
     }
 }
 
+/// Enables TCP_NODELAY on an accepted stream socket so small SSE/JSON writes are not held by Nagle.
+pub fn setTcpNoDelay(fd: std.posix.fd_t) void {
+    const on: c_int = 1;
+    _ = std.c.setsockopt(fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, std.mem.asBytes(&on), @sizeOf(c_int));
+}
+
 /// Serves `accepted_stream` on a detached thread of its own; rejects with 503 when the
 /// concurrent connection cap is reached, or closes it on allocation/spawn failure.
 pub fn spawnConnection(allocator: std.mem.Allocator, io: std.Io, accepted_stream: std.Io.net.Stream) void {
+    setTcpNoDelay(accepted_stream.socket.handle);
     // Count the thread before spawning so the shutdown drain can't miss a
     // thread that's about to start and excess connections never spawn unbounded threads.
     const cap = maxConnThreads();
