@@ -119,6 +119,7 @@ pub const es_gcInitWithPolicy = Impl.es_gcInitWithPolicy;
 pub const es_gcDeinit = Impl.es_gcDeinit;
 pub const es_gcReset = Impl.es_gcReset;
 pub const es_gcResolveInto = Impl.es_gcResolveInto;
+pub const es_gcResolveIntoPinned = Impl.es_gcResolveIntoPinned;
 pub const es_gcMarkReady = Impl.es_gcMarkReady;
 pub const es_gcInvalidateUnready = Impl.es_gcInvalidateUnready;
 pub const es_gcTouchHit = Impl.es_gcTouchHit;

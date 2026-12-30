@@ -135,6 +135,7 @@ pub const Sigs = struct {
     pub const es_gcDeinit = fn (*anyopaque) void;
     pub const es_gcReset = fn (*anyopaque) void;
     pub const es_gcResolveInto = fn (*anyopaque, *anyopaque, []const u16, bool, *anyopaque) anyerror!void;
+    pub const es_gcResolveIntoPinned = fn (*anyopaque, *anyopaque, []const u16, []const u16, bool, *anyopaque) anyerror!void;
     pub const es_gcMarkReady = fn (*anyopaque, u16) void;
     pub const es_gcInvalidateUnready = fn (*anyopaque) void;
     pub const es_gcTouchHit = fn (*anyopaque, u16) void;

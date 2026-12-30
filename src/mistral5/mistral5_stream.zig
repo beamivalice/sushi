@@ -1728,13 +1728,6 @@ pub const StreamEngine = struct {
         }
 
         // Multi-wave path: partition unique experts into waves of <= lc.slots (hits first in wave 0).
-        const num_waves = (unique_count + lc.slots - 1) / lc.slots + @as(usize, @intFromBool(split));
-        const wave_outs = try self.allocator.alloc(Arr, num_waves);
-        @memset(wave_outs, api.none);
-        defer {
-            for (wave_outs) |w| api.free(w);
-            self.allocator.free(wave_outs);
-        }
         const scratch = try self.allocator.alloc(u32, 3 * total_pairs);
         defer self.allocator.free(scratch);
         const inv_perm = scratch[0..total_pairs];
@@ -1754,6 +1747,77 @@ pub const StreamEngine = struct {
         const has_nax = @import("sushi_device").current().has(.matrix_g17);
         const ragged_want_sorted = self.layout == .ragged and lossless.needsSort(t, total_pairs, nax_rows);
         const dense_allow_mma = t >= @as(usize, @intCast(moe_mod.mma_min_rows));
+        if (unique_count > lc.slots and unique_count < 2 * lc.slots and hits >= unique_count - lc.slots) {
+            // Overflow split: run the first `overflow` hits as wave A, fill wave B (the rest of the
+            // first block) while A computes, then after A retires reuse A's slots for the overflow
+            // misses while B computes; no extra memory and output is bit-identical.
+            const overflow = unique_count - lc.slots;
+            const waves = [3][]const LocalExpertId{ unique[0..overflow], unique[overflow..lc.slots], unique[lc.slots..unique_count] };
+            var ov_wave_outs: [3]Arr = @splat(api.none);
+            defer for (ov_wave_outs) |w| api.free(w);
+            var in_wave: [512]bool = @splat(false);
+            var in_flight = false;
+            errdefer if (in_flight) {
+                api.synchronize(api.stream()) catch {};
+            };
+            var out_cursor: u32 = 0;
+            for (waves, 0..) |wave_experts, wi| {
+                if (wi == 1) _ = try self.resolveAndFillWavePinned(moe_idx, unique[0..lc.slots], &.{}, false);
+                if (wi == 2) {
+                    try api.engine.waitWritten(ov_wave_outs[0]);
+                    _ = try self.resolveAndFillWavePinned(moe_idx, waves[2], waves[1], false);
+                }
+                self.total_waves += 1;
+                for (wave_experts) |e| in_wave[e.index()] = true;
+                defer for (wave_experts) |e| {
+                    in_wave[e.index()] = false;
+                };
+                var p_count: usize = 0;
+                for (host_ids, 0..) |raw_e, pair_idx| {
+                    const local = (try LocalExpertId.decodeRoute(raw_e, self.num_experts, false)).?;
+                    if (!in_wave[local.index()]) continue;
+                    const slot = lc.slotOf(local);
+                    std.debug.assert(slot != .inactive and lc.cache.ready[slot.index()]);
+                    wave_tokens[p_count] = @intCast(pair_idx / topk);
+                    wave_slots[p_count] = slot;
+                    inv_perm[pair_idx] = out_cursor;
+                    out_cursor += 1;
+                    p_count += 1;
+                }
+                std.debug.assert(p_count > 0);
+                ov_wave_outs[wi] = try self.runWave(
+                    lc,
+                    latent,
+                    wave_tokens[0..p_count],
+                    wave_slots[0..p_count],
+                    pair_weights,
+                    opts.clamp_scale,
+                    dense_use_nax,
+                    dense_allow_mma,
+                    ragged_want_sorted,
+                    has_nax,
+                );
+                if (wi < 2) {
+                    try api.asyncEval(&.{ov_wave_outs[wi]});
+                    in_flight = true;
+                }
+            }
+            std.debug.assert(out_cursor == total_pairs);
+            const stacked = try api.concat(&ov_wave_outs, 0);
+            defer api.free(stacked);
+            const inv_idx = try api.newData(inv_perm.ptr, &.{@intCast(total_pairs)}, .uint32);
+            defer api.free(inv_idx);
+            const pairs = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(stacked), api.core_mod.of(inv_idx), 0));
+            defer api.free(pairs);
+            return moe_mod.mixNorm(pairs, weights, norm, eps, latent_dim, topk_i);
+        }
+        const num_waves = (unique_count + lc.slots - 1) / lc.slots + @as(usize, @intFromBool(split));
+        const wave_outs = try self.allocator.alloc(Arr, num_waves);
+        @memset(wave_outs, api.none);
+        defer {
+            for (wave_outs) |w| api.free(w);
+            self.allocator.free(wave_outs);
+        }
         var in_wave: [512]bool = @splat(false);
         var out_cursor: u32 = 0;
         var hit_wave_in_flight = false;
@@ -2512,6 +2576,10 @@ pub const StreamEngine = struct {
     }
 
     fn resolveAndFillWave(self: *StreamEngine, moe_idx: usize, wave_experts: []const LocalExpertId, comptime warming: bool) !u64 {
+        return self.resolveAndFillWavePinned(moe_idx, wave_experts, &.{}, warming);
+    }
+
+    fn resolveAndFillWavePinned(self: *StreamEngine, moe_idx: usize, wave_experts: []const LocalExpertId, pinned: []const LocalExpertId, comptime warming: bool) !u64 {
         const lc = &self.layers[moe_idx];
         std.debug.assert(wave_experts.len <= lc.slots);
         try self.route_scratch.begin(self.allocator, wave_experts.len, self.num_experts);
@@ -2519,7 +2587,9 @@ pub const StreamEngine = struct {
 
         var raw_wave: [512]u16 = undefined;
         for (wave_experts, raw_wave[0..wave_experts.len]) |e, *dst| dst.* = e.asU16();
-        const res = try lc.cache.resolveInto(&self.route_scratch, raw_wave[0..wave_experts.len], false);
+        var raw_pin: [512]u16 = undefined;
+        for (pinned, raw_pin[0..pinned.len]) |e, *dst| dst.* = e.asU16();
+        const res = try lc.cache.resolveIntoPinned(&self.route_scratch, raw_wave[0..wave_experts.len], raw_pin[0..pinned.len], false);
         std.debug.assert(!res.workspace);
         if (!warming) {
             lc.prefer_early = res.misses > 0;
@@ -3444,7 +3514,7 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
     const res_bank = moe_mod.Bank{ .dense = .{ .w1 = res_w1, .w1_scale = res_ws1, .w2 = res_w2, .w2_scale = res_ws2 } };
 
     const c = synthConfig(E, top_k, L, H, false);
-    for ([_]u16{ 4, 2, E }) |cache_slots| {
+    for ([_]u16{ 4, 2, 10, E }) |cache_slots| {
         const engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
         defer engine.deinit();
 
@@ -3545,7 +3615,7 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
         try std.testing.expect(st.fill_bytes > 0);
         try std.testing.expect(st.hits > 0);
         try std.testing.expect(st.misses > 0);
-        if (cache_slots == 4 or cache_slots == 2) {
+        if (cache_slots == 4 or cache_slots == 2 or cache_slots == 10) {
             const host_engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
             defer host_engine.deinit();
             for ([_]struct { t: usize, forced: ?[]const usize }{
@@ -3674,7 +3744,7 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
     const res_bank_val = try @import("mistral5_weights.zig").bindRaggedBankForTest(&res_storage, "layers.0.", c.moe);
     const res_bank = moe_mod.Bank{ .ragged = res_bank_val };
 
-    for ([_]u16{ 4, 2 }) |cache_slots| {
+    for ([_]u16{ 4, 2, 10 }) |cache_slots| {
         const engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
         defer engine.deinit();
 
@@ -3779,6 +3849,68 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
             const ref = try moe_mod.routedLatent(inp.latent, inp.logits, inp.bias, res_bank, inp.norm, 1e-5, opts);
             defer api.free(ref);
             try std.testing.expect(try maxAbsDiffBf16(ref, got) < 1e-4);
+        }
+        if (cache_slots == 10) {
+            // Overflow overlap (slots < unique < 2*slots) must stay byte-identical to the
+            // resident route: wave A/B split the first block while wave C refills A's slots.
+            const probe = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
+            defer probe.deinit();
+            var cached: [E]usize = undefined;
+            var ncached: usize = 0;
+            var misses: [E]usize = undefined;
+            var nmiss: usize = 0;
+            for (0..E) |e| {
+                if (probe.layers[0].cache.expert_to_slot[e] >= 0) {
+                    cached[ncached] = e;
+                    ncached += 1;
+                } else if (e != 0) {
+                    misses[nmiss] = e;
+                    nmiss += 1;
+                }
+            }
+            misses[nmiss] = 0; // dead expert is a miss too
+            nmiss += 1;
+            var partial: [E]usize = undefined;
+            const n_partial = 7 + nmiss;
+            @memcpy(partial[0..7], cached[0..7]);
+            @memcpy(partial[7..n_partial], misses[0..nmiss]);
+            const overflow_cases = [_]struct { t: usize, chosen: []const usize }{
+                .{ .t = 20, .chosen = &[_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } },
+                .{ .t = 25, .chosen = &[_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } },
+                .{ .t = 25, .chosen = partial[0..n_partial] },
+            };
+            for (overflow_cases) |tc| {
+                var inp = try synthInputs(allocator, rng, tc.t, L, E, null);
+                defer inp.deinit();
+                api.free(inp.logits);
+                const lv = try allocator.alloc(f32, tc.t * E);
+                defer allocator.free(lv);
+                for (0..tc.t) |r| {
+                    for (0..E) |e| lv[r * E + e] = -10.0;
+                    for (0..top_k) |k| {
+                        const e = tc.chosen[(r * top_k + k) % tc.chosen.len];
+                        lv[r * E + e] = 10.0 - @as(f32, @floatFromInt(k));
+                    }
+                }
+                inp.logits = try api.newData(lv.ptr, &.{ @intCast(tc.t), @intCast(E) }, .float32);
+                const eng = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
+                defer eng.deinit();
+                var pending = try eng.beginRouteHost(0, inp.logits, inp.bias, opts);
+                defer StreamEngine.freePendingRoutes(&pending);
+                try api.asyncEval(&.{ pending.ids, pending.weights });
+                var routes = try eng.finishRouteHost(&pending);
+                defer eng.freeHostRoutes(&routes);
+                const got = try eng.routedLatentFromHost(0, inp.latent, routes.ids, routes.weights, inp.norm, 1e-5, opts);
+                defer api.free(got);
+                const ref = try moe_mod.routedLatent(inp.latent, inp.logits, inp.bias, res_bank, inp.norm, 1e-5, opts);
+                defer api.free(ref);
+                try api.eval(got);
+                try api.eval(ref);
+                try std.testing.expectEqualSlices(u16, try api.data(u16, ref), try api.data(u16, got));
+                if (tc.t == 20 or (tc.chosen.len == E and tc.t == 25)) {
+                    try std.testing.expectEqual(@as(u64, 3), eng.total_waves);
+                }
+            }
         }
     }
 }
