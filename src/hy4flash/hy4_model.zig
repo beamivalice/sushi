@@ -490,6 +490,8 @@ pub const Model = struct {
     /// Optional override for `lmHead`'s `lm_head_nax` flag (null = false, preserving solo 1-row bits).
     /// Callers may opt unseeded non-greedy joined ticks (`> 8` rows) into `lm_head_nax = true` via `pushRowsLmHeadNax`.
     rows_lm_head_nax: ?bool = null,
+    /// Scoped to the solo speculative verify, never inherited by a prefill or the next request.
+    sampled_verify: ?bool = null,
     /// Active TP shard geometry when distributed (`size > 1`), else null.
     tp_shard: ?@import("hy4_forward_types.zig").TpShard = null,
     /// Global-to-local routed expert map `[E]` int32 (`e - expert_lo` in-range, `local_experts` sentinel outside).
@@ -926,7 +928,10 @@ pub const Model = struct {
     }
 
     fn projectLogits(self: *Model, o: *Ops, x: Arr) !Arr {
-        if (self.lm_head_stq) |b| return hy4_stq.applyWith(o, x, b, self.rows_lm_head_nax orelse false);
+        if (self.lm_head_stq) |b| {
+            const use_nax = self.rows_lm_head_nax orelse ((self.sampled_verify orelse false) and api.getShape(x)[0] >= 2);
+            return hy4_stq.applyWith(o, x, b, use_nax);
+        }
         return fwd.linearF32(o, x, self.lm_head);
     }
 
