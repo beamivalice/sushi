@@ -235,13 +235,18 @@ pub fn ledgerTermsFor(c: *const Config, kv_bits: u64, joined: u64, copy_cap: u64
     return ledgerTermsForWithMtp(c, kv_bits, joined, copy_cap, false);
 }
 
-pub fn ledgerTermsForWithMtp(c: *const Config, kv_bits: u64, _: u64, copy_cap: u64, mtp_on: bool) Terms {
-    const active = mtp_on and c.mtp != null;
-    const rows: u64 = if (active) max_verify_rows else 1;
+fn gateScratchBytes(active: bool) u64 {
+    if (!active) return 0;
     const poolBytes = @import("../tensor/pool_class.zig").poolBytes;
     // Two grid banks, state, ids, confidences and one parameter buffer per step in the open pass.
     const steps = max_verify_rows - 1;
-    const gate = if (active) 2 * poolBytes((steps - 1) * @import("../mtp_gate.zig").max_gate_slots * 12) + (3 + steps) * poolBytes(24) else 0;
+    return 2 * poolBytes((steps - 1) * @import("../mtp_gate.zig").max_gate_slots * 12) + (3 + steps) * poolBytes(24);
+}
+
+pub fn ledgerTermsForWithMtp(c: *const Config, kv_bits: u64, _: u64, copy_cap: u64, mtp_on: bool) Terms {
+    const active = mtp_on and c.mtp != null;
+    const rows: u64 = if (active) max_verify_rows else 1;
+    const gate = gateScratchBytes(active);
     const rate = stateBytesPerToken(c, kv_bits) +| if (active) drafterBytesPerToken(c) else 0;
     const hidden = @as(u64, c.dim) *| @sizeOf(f32);
     const rollback = if (active) gdpVerifyBytes(c, rows) +| rate *| (rows - 1) +| (rows + 1) *| hidden else 0;
@@ -369,7 +374,7 @@ pub fn ledgerTermsOffloaded(c: *const Config, kv_bits: u64, _: u64, copy_cap: u6
     const rollback = if (active) gdpVerifyBytes(c, rows) +| rate *| (rows - 1) +| (rows + 1) *| hidden else 0;
     return .{
         .per_token = rate,
-        .fixed = stateFixedBytes(c, kv_bits) +| logitsBytes(c, rows) +| rows *| hidden +| rollback,
+        .fixed = stateFixedBytes(c, kv_bits) +| logitsBytes(c, rows) +| rows *| hidden +| rollback +| gateScratchBytes(active),
         .copy_cap = copy_cap,
     };
 }
@@ -532,6 +537,15 @@ test "mistral5 ledger charges one MTP row per token and a bounded copy" {
     try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, max_verify_rows) + max_verify_rows * hidden + rollback + (2 * 32768 + (3 + 7) * 16384), spec.fixed);
     c.mtp = null;
     try std.testing.expectEqualDeep(base, ledgerTermsForWithMtp(&c, 8, 32, 0, true));
+}
+
+test "mistral5 offloaded ledger keeps the MTP gate scratch" {
+    var c = try Config.parseParamsJson(std.testing.allocator, fixtures.config);
+    defer c.deinit(std.testing.allocator);
+    const resident = ledgerTermsForWithMtp(&c, 8, 1, 0, true);
+    const offloaded = ledgerTermsOffloaded(&c, 8, 1, 0, true);
+    try std.testing.expectEqual(resident.fixed, offloaded.fixed);
+    try std.testing.expect(offloaded.fixed > ledgerTermsOffloaded(&c, 8, 1, 0, false).fixed);
 }
 
 test "mistral5 joined decode bills each request for its own maximum width" {
