@@ -135,14 +135,32 @@ pub const TekkenTokenizer = struct {
     /// Accept template.Str without making the byte tokenizer depend on Jinja.
     /// Only specials are confined to a run. Ordinary BPE can cross origins.
     pub fn encodeSpans(self: *const TekkenTokenizer, a: Allocator, spans: anytype) ![]u32 {
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(a);
+        try self.encodeSpansInto(a, spans, 0, &ids, null);
+        return ids.toOwnedSlice(a);
+    }
+
+    /// Appends the tokens of `spans.bytes[start_pos..]` to `out`; `bounds` receives each recognised
+    /// template special as `{ byte_start, byte_end, tok_end }` with absolute token offsets.
+    pub fn encodeSpansInto(
+        self: *const TekkenTokenizer,
+        a: Allocator,
+        spans: anytype,
+        start_pos: usize,
+        out: *std.ArrayList(u32),
+        bounds: ?*std.ArrayList([3]u32),
+    ) !void {
         const text: []const u8 = spans.bytes;
-        var bpe: Bpe = .{ .tok = self, .a = a };
+        var bpe: Bpe = .{ .tok = self, .a = a, .ids = out };
         defer bpe.nodes.deinit(a);
         defer bpe.queue.deinit(a);
-        errdefer bpe.ids.deinit(a);
-        var start: usize = 0;
-        var i: usize = 0;
+        var start: usize = start_pos;
+        var i: usize = start_pos;
         var run: usize = 0;
+        if (spans.runs.len > 0) {
+            while (run < spans.runs.len and spans.runs[run].end <= start_pos) run += 1;
+        }
         while (i < text.len) : (run += 1) {
             const single = spans.runs.len == 0;
             const origin = if (single) spans.origin else spans.runs[run].origin;
@@ -157,6 +175,11 @@ pub const TekkenTokenizer = struct {
                     const id = self.specialTokenId(text[i..][0..len]) orelse continue;
                     try bpe.ordinary(text[start..i]);
                     try bpe.ids.append(a, id);
+                    if (bounds) |b| {
+                        if (i + len <= std.math.maxInt(u32) and bpe.ids.items.len <= std.math.maxInt(u32)) {
+                            try b.append(a, .{ @intCast(i), @intCast(i + len), @intCast(bpe.ids.items.len) });
+                        }
+                    }
                     i += len;
                     start = i;
                     break;
@@ -164,7 +187,6 @@ pub const TekkenTokenizer = struct {
             }
         }
         try bpe.ordinary(text[start..]);
-        return bpe.ids.toOwnedSlice(a);
     }
 };
 
@@ -208,7 +230,7 @@ const Bpe = struct {
     };
     a: Allocator,
     tok: *const TekkenTokenizer,
-    ids: std.ArrayList(u32) = .empty,
+    ids: *std.ArrayList(u32),
     nodes: std.ArrayList(Node) = .empty,
     queue: std.PriorityQueue(Pair, void, Pair.less) = .empty,
 

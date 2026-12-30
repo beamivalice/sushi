@@ -760,7 +760,18 @@ pub const Tokenizer = struct {
     /// or an assistant message's and the model can write that special inside a turn (`bindTemplate`); in other
     /// input, or across two origins, it is text. Text is never split where its origin changes: BPE merges across.
     pub fn encodeSpans(self: *const Tokenizer, allocator: std.mem.Allocator, text: template_engine.Str) ![]u32 {
-        if (self.tekken) |*tk| return tk.encodeSpans(allocator, text);
+        if (self.tekken) |*tk| {
+            if (self.prompt_tok_cache) |cache| {
+                if (text.bytes.len >= cache.min_prompt_bytes) {
+                    if (self.specials_index) |*scan| {
+                        if (scan.all_len == self.special_tokens.count() and scan.all_len == tk.specials.count()) {
+                            return self.encodeSpansIncrementalTekken(allocator, tk, scan, cache, text);
+                        }
+                    }
+                }
+            }
+            return tk.encodeSpans(allocator, text);
+        }
         var temp: ?SpecialScan = null;
         defer if (temp) |*t| t.deinit(allocator);
         const scan = try self.specialScan(allocator, &temp);
@@ -779,6 +790,8 @@ pub const Tokenizer = struct {
         tok: *const Tokenizer,
         scan: *const SpecialScan,
         text: template_engine.Str,
+        /// Tekken recognises specials only in template-origin runs (never assistant/input).
+        template_only: bool = false,
 
         /// Returns true iff no recognised special token in `self.text` starting at any
         /// `pos <= byte_start` can extend past `lcp`.
@@ -799,17 +812,25 @@ pub const Tokenizer = struct {
                         const end = pos + c.bytes.len;
                         // Candidates in each 2-byte bucket are sorted longest-first.
                         if (end <= lcp) break;
-                        if (end <= bytes.len and std.mem.startsWith(u8, bytes[pos..], c.bytes) and
-                            self.tok.recognised(originOf(self.text, &run, pos, end), c.id))
-                        {
+                        const origin = originOf(self.text, &run, pos, end);
+                        const recognized = if (self.template_only)
+                            origin != null and origin.? == .template
+                        else
+                            self.tok.recognised(origin, c.id);
+                        if (end <= bytes.len and std.mem.startsWith(u8, bytes[pos..], c.bytes) and recognized) {
                             return false;
                         }
                     }
                 }
                 if (self.scan.singleFor(bytes[pos])) |c| {
                     const end = pos + 1;
-                    if (end > lcp and self.tok.recognised(originOf(self.text, &run, pos, end), c.id)) {
-                        return false;
+                    if (end > lcp) {
+                        const origin = originOf(self.text, &run, pos, end);
+                        const recognized = if (self.template_only)
+                            origin != null and origin.? == .template
+                        else
+                            self.tok.recognised(origin, c.id);
+                        if (recognized) return false;
                     }
                 }
                 pos += 1;
@@ -830,6 +851,10 @@ pub const Tokenizer = struct {
             @intFromBool(self.nfc_input),
         };
         h.update(&flags);
+        if (self.tekken) |*tk| {
+            const tk_counts = [_]usize{ tk.tokens.len, tk.control.len, tk.ranks.count(), tk.specials.count() };
+            h.update(std.mem.sliceAsBytes(&tk_counts));
+        }
         h.update(std.mem.sliceAsBytes(self.assistant_blocked));
         return h.final();
     }
@@ -917,6 +942,92 @@ pub const Tokenizer = struct {
                     if (can_store) &boundaries else null,
                 );
                 if (can_store) {
+                    cache.put(tok_sig, text, result.items, boundaries.items, null) catch {};
+                }
+                return result.toOwnedSlice(allocator);
+            },
+        }
+    }
+
+    fn encodeSpansIncrementalTekken(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        tk: *const tekken_mod.TekkenTokenizer,
+        scan: *const SpecialScan,
+        cache: *prompt_tok_cache_mod.PromptTokCache,
+        text: template_engine.Str,
+    ) ![]u32 {
+        const tok_sig = self.promptTokCacheSig();
+        const can_store = text.bytes.len <= std.math.maxInt(u32) and
+            text.bytes.len < cache.max_entry_bytes and
+            text.bytes.len < cache.max_total_bytes;
+        const safety_ctx = SpecialCrossCtx{
+            .tok = self,
+            .scan = scan,
+            .text = text,
+            .template_only = true,
+        };
+        const lookup = try cache.lookup(
+            allocator,
+            tok_sig,
+            text,
+            scan.max_len,
+            can_store,
+            &safety_ctx,
+            SpecialCrossCtx.isSafeBoundary,
+        );
+        switch (lookup) {
+            .exact => |tokens| {
+                log.debug("[prompt-tok-cache] hit=exact reused_tokens={d} encoded_suffix_tokens=0 split_byte={d}/{d}\n", .{
+                    tokens.len,
+                    text.bytes.len,
+                    text.bytes.len,
+                });
+                return tokens;
+            },
+            .prefix => |hit| {
+                var result = std.ArrayList(u32).fromOwnedSlice(hit.prefix_tokens);
+                errdefer result.deinit(allocator);
+                var boundaries = std.ArrayList(prompt_tok_cache_mod.Boundary).fromOwnedSlice(hit.prefix_boundaries);
+                defer boundaries.deinit(allocator);
+                var raw_bounds = std.ArrayList([3]u32).empty;
+                defer raw_bounds.deinit(allocator);
+                const reused_tokens = result.items.len;
+                try tk.encodeSpansInto(allocator, text, hit.split_byte, &result, if (can_store) &raw_bounds else null);
+                if (can_store) {
+                    try boundaries.ensureUnusedCapacity(allocator, raw_bounds.items.len);
+                    for (raw_bounds.items) |b| boundaries.appendAssumeCapacity(.{ .byte_start = b[0], .byte_end = b[1], .tok_end = b[2] });
+                }
+                const suffix_tokens = result.items.len - reused_tokens;
+                cache.recordSuffixTokens(suffix_tokens);
+                log.debug("[prompt-tok-cache] hit=prefix reused_tokens={d} encoded_suffix_tokens={d} split_byte={d}/{d}\n", .{
+                    reused_tokens,
+                    suffix_tokens,
+                    hit.split_byte,
+                    text.bytes.len,
+                });
+                if (can_store) {
+                    cache.put(
+                        tok_sig,
+                        text,
+                        result.items,
+                        boundaries.items,
+                        if (hit.strict_extension) hit.entry_id else null,
+                    ) catch {};
+                }
+                return result.toOwnedSlice(allocator);
+            },
+            .miss => {
+                var result = std.ArrayList(u32).empty;
+                errdefer result.deinit(allocator);
+                var raw_bounds = std.ArrayList([3]u32).empty;
+                defer raw_bounds.deinit(allocator);
+                try tk.encodeSpansInto(allocator, text, 0, &result, if (can_store) &raw_bounds else null);
+                if (can_store) {
+                    var boundaries = std.ArrayList(prompt_tok_cache_mod.Boundary).empty;
+                    defer boundaries.deinit(allocator);
+                    try boundaries.ensureTotalCapacity(allocator, raw_bounds.items.len);
+                    for (raw_bounds.items) |b| boundaries.appendAssumeCapacity(.{ .byte_start = b[0], .byte_end = b[1], .tok_end = b[2] });
                     cache.put(tok_sig, text, result.items, boundaries.items, null) catch {};
                 }
                 return result.toOwnedSlice(allocator);
@@ -3225,6 +3336,7 @@ pub fn loadTokenizerTekken(io: std.Io, allocator: std.mem.Allocator, path: []con
     tok.added_tokens = try added.toOwnedSlice(allocator);
     tok.tekken = tk;
     tk_moved = true;
+    tok.specials_index = try SpecialScan.init(&tok, allocator);
     return tok;
 }
 
