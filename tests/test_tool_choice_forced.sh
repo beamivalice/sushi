@@ -29,8 +29,9 @@
 set -uo pipefail
 . "$(dirname "$0")/lib/boot.sh"
 sushi_attach
+if [ -z "${SUSHI_ARCH:-}" ] && [ -f "${SUSHI_PACK:-}/.mistral5-stq" ]; then SUSHI_ARCH=mistral5; fi
 
-python3 - "$SUSHI_URL" "$SUSHI_NONCE" "$SUSHI_ARCH" "$(dirname "$0")/lib" <<'PY'
+python3 - "$SUSHI_URL" "$SUSHI_NONCE" "${SUSHI_ARCH:-}" "$(dirname "$0")/lib" <<'PY'
 import json, sys, urllib.request, urllib.error, threading
 
 BASE, NONCE, ARCH = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -204,6 +205,21 @@ for surface, path, body, read, wire in SURFACES:
     status, raw = post(path, body(wire("none"), not OFF, False), False)
     calls = read(raw, False)[0] if status == 200 else None
     check(f"{surface} none: 200 and no call", status == 200 and calls == [], f"(status {status}, calls {calls})")
+    if surface == "chat" and status == 200:
+        plain = json.loads(raw)["usage"]["prompt_tokens"]
+        auto = chat_body("auto", not OFF, False)
+        auto.pop("reasoning_budget_tokens", None)
+        status, raw = post(path, dict(auto, max_tokens=1), False)
+        offered = json.loads(raw)["usage"]["prompt_tokens"] if status == 200 else None
+        kept = dict(chat_body("none", not OFF, False), keep_tool_prefix=True)
+        status, raw = post(path, kept, False)
+        retained = json.loads(raw)["usage"]["prompt_tokens"] if status == 200 else None
+        check("chat: keep_tool_prefix retains definitions only on opt-in",
+              retained is not None and retained == offered and retained > plain,
+              f"(auto {offered}, retained {retained}, plain {plain})")
+        kept_calls = chat_read(raw, False)[0] if status == 200 else None
+        check("chat: retained definitions do not enable calls", status == 200 and not kept_calls,
+              f"(status {status}, calls {kept_calls})")
     status, raw = post(path, body(wire("undeclared"), not OFF, False), False)
     check(f"{surface} undeclared named function: 400", status == 400, f"(got {status})")
 

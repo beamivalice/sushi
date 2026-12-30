@@ -168,9 +168,10 @@ pub fn handleChatCompletions(
 
     // Extract tools JSON from request body for chat template injection
     var tools_json: ?[]const u8 = null;
-    var has_tools = request_parse.toolsDeclared(root);
+    const tools_declared = request_parse.toolsDeclared(root);
     const tool_choice = tool_calls_mod.parseToolChoice(root.get("tool_choice"));
-    if (tool_choice == .none) has_tools = false;
+    const has_tools = tools_declared and tool_choice != .none;
+    const keep_prefix = tools_declared and tool_choice == .none and (req.flag("keep_tool_prefix") orelse false);
     const tool_choice_instruction: ?[]const u8 = if (has_tools) try tool_choice.instruction(allocator) else null;
     defer if (tool_choice_instruction) |tci| allocator.free(tci);
 
@@ -179,10 +180,11 @@ pub fn handleChatCompletions(
     const allow_parallel_tools = req.flag("parallel_tool_calls") orelse true;
 
     defer if (tools_json) |t| allocator.free(t);
-    if (has_tools) {
+    if (has_tools or keep_prefix) {
         tools_json = try request_parse.chatToolsJson(allocator, root);
     }
-    switch (tool_calls_mod.validateToolChoice(allocator, tool_choice, has_tools, tools_json)) {
+    const active_tools = if (has_tools) tools_json else null;
+    switch (tool_calls_mod.validateToolChoice(allocator, tool_choice, has_tools, active_tools)) {
         .none => {},
         .no_tools_declared => {
             log.warn("POST /v1/chat/completions -> 400 (tool_choice forces a tool with no tools declared)\n", .{});
@@ -437,13 +439,14 @@ pub fn handleChatCompletions(
         .grammar_schema = grammar_schema_val,
         .schema_proto = rendered.schemaProtoPtr(),
         .has_tools = has_tools,
-        .tools_json = tools_json,
+        .tools_json = active_tools,
         .tool_choice = tool_choice,
         .enable_thinking = enable_thinking,
         .reasoning_budget = reasoning_budget,
         .continue_final = continue_final,
         .thought_resume = .{
             .render_config = &render_config,
+            .render_only_tools_json = if (keep_prefix) tools_json else null,
             .tool_choice_instruction = tool_choice_instruction,
             .effort = template_effort,
             .stops = stop_sequences.items,
@@ -461,7 +464,7 @@ pub fn handleChatCompletions(
         .stop_sequences = stop_sequences.items,
         .model_name = model_name,
         .has_tools = has_tools,
-        .tools_json = tools_json,
+        .tools_json = active_tools,
         .allow_parallel_tools = allow_parallel_tools,
         .enable_thinking = enable_thinking,
         .reasoning_budget = armed.surface_budget,

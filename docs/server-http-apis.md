@@ -101,6 +101,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](serv
   | `suffix`, `best_of`, `echo` | completions | `suffix` `""`/null only; `best_of` `1` only; `echo` `false` only |
   | `functions`, `function_call`, `grammar`, `guided_*` | none | Refused with 400 on every surface |
   | `store`, `service_tier`, `safety_identifier`, `metadata`, `prompt_cache_key` | carried / Responses | Type-checked; `service_tier` echoed on Responses |
+  | `keep_tool_prefix` | Chat | Optional boolean, defaults to false. Retains [tool definitions](server-tool-calling.md#tool_choice) in the prompt with `tool_choice: "none"`. |
   | `cache_prompt` | all + Gemini | bool (`false` forces prefix-cache `.bypass`; combined with `X-Sushi-Prefix-Cache: read-write\|default\|on\|true\|read-only\|no-store\|bypass\|off\|false`, which is advertised in CORS and returns 400 on invalid or duplicate headers; inherited across Responses WebSocket turns) |
 
 - <a id="sampled-draw"></a>**Cooler GPU draw (`src/sampler_draw.zig`)**: serial, DSpark, and MTP verify rows sample on GPU (`logit / temperature` → descending rank with lowest-ID tie-break → top-k → nucleus → min-p → argmax `value + Gumbel(key, id)` using per-request root + position; masked specials/padding and `--ban-script cjk` IDs sit at `-inf`) — in one kernel for batched or small-vocab draws, and an equivalent fixed 5-kernel 64-TG parallel `SD1` pipeline when `rows == 1 && vocab >= 4096`. Joined multi-request draws pass per-row keys (`sampler.sampleRowsLazy`).

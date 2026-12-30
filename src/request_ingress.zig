@@ -322,6 +322,7 @@ pub fn renderPromptWithSchema(
 }
 
 pub const ThoughtResumeInput = struct {
+    render_only_tools_json: ?[]const u8 = null,
     render_config: *const chat_mod.ChatConfig,
     tool_choice_instruction: ?[]const u8,
     effort: ?[]const u8,
@@ -560,6 +561,7 @@ pub fn admitAndArm(
     if (params.thought_resume) |tr| {
         out.thought = .{
             .chat_config = tr.render_config,
+            .render_only_tools_json = if (!params.has_tools) tr.render_only_tools_json else null,
             .messages = params.messages orelse &.{},
             .tools_json = if (params.has_tools) params.tools_json else null,
             .tool_choice_instruction = tr.tool_choice_instruction,

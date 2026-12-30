@@ -138,6 +138,7 @@ pub const rows = [_]Row{
     .{ .key = "reasoning_effort", .kind = .{ .shaped = anyShape }, .on = &.{.chat} },
     .{ .key = "chat_template_kwargs", .kind = .{ .shaped = templateKwargsFault }, .on = &chat_messages_responses },
     .{ .key = "continue_final_message", .kind = .flag, .on = &.{.chat} },
+    .{ .key = "keep_tool_prefix", .kind = .flag, .on = &.{.chat} },
     .{ .key = "thinking", .kind = .{ .shaped = thinkingFault }, .on = &chat_messages_responses },
     .{ .key = "reasoning", .kind = .{ .shaped = reasoningFault }, .on = &chat_responses },
     .{ .key = "output_config", .kind = .{ .shaped = outputConfigFault }, .on = &.{.messages} },
@@ -995,7 +996,7 @@ test "one stop field per surface, a string or an array of strings, and no other 
 
 test "a bool field is true or false, and chat_template_kwargs and stream_options carry their own" {
     try expectCases(&.{
-        .{ .body = "{\"stream\":true,\"store\":false,\"enable_mtp\":true,\"enable_drafter\":false,\"enable_batch_mtp\":true,\"parallel_tool_calls\":false,\"enable_thinking\":true,\"continue_final_message\":false,\"service_tier\":\"auto\"}", .field = null },
+        .{ .body = "{\"stream\":true,\"store\":false,\"enable_mtp\":true,\"enable_drafter\":false,\"enable_batch_mtp\":true,\"parallel_tool_calls\":false,\"enable_thinking\":true,\"continue_final_message\":false,\"keep_tool_prefix\":true,\"service_tier\":\"auto\"}", .field = null },
         .{ .surface = .completions, .body = "{\"echo\":false,\"ignore_eos\":true,\"stream\":null}", .field = null },
         .{ .surface = .chat, .body = "{\"ignore_eos\":true}", .field = null },
         .{ .surface = .chat, .body = "{\"ignore_eos\":false}", .field = null },
@@ -1015,6 +1016,8 @@ test "a bool field is true or false, and chat_template_kwargs and stream_options
         .{ .body = "{\"enable_drafter\":1}", .field = "enable_drafter" },
         .{ .body = "{\"enable_batch_mtp\":\"off\"}", .field = "enable_batch_mtp" },
         .{ .body = "{\"parallel_tool_calls\":\"false\"}", .field = "parallel_tool_calls" },
+        .{ .body = "{\"keep_tool_prefix\":\"false\"}", .field = "keep_tool_prefix" },
+        .{ .body = "{\"keep_tool_prefix\":1}", .field = "keep_tool_prefix" },
         .{ .body = "{\"enable_thinking\":\"false\"}", .field = "enable_thinking" },
         .{ .body = "{\"continue_final_message\":1}", .field = "continue_final_message" },
         .{ .body = "{\"stream_options\":\"all\"}", .field = "stream_options" },
@@ -1047,6 +1050,10 @@ test "a field a surface does not read is refused by name, never dropped" {
         .{ .surface = .messages, .body = "{\"top_logprobs\":3}", .field = "top_logprobs" },
         .{ .surface = .messages, .body = "{\"parallel_tool_calls\":false}", .field = "parallel_tool_calls" },
         .{ .surface = .messages, .body = "{\"continue_final_message\":true}", .field = "continue_final_message" },
+        .{ .surface = .messages, .body = "{\"keep_tool_prefix\":true}", .field = "keep_tool_prefix" },
+        .{ .surface = .responses, .body = "{\"keep_tool_prefix\":true}", .field = "keep_tool_prefix" },
+        .{ .surface = .completions, .body = "{\"keep_tool_prefix\":true}", .field = "keep_tool_prefix" },
+        .{ .surface = .messages, .body = "{\"keep_tool_prefix\":null}", .field = null },
         .{ .surface = .messages, .body = "{\"stream_options\":{\"include_usage\":true}}", .field = "stream_options" },
         .{ .surface = .messages, .body = "{\"reasoning_effort\":\"low\"}", .field = "reasoning_effort" },
         .{ .surface = .messages, .body = "{\"reasoning\":{\"effort\":\"low\"}}", .field = "reasoning" },
@@ -1897,5 +1904,37 @@ test "issue #1656: cache_prompt flag accepted on all generative surfaces and ref
             const why = check(s, &buf, parsed.value.object).fault;
             try testing.expect(std.mem.indexOf(u8, why, "cache_prompt") != null);
         }
+    }
+}
+
+test "keep_tool_prefix flag accepted on chat and refused on other surfaces or non-booleans" {
+    var buf: [320]u8 = undefined;
+    for ([_]struct { body: []const u8, want: ?bool }{
+        .{ .body = "{}", .want = null },
+        .{ .body = "{\"keep_tool_prefix\":null}", .want = null },
+        .{ .body = "{\"keep_tool_prefix\":true}", .want = true },
+        .{ .body = "{\"keep_tool_prefix\":false}", .want = false },
+    }) |c| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.body, .{ .parse_numbers = false });
+        defer parsed.deinit();
+        const req = check(.chat, &buf, parsed.value.object).ok;
+        try testing.expectEqual(c.want, req.flag("keep_tool_prefix"));
+    }
+    for ([_][]const u8{ "{\"keep_tool_prefix\":\"true\"}", "{\"keep_tool_prefix\":\"false\"}", "{\"keep_tool_prefix\":1}" }) |bad| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, bad, .{ .parse_numbers = false });
+        defer parsed.deinit();
+        const why = check(.chat, &buf, parsed.value.object).fault;
+        try testing.expect(std.mem.indexOf(u8, why, "keep_tool_prefix") != null);
+    }
+    inline for (.{ Surface.completions, Surface.messages, Surface.responses }) |s| {
+        for ([_][]const u8{ "{\"keep_tool_prefix\":true}", "{\"keep_tool_prefix\":false}" }) |body| {
+            var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{ .parse_numbers = false });
+            defer parsed.deinit();
+            const why = check(s, &buf, parsed.value.object).fault;
+            try testing.expect(std.mem.indexOf(u8, why, "keep_tool_prefix") != null);
+        }
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"keep_tool_prefix\":null}", .{ .parse_numbers = false });
+        defer parsed.deinit();
+        _ = check(s, &buf, parsed.value.object).ok;
     }
 }
