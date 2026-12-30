@@ -176,7 +176,9 @@ pub const TekkenTokenizer = struct {
                     try bpe.ordinary(text[start..i]);
                     try bpe.ids.append(a, id);
                     if (bounds) |b| {
-                        try b.append(a, .{ @intCast(i), @intCast(i + len), @intCast(bpe.ids.items.len) });
+                        if (i + len <= std.math.maxInt(u32) and bpe.ids.items.len <= std.math.maxInt(u32)) {
+                            try b.append(a, .{ @intCast(i), @intCast(i + len), @intCast(bpe.ids.items.len) });
+                        }
                     }
                     i += len;
                     start = i;

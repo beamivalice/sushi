@@ -94,16 +94,31 @@ fn buildTestTokenizerJson(allocator: std.mem.Allocator, enable_nfc: bool) ![]u8 
 
 fn buildTekkenJson(allocator: std.mem.Allocator) ![]u8 {
     const tekken_mod = @import("tokenizer_tekken.zig");
-    const specials = [_][]const u8{
-        "<unk>",            "<s>",               "</s>",               "[INST]",
-        "[/INST]",          "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
-        "[/TOOL_RESULTS]",  "[TOOL_CALLS]",      "[IMG]",              "[SYSTEM_PROMPT]",
-        "[/SYSTEM_PROMPT]", "[ARGS]",            "[CALL_ID]",          "[THINK]",
-        "[/THINK]",         "<SPECIAL_20>",      "<s>_ext",
+    const specials = [_]struct { str: []const u8, control: bool }{
+        .{ .str = "<unk>", .control = true },
+        .{ .str = "<s>", .control = true },
+        .{ .str = "</s>", .control = true },
+        .{ .str = "[INST]", .control = true },
+        .{ .str = "[/INST]", .control = true },
+        .{ .str = "[AVAILABLE_TOOLS]", .control = true },
+        .{ .str = "[/AVAILABLE_TOOLS]", .control = true },
+        .{ .str = "[TOOL_RESULTS]", .control = true },
+        .{ .str = "[/TOOL_RESULTS]", .control = true },
+        .{ .str = "[TOOL_CALLS]", .control = false },
+        .{ .str = "[IMG]", .control = true },
+        .{ .str = "[SYSTEM_PROMPT]", .control = true },
+        .{ .str = "[/SYSTEM_PROMPT]", .control = true },
+        .{ .str = "[ARGS]", .control = true },
+        .{ .str = "[CALL_ID]", .control = true },
+        .{ .str = "[THINK]", .control = false },
+        .{ .str = "[/THINK]", .control = false },
+        .{ .str = "<SPECIAL_20>", .control = true },
+        .{ .str = "<s>_ext", .control = true },
     };
+    const extra_vocab = [_][]const u8{ "he", "hel", "hell", "hello", "_ext", "[T" };
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    const head = try std.fmt.allocPrint(allocator, "{{\"config\":{{\"version\":\"v15\",\"default_vocab_size\":{d},\"default_num_special_tokens\":{d},\"pattern\":\"", .{ specials.len + 256, specials.len });
+    const head = try std.fmt.allocPrint(allocator, "{{\"config\":{{\"version\":\"v15\",\"default_vocab_size\":{d},\"default_num_special_tokens\":{d},\"pattern\":\"", .{ specials.len + 256 + extra_vocab.len, specials.len });
     defer allocator.free(head);
     try out.appendSlice(allocator, head);
     for (tekken_mod.pattern) |ch| {
@@ -113,18 +128,24 @@ fn buildTekkenJson(allocator: std.mem.Allocator) ![]u8 {
     try out.appendSlice(allocator, "\"},\"special_tokens\":[");
     for (specials, 0..) |s, i| {
         if (i > 0) try out.append(allocator, ',');
-        const row = try std.fmt.allocPrint(allocator, "{{\"rank\":{d},\"token_str\":\"{s}\",\"is_control\":true}}", .{ i, s });
+        const row = try std.fmt.allocPrint(allocator, "{{\"rank\":{d},\"token_str\":\"{s}\",\"is_control\":{s}}}", .{ i, s.str, if (s.control) "true" else "false" });
         defer allocator.free(row);
         try out.appendSlice(allocator, row);
     }
     try out.appendSlice(allocator, "],\"vocab\":[");
     const encoder = std.base64.standard.Encoder;
-    var b64_buf: [8]u8 = undefined;
+    var b64_buf: [16]u8 = undefined;
     for (0..256) |b| {
         if (b > 0) try out.append(allocator, ',');
         const one = [1]u8{@intCast(b)};
         const enc = encoder.encode(&b64_buf, &one);
         const row = try std.fmt.allocPrint(allocator, "{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ b, enc });
+        defer allocator.free(row);
+        try out.appendSlice(allocator, row);
+    }
+    for (extra_vocab, 0..) |tok_bytes, idx| {
+        const enc = encoder.encode(&b64_buf, tok_bytes);
+        const row = try std.fmt.allocPrint(allocator, ",{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ 256 + idx, enc });
         defer allocator.free(row);
         try out.appendSlice(allocator, row);
     }
@@ -698,7 +719,6 @@ test "prompt_tok_cache: Tekken multi-turn growth reuses template special boundar
     defer runs.deinit(a);
 
     try prompt.appendSlice(a, "<s>[SYSTEM_PROMPT]");
-    try prompt.appendSlice(a, "[SYSTEM_PROMPT]");
     try runs.append(a, .{ .end = prompt.items.len, .origin = .template });
     try prompt.appendSlice(a, "You are a careful Mistral assistant.");
     try runs.append(a, .{ .end = prompt.items.len, .origin = .input });
@@ -732,4 +752,77 @@ test "prompt_tok_cache: Tekken multi-turn growth reuses template special boundar
     try testing.expectEqual(@as(u64, 1), st.exact_hits);
     try testing.expectEqual(@as(usize, 1), st.entries);
     try testing.expect(st.reused_tokens > st.encoded_suffix_tokens);
+}
+
+test "prompt_tok_cache: Tekken crossing specials, run straddles, exact-boundary shrink, and unsynced index fallback stay bit-exact" {
+    const a = testing.allocator;
+    const tekken_mod = @import("tokenizer_tekken.zig");
+    const json = try buildTekkenJson(a);
+    defer a.free(json);
+
+    var ref = try loadTekkenTokenizerFromJson(a, json);
+    defer ref.deinit();
+    var cached = try loadTekkenTokenizerFromJson(a, json);
+    defer cached.deinit();
+    try cached.enablePromptTokCacheWithConfig(.{
+        .min_prompt_bytes = 16,
+        .min_reuse_bytes = 8,
+    });
+
+    const id_bos = ref.specialTokenId("<s>").?;
+    const id_bos_ext = ref.specialTokenId("<s>_ext").?;
+    const id_think = ref.specialTokenId("[THINK]").?;
+
+    // 1. Overlapping prefix special crossing LCP (`<s>` -> `<s>_ext`) inside `.template` must NOT split after `<s>`.
+    const prev = "[INST]prefix before boundary[/INST]<s>hello world";
+    const next = "[INST]prefix before boundary[/INST]<s>_ext world";
+    try expectParity(&cached, &ref, .{ .bytes = prev, .origin = .template });
+    try expectParity(&cached, &ref, .{ .bytes = next, .origin = .template });
+    const got_ext = try cached.encodeSpans(a, .{ .bytes = next, .origin = .template });
+    defer a.free(got_ext);
+    try testing.expect(std.mem.indexOfScalar(u32, got_ext, id_bos_ext) != null);
+    try testing.expect(std.mem.indexOfScalar(u32, got_ext, id_bos) == null);
+
+    // 2. When `_ext` belongs to `.assistant`, `<s>_ext` straddles runs so `<s>` remains a separate template token.
+    const next_split_runs = [_]Run{
+        .{ .end = 38, .origin = .template }, // ends right after "<s>"
+        .{ .end = next.len, .origin = .assistant },
+    };
+    try expectParity(&cached, &ref, .{ .bytes = next, .origin = .assistant, .runs = &next_split_runs });
+
+    // 3. Non-control special `[THINK]` in `.assistant` stays literal text (never a boundary).
+    const asst_bytes = "[INST]prefix before boundary[/INST][THINK]hello[/THINK]";
+    const asst_runs = [_]Run{
+        .{ .end = 35, .origin = .template },
+        .{ .end = asst_bytes.len, .origin = .assistant },
+    };
+    try expectParity(&cached, &ref, .{ .bytes = asst_bytes, .origin = .assistant, .runs = &asst_runs });
+    const got_asst = try cached.encodeSpans(a, .{ .bytes = asst_bytes, .origin = .assistant, .runs = &asst_runs });
+    defer a.free(got_asst);
+    try testing.expect(std.mem.indexOfScalar(u32, got_asst, id_think) == null);
+
+    // 4. Split same-origin `.template` runs straddling `[/INST]` must stay bit-exact.
+    const split_tpl = [_]Run{
+        .{ .end = 31, .origin = .template }, // splits inside "[/INST]" (28..35)
+        .{ .end = prev.len, .origin = .template },
+    };
+    try expectParity(&cached, &ref, .{ .bytes = prev, .origin = .template, .runs = &split_tpl });
+
+    // 5. Shorter prompt ending right on a special boundary (`start_pos == text.bytes.len`).
+    const exact_end = "[INST]prefix before boundary[/INST]";
+    try expectParity(&cached, &ref, .{ .bytes = exact_end, .origin = .template });
+
+    // 6. Unsynced `specials_index` (empty `special_tokens` + manually attached `tekken`) must bypass
+    // incremental cache and still produce bit-exact results on crossing specials.
+    var unsynced = Tokenizer.initEmpty(a);
+    defer unsynced.deinit();
+    try unsynced.indexSpecials(); // specials_index.all_len == 0 != tk.specials.count()
+    unsynced.tekken = try tekken_mod.parse(a, json);
+    try unsynced.enablePromptTokCacheWithConfig(.{
+        .min_prompt_bytes = 16,
+        .min_reuse_bytes = 8,
+    });
+    try expectParity(&unsynced, &ref, .{ .bytes = prev, .origin = .template });
+    try expectParity(&unsynced, &ref, .{ .bytes = next, .origin = .template });
+    try testing.expectEqual(@as(u64, 0), unsynced.prompt_tok_cache.?.statsSnapshot().misses);
 }

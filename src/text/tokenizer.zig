@@ -762,11 +762,12 @@ pub const Tokenizer = struct {
     pub fn encodeSpans(self: *const Tokenizer, allocator: std.mem.Allocator, text: template_engine.Str) ![]u32 {
         if (self.tekken) |*tk| {
             if (self.prompt_tok_cache) |cache| {
-                var temp: ?SpecialScan = null;
-                defer if (temp) |*t| t.deinit(allocator);
-                const scan = try self.specialScan(allocator, &temp);
-                if (temp == null and text.bytes.len >= cache.min_prompt_bytes) {
-                    return self.encodeSpansIncrementalTekken(allocator, tk, scan, cache, text);
+                if (text.bytes.len >= cache.min_prompt_bytes) {
+                    if (self.specials_index) |*scan| {
+                        if (scan.all_len == self.special_tokens.count() and scan.all_len == tk.specials.count()) {
+                            return self.encodeSpansIncrementalTekken(allocator, tk, scan, cache, text);
+                        }
+                    }
                 }
             }
             return tk.encodeSpans(allocator, text);
