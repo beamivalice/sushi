@@ -204,10 +204,11 @@ pub const Rows = struct {
         var next: [2]mlx_pages.InPlace = @splat(.none);
         errdefer for (&next) |*b| b.deinit();
         for (olds[0..n], shapes[0..n], next[0..n]) |old, sh, *dst| dst.* = try grown(old.*, self.used, cap, sh.cols, sh.dtype, s);
-        if (written) {
+        if (written and @min(self.used, cap) > 0) {
             // A grow left pending would take its buffer inside the forward that first reads it.
-            var i = n;
-            while (i > 0) : (i -= 1) try mlx.check(mlx.mlx_array_eval(next[i - 1].array));
+            var ev: [2]A = undefined;
+            for (0..n) |i| ev[i] = next[i].array;
+            try sc_mod.evalAll(ev[0..n]);
         }
         for (olds[0..n], next[0..n]) |old, *z| {
             old.deinit();

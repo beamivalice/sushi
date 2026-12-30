@@ -2990,9 +2990,9 @@ test "dsv41 rows: a grow that fails at any MLX call leaves both parts, the rows 
     // (left pending). Down: 10 rows in a store of 128, trimmed to `reserve`'s 64.
     const Case = struct { cap: usize, used: usize, to: usize, trim: bool, written: bool = true, min_calls: usize };
     const cases = [_]Case{
-        .{ .cap = 64, .used = 64, .to = 128, .trim = false, .min_calls = 6 },
+        .{ .cap = 64, .used = 64, .to = 128, .trim = false, .min_calls = 5 },
         .{ .cap = 64, .used = 64, .to = 128, .trim = false, .written = false, .min_calls = 4 },
-        .{ .cap = 128, .used = 10, .to = 64, .trim = true, .min_calls = 6 },
+        .{ .cap = 128, .used = 10, .to = 64, .trim = true, .min_calls = 5 },
     };
     for (cases) |c| {
         const base = settled(s);
@@ -3021,7 +3021,7 @@ test "dsv41 rows: a grow that fails at any MLX call leaves both parts, the rows 
             try std.testing.expectEqual(c.to, rows.cap);
             try expectPartsAgree(&rows, &codes, &scales, s);
         }
-        // Each part makes a buffer, slices its rows and writes them, and a written grow evaluates each part.
+        // Each part makes a buffer, slices its rows and writes them; a written grow evaluates the parts in one batch.
         try std.testing.expect(calls >= c.min_calls);
         try std.testing.expectEqual(base, settled(s));
     }
