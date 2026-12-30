@@ -544,8 +544,13 @@ test "mistral5 offloaded ledger keeps the MTP gate scratch" {
     defer c.deinit(std.testing.allocator);
     const resident = ledgerTermsForWithMtp(&c, 8, 1, 0, true);
     const offloaded = ledgerTermsOffloaded(&c, 8, 1, 0, true);
-    try std.testing.expectEqual(resident.fixed, offloaded.fixed);
+    const hidden = @as(u64, c.dim) * @sizeOf(f32);
+    const rollback = gdpVerifyBytes(&c, max_verify_rows) + (max_verify_rows - 1) * offloaded.per_token + (max_verify_rows + 1) * hidden;
+    try std.testing.expectEqual(resident.fixed - (resident.per_token - offloaded.per_token) * (max_verify_rows - 1), offloaded.fixed);
+    try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, max_verify_rows) + max_verify_rows * hidden + rollback + gateScratchBytes(true), offloaded.fixed);
     try std.testing.expect(offloaded.fixed > ledgerTermsOffloaded(&c, 8, 1, 0, false).fixed);
+    c.mtp = null;
+    try std.testing.expectEqualDeep(ledgerTermsOffloaded(&c, 8, 1, 0, false), ledgerTermsOffloaded(&c, 8, 1, 0, true));
 }
 
 test "mistral5 joined decode bills each request for its own maximum width" {
