@@ -1879,8 +1879,8 @@ pub fn innerDenseNaxI8FastW(s: mlx.mlx_stream, x: PreparedI8, a: DenseI8Args, w:
     defer scope.end();
     const tile = src_i8.dense_i8_tile;
     if (a.rows <= 0 or a.groups <= 0 or a.in_dim <= 0 or @rem(a.in_dim, 128) != 0 or a.out_dim <= 0 or @rem(a.out_dim, @as(c_int, @intCast(tile.bn()))) != 0) return error.BadTrellisShape;
-    const grid_x = std.math.cast(c_int, @divExact(@as(i64, a.out_dim), tile.bn()) * tile.threads()) orelse return error.BadTrellisShape;
-    const grid_y = std.math.cast(c_int, @divFloor(@as(i64, a.rows) + tile.bm() - 1, tile.bm())) orelse return error.BadTrellisShape;
+    const grid_x = std.math.cast(c_int, @divFloor(@as(i64, a.rows) + tile.bm() - 1, tile.bm()) * tile.threads()) orelse return error.BadTrellisShape;
+    const grid_y = std.math.cast(c_int, @divExact(@as(i64, a.out_dim), tile.bn())) orelse return error.BadTrellisShape;
     const k = try getDenseI8FastKernel(&dense_i8_fast_kernel, "sushi_trellis_dense_i8_gemm", &.{ "x", "xs", "w" }, src_i8.GEMM_NAX_I8_FAST_SOURCE);
     const key = DenseI8FastKey{ .in_dim = a.in_dim, .out_dim = a.out_dim, .rows = a.total_rows, .groups = a.groups, .inv_sw_h_bits = a.inv_sw_h_bits };
     const cfg = dense_i8_fast_cfgs.get(key) orelse blk: {
@@ -1941,8 +1941,8 @@ pub fn denseNaxI8FastFusedW(s: mlx.mlx_stream, x: PreparedI8, a: DenseI8Args, w:
     defer scope.end();
     const tile = src_i8.dense_i8_fused_tile;
     if (a.rows <= 0 or a.groups <= 0 or a.in_dim <= 0 or @rem(a.in_dim, 128) != 0 or a.out_dim <= 0 or @rem(a.out_dim, @as(c_int, @intCast(tile.bn()))) != 0) return error.BadTrellisShape;
-    const grid_x = std.math.cast(c_int, @divExact(@as(i64, a.out_dim), tile.bn()) * tile.threads()) orelse return error.BadTrellisShape;
-    const grid_y = std.math.cast(c_int, @divFloor(@as(i64, a.rows) + tile.bm() - 1, tile.bm())) orelse return error.BadTrellisShape;
+    const grid_x = std.math.cast(c_int, @divFloor(@as(i64, a.rows) + tile.bm() - 1, tile.bm()) * tile.threads()) orelse return error.BadTrellisShape;
+    const grid_y = std.math.cast(c_int, @divExact(@as(i64, a.out_dim), tile.bn())) orelse return error.BadTrellisShape;
     const k = try getDenseI8FastKernel(&dense_i8_fast_fused_kernel, "sushi_trellis_dense_i8_gemm_fused", &.{ "x", "xs", "w", "svh" }, src_i8.GEMM_NAX_I8_FAST_FUSED_SOURCE);
     const key = DenseI8FastFusedKey{
         .in_dim = a.in_dim,
