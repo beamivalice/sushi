@@ -143,6 +143,115 @@ pub const History = struct {
     }
 };
 
+/// Descending scan of `prompt[lo..hi+1]` for 3-gram `(ctx0, ctx1, ctx2)` followed by a token, observing the
+/// token after each match; `lo >= 2` and `hi + 1 < prompt.len`. Same order and stop rule as `History.at`.
+fn scanPrompt3Desc(prompt: []const u32, lo: usize, hi: usize, ctx0: u32, ctx1: u32, ctx2: u32, votes: *Top2) void {
+    var p = hi + 1;
+    while (p > lo and votes.total < 32) {
+        if (p - lo >= 8) {
+            const start = p - 8;
+            const chunk: @Vector(8, u32) = prompt[start..][0..8].*;
+            if (@reduce(.Or, chunk == @as(@Vector(8, u32), @splat(ctx2)))) {
+                var j: usize = 8;
+                while (j > 0) : (j -= 1) {
+                    const idx = start + j - 1;
+                    if (prompt[idx] == ctx2 and prompt[idx - 1] == ctx1 and prompt[idx - 2] == ctx0) {
+                        votes.observe(prompt[idx + 1], idx + 1);
+                        if (votes.total >= 32) return;
+                    }
+                }
+            }
+            p = start;
+        } else {
+            p -= 1;
+            if (prompt[p] == ctx2 and prompt[p - 1] == ctx1 and prompt[p - 2] == ctx0) {
+                votes.observe(prompt[p + 1], p + 1);
+            }
+        }
+    }
+}
+
+/// Descending scan of `prompt[lo..hi+1]` for 2-gram `(b0, b1)` followed by a token; `lo >= 1`, `hi + 1 < prompt.len`.
+fn scanPrompt2Desc(prompt: []const u32, lo: usize, hi: usize, b0: u32, b1: u32, votes: *Top2) void {
+    var p = hi + 1;
+    while (p > lo and votes.total < 32) {
+        if (p - lo >= 8) {
+            const start = p - 8;
+            const chunk: @Vector(8, u32) = prompt[start..][0..8].*;
+            if (@reduce(.Or, chunk == @as(@Vector(8, u32), @splat(b1)))) {
+                var j: usize = 8;
+                while (j > 0) : (j -= 1) {
+                    const idx = start + j - 1;
+                    if (prompt[idx] == b1 and prompt[idx - 1] == b0) {
+                        votes.observe(prompt[idx + 1], idx + 1);
+                        if (votes.total >= 32) return;
+                    }
+                }
+            }
+            p = start;
+        } else {
+            p -= 1;
+            if (prompt[p] == b1 and prompt[p - 1] == b0) {
+                votes.observe(prompt[p + 1], p + 1);
+            }
+        }
+    }
+}
+
+/// Windowed descending 3-gram scan over `h` (`n >= 4`): tail via `History.at`, bulk prompt via `scanPrompt3Desc`.
+fn scanHistory3Desc(h: History, ctx0: u32, ctx1: u32, ctx2: u32) Top2 {
+    const n = h.len();
+    var votes: Top2 = .{};
+    const scan_lo: usize = n -| 65536;
+    const min_pos = scan_lo + 2;
+    const last_pos = n - 2;
+    const bulk_hi = if (h.prompt.len >= 2) @min(last_pos, h.prompt.len - 2) else 0;
+    if (h.prompt.len >= 2 and min_pos <= bulk_hi) {
+        var pos = last_pos;
+        while (pos > bulk_hi and votes.total < 32) : (pos -= 1) {
+            if (h.at(pos) == ctx2 and h.at(pos - 1) == ctx1 and h.at(pos - 2) == ctx0) {
+                votes.observe(h.at(pos + 1), pos + 1);
+            }
+        }
+        if (votes.total < 32) scanPrompt3Desc(h.prompt, min_pos, bulk_hi, ctx0, ctx1, ctx2, &votes);
+    } else {
+        var pos = last_pos;
+        while (pos >= min_pos and votes.total < 32) : (pos -= 1) {
+            if (h.at(pos) == ctx2 and h.at(pos - 1) == ctx1 and h.at(pos - 2) == ctx0) {
+                votes.observe(h.at(pos + 1), pos + 1);
+            }
+        }
+    }
+    return votes;
+}
+
+/// Windowed descending 2-gram scan over `h` (`n >= 3`): tail via `History.at`, bulk prompt via `scanPrompt2Desc`.
+fn scanHistory2Desc(h: History, b0: u32, b1: u32) Top2 {
+    const n = h.len();
+    var votes: Top2 = .{};
+    const lo2 = n -| 16384;
+    const min_pos2 = lo2 + 1;
+    const last_pos2 = n - 2;
+    const bulk_hi2 = if (h.prompt.len >= 2) @min(last_pos2, h.prompt.len - 2) else 0;
+    if (h.prompt.len >= 2 and min_pos2 <= bulk_hi2) {
+        var pos = last_pos2;
+        while (pos > bulk_hi2 and votes.total < 32) : (pos -= 1) {
+            if (h.at(pos) == b1 and h.at(pos - 1) == b0) {
+                votes.observe(h.at(pos + 1), pos + 1);
+            }
+        }
+        if (votes.total < 32) scanPrompt2Desc(h.prompt, min_pos2, bulk_hi2, b0, b1, &votes);
+    } else {
+        var pos = last_pos2;
+        while (pos >= min_pos2 and votes.total < 32) : (pos -= 1) {
+            if (h.at(pos) == b1 and h.at(pos - 1) == b0) {
+                votes.observe(h.at(pos + 1), pos + 1);
+            }
+        }
+    }
+    return votes;
+}
+
 pub const GlobalMatch = struct { len: usize, suffix: u32 };
 
 const Tally = runtime_cells.LookupTally;
@@ -407,15 +516,7 @@ pub fn hsaFallbackDraft(h: History, drafts: []u32, cap: usize) Pick {
         const ctx0 = h.at(n - 3);
         const ctx1 = h.at(n - 2);
         const ctx2 = h.at(n - 1);
-        var votes: Top2 = .{};
-        var pos: usize = n - 1;
-        const scan_lo: usize = n -| 65536;
-        while (pos > scan_lo + 2 and votes.total < 32) {
-            pos -= 1;
-            if (h.at(pos) == ctx2 and h.at(pos - 1) == ctx1 and h.at(pos - 2) == ctx0) {
-                votes.observe(h.at(pos + 1), pos + 1);
-            }
-        }
+        const votes = scanHistory3Desc(h, ctx0, ctx1, ctx2);
 
         lockShared();
         defer sharedState().lock.unlock();
@@ -458,15 +559,7 @@ pub fn hsaFallbackDraft(h: History, drafts: []u32, cap: usize) Pick {
     {
         const b0 = h.at(n - 2);
         const b1 = h.at(n - 1);
-        var votes: Top2 = .{};
-        var pos: usize = n - 1;
-        const lo2 = n -| 16384;
-        while (pos > lo2 + 1 and votes.total < 32) {
-            pos -= 1;
-            if (h.at(pos) == b1 and h.at(pos - 1) == b0) {
-                votes.observe(h.at(pos + 1), pos + 1);
-            }
-        }
+        const votes = scanHistory2Desc(h, b0, b1);
         const recent_2of2 = votes.cnt1 == 2 and votes.total == 2 and votes.pos1 > h.prompt.len and (n - votes.pos1) <= 512;
         const strong_dom = votes.cnt1 >= 3 and votes.cnt1 * 10 >= votes.total * 7;
         if (recent_2of2 or strong_dom) {
@@ -791,6 +884,130 @@ test "global_tokens defaults to 0 with zero global allocation; opt-in global ind
     deinitGlobal();
     try testing.expectEqual(@as(usize, 0), st.index.toks.items.len);
     try testing.expect(st.tri == null);
+}
+
+test "hsaFallbackDraft: long prompt bulk scan matches the windowed scan for 3-grams and 2-grams" {
+    resetForTest();
+    defer resetForTest();
+    const a = testing.allocator;
+    const n: usize = 70000;
+    const prompt = try a.alloc(u32, n);
+    defer a.free(prompt);
+    @memset(prompt, 5);
+    // Outside the 65536-token 3-gram window (h3.len() = 70003, min_pos = 4469): must not vote
+    // even with enough occurrences to overturn the in-window majority.
+    for ([_]usize{ 10, 20, 30, 40, 4466 }) |base| {
+        prompt[base] = 1;
+        prompt[base + 1] = 2;
+        prompt[base + 2] = 3;
+        prompt[base + 3] = 99;
+    }
+    // Inside the bulk prompt region: two 70s and one 60; descending order keeps 70's majority.
+    prompt[50000] = 1;
+    prompt[50001] = 2;
+    prompt[50002] = 3;
+    prompt[50003] = 60;
+    prompt[60000] = 1;
+    prompt[60001] = 2;
+    prompt[60002] = 3;
+    prompt[60003] = 70;
+    prompt[65000] = 1;
+    prompt[65001] = 2;
+    prompt[65002] = 3;
+    prompt[65003] = 70;
+    var drafts: [4]u32 = @splat(0);
+    const h3: History = .{ .prompt = prompt, .generated = &.{ 1, 2 }, .t1 = 3 };
+    const pick3 = hsaFallbackDraft(h3, &drafts, drafts.len);
+    try testing.expect(pick3.k >= 1);
+    try testing.expectEqual(@as(u32, 3), pick3.m0);
+    try testing.expectEqual(@as(u32, 70), drafts[0]);
+
+    // No 3-gram match for (9, 1, 2): 2-gram (1, 2) majority inside the 16384-token window
+    // (h2.len() = 70003, min_pos2 = 53620) drafts 80 via scanPrompt2Desc.
+    @memset(prompt, 5);
+    // Outside the 16384-token 2-gram window (pos <= 53619): must not vote.
+    for ([_]usize{ 50000, 50010, 50020, 50030, 53618 }) |base| {
+        prompt[base] = 1;
+        prompt[base + 1] = 2;
+        prompt[base + 2] = 99;
+    }
+    // Inside the bulk 2-gram window (>= 53620): 3/3 votes for 80 satisfy strong_dom.
+    for ([_]usize{ 55000, 60000, 65000 }) |base| {
+        prompt[base] = 1;
+        prompt[base + 1] = 2;
+        prompt[base + 2] = 80;
+    }
+    @memset(&drafts, 0);
+    const h2: History = .{ .prompt = prompt, .generated = &.{ 9, 1 }, .t1 = 2 };
+    const pick2 = hsaFallbackDraft(h2, &drafts, drafts.len);
+    try testing.expect(pick2.k >= 1);
+    try testing.expectEqual(@as(u32, 2), pick2.m0);
+    try testing.expectEqual(@as(u32, 80), drafts[0]);
+}
+
+test "hsaFallbackDraft: bulk prompt scans match scalar History.at across seams, short lengths, and 32-vote cap" {
+    const Ref = struct {
+        fn scan3(h: History) Top2 {
+            const n = h.len();
+            const ctx0 = h.at(n - 3);
+            const ctx1 = h.at(n - 2);
+            const ctx2 = h.at(n - 1);
+            var votes: Top2 = .{};
+            var pos: usize = n - 1;
+            const scan_lo: usize = n -| 65536;
+            while (pos > scan_lo + 2 and votes.total < 32) {
+                pos -= 1;
+                if (h.at(pos) == ctx2 and h.at(pos - 1) == ctx1 and h.at(pos - 2) == ctx0) {
+                    votes.observe(h.at(pos + 1), pos + 1);
+                }
+            }
+            return votes;
+        }
+        fn scan2(h: History) Top2 {
+            const n = h.len();
+            const b0 = h.at(n - 2);
+            const b1 = h.at(n - 1);
+            var votes: Top2 = .{};
+            var pos: usize = n - 1;
+            const lo2 = n -| 16384;
+            while (pos > lo2 + 1 and votes.total < 32) {
+                pos -= 1;
+                if (h.at(pos) == b1 and h.at(pos - 1) == b0) {
+                    votes.observe(h.at(pos + 1), pos + 1);
+                }
+            }
+            return votes;
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x1681);
+    const rng = prng.random();
+    var pbuf: [200]u32 = undefined;
+    var gbuf: [24]u32 = undefined;
+    // Covers prompt.len = 0..20 (including 0/1/2/3/4 and 8-lane chunk edges) x generated.len = 0..8,
+    // including the prompt/generated seam at pos == prompt.len - 1.
+    for (0..21) |plen| {
+        for (0..9) |glen| {
+            const n = plen + glen + 1;
+            if (n < 3) continue;
+            for (0..plen) |i| pbuf[i] = rng.uintLessThan(u32, 2);
+            for (0..glen) |i| gbuf[i] = rng.uintLessThan(u32, 2);
+            const h: History = .{ .prompt = pbuf[0..plen], .generated = gbuf[0..glen], .t1 = rng.uintLessThan(u32, 2) };
+            try testing.expectEqual(Ref.scan2(h), scanHistory2Desc(h, h.at(n - 2), h.at(n - 1)));
+            if (n >= 4) try testing.expectEqual(Ref.scan3(h), scanHistory3Desc(h, h.at(n - 3), h.at(n - 2), h.at(n - 1)));
+        }
+    }
+    // 32-vote cutoff mid-8-lane-chunk across all 8 chunk alignments, with distinct next tokens per match.
+    for (0..pbuf.len) |i| pbuf[i] = if (i % 4 == 3) @intCast(100 + i) else @intCast(i % 4);
+    for (192..201) |plen| {
+        const h: History = .{ .prompt = pbuf[0..plen], .generated = &.{ 0, 1 }, .t1 = 2 };
+        const v3 = scanHistory3Desc(h, 0, 1, 2);
+        const v2 = scanHistory2Desc(h, 1, 2);
+        try testing.expectEqual(@as(u32, 32), v3.total);
+        try testing.expectEqual(@as(u32, 32), v2.total);
+        try testing.expectEqual(Ref.scan3(h), v3);
+        try testing.expectEqual(Ref.scan2(h), v2);
+    }
 }
 
 test "hsaFallbackDraft: 3rd distinct token majority beats earlier 1-off noise via Misra-Gries Top2 tracking" {
