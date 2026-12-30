@@ -286,6 +286,7 @@ pub fn deleteUnusedKvpImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: [
 }
 
 pub const ClearOutcome = prefix_cache_ops_types.ClearOutcome;
+pub const ClearTier = prefix_cache_ops_types.ClearTier;
 pub const ClearRequest = prefix_cache_ops_types.ClearRequest;
 
 fn syncParked(entry: *@import("model_registry.zig").LoadedModel) void {
@@ -380,17 +381,23 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
     const arch_parked_before = arch_sched_parked.parkedStateBytes(entry);
     if (hc_opt == null and entry.vision_encoder == null and arch_parked_before == 0) return;
 
+    // A single clear can target only RAM, only SSD, or both (`tier` from the admin API).
+    const clear_ram = req.tier != .ssd;
+    const clear_disk = req.tier != .ram;
+
     // Atomic `.busy` gates BEFORE any arch-parked, RAM, VisionEmbCache, or disk mutation.
     if (entry.refcount.load(.acquire) > 0) {
         req.outcome = .busy;
         return;
     }
-    if (hc_opt) |hc| {
-        if (hc.disk) |*d| {
-            // A restore reading a page sidecar in place holds its entry: the clear waits for every such reader, however many.
-            if (d.kvpAnyPinned()) {
-                req.outcome = .busy;
-                return;
+    if (clear_disk) {
+        if (hc_opt) |hc| {
+            if (hc.disk) |*d| {
+                // A restore reading a page sidecar in place holds its entry: the clear waits for every such reader, however many.
+                if (d.kvpAnyPinned()) {
+                    req.outcome = .busy;
+                    return;
+                }
             }
         }
     }
@@ -404,46 +411,60 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
     // is not counted as pre-existing disk bytes or entries.
     var disk_before_bytes: u64 = 0;
     var disk_entries_before: u32 = 0;
-    if (hc_opt) |hc| {
-        if (hc.disk) |*d| {
-            const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
-            const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
-            const ns_id = namespaceOfRoot(d.root, d.private_root);
-            disk_before_bytes = scanNamespace(entry.allocator, io, base, ns_id).bytes;
-            disk_entries_before = @intCast(d.entryCount());
+    if (clear_disk) {
+        if (hc_opt) |hc| {
+            if (hc.disk) |*d| {
+                const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
+                const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
+                const ns_id = namespaceOfRoot(d.root, d.private_root);
+                disk_before_bytes = scanNamespace(entry.allocator, io, base, ns_id).bytes;
+                disk_entries_before = @intCast(d.entryCount());
+            }
         }
     }
 
-    // Release arch-owned parked seats / live state (DSv4.1, Hy4.1) BEFORE `clearDisk` so no flushed point
-    // survives on SSD and no stale `"the live state"` hit or `Line.parked` bytes remain in RAM.
-    if (entry.handle != null) {
-        arch_sched_parked.releaseParked(entry, .{ .bytes = std.math.maxInt(u64) });
+    // Discard arch-owned parked seats / live state (DSv4.1, Hy4.1) without flushing to SSD when clearing RAM,
+    // so `tier: .ram` never mutates or resurrects SSD entries (even after a prior `tier: .ssd` clear) and
+    // `tier: .all` avoids staging SSD writes right before `clearDisk`. Under `tier: .ssd`, parked RAM seats
+    // remain valid (`prefix_controller.pointOnDisk` and `kv_disk_persist.restoredSegmentSourceIn` both verify
+    // against live `DiskTier.entries`, so invalidated disk IDs leave zero dangling SSD references).
+    if (clear_ram and entry.handle != null) {
+        arch_sched_parked.releaseParked(entry, .{ .bytes = std.math.maxInt(u64), .flush_to_disk = false });
         ram_freed +|= arch_parked_before -| arch_sched_parked.parkedStateBytes(entry);
     }
 
     if (hc_opt) |hc| {
-        if (hc.disk) |*d| {
-            const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
-            const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
-            const ns_id = namespaceOfRoot(d.root, d.private_root);
-            entries_removed +|= disk_entries_before;
-            hc.clearDisk();
-            const after = scanNamespace(entry.allocator, io, base, ns_id);
-            disk_freed = disk_before_bytes -| after.bytes;
+        if (clear_disk) {
+            if (hc.disk) |*d| {
+                const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
+                const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
+                const ns_id = namespaceOfRoot(d.root, d.private_root);
+                entries_removed +|= disk_entries_before;
+                hc.clearDisk();
+                const after = scanNamespace(entry.allocator, io, base, ns_id);
+                disk_freed = disk_before_bytes -| after.bytes;
+            }
         }
-        const ram_before = hc.residentBytes();
-        const ram_entries_before = hc.entryCount();
-        hc.clearRamEntries("admin clear");
-        ram_freed +|= ram_before -| hc.residentBytes();
-        entries_removed +|= @intCast(ram_entries_before -| hc.entryCount());
-        entry.hot_gauge.publish(entry.allocator, io, hc);
-        if (comptime !@import("build_options").host_tier) @import("tensor.zig").engine.trim();
+        if (clear_ram) {
+            const ram_before = hc.residentBytes();
+            const ram_entries_before = hc.entryCount();
+            hc.clearRamEntries("admin clear");
+            ram_freed +|= ram_before -| hc.residentBytes();
+            entries_removed +|= @intCast(ram_entries_before -| hc.entryCount());
+        }
+        const seated: u64 = if (hc.seats_ram_enabled) arch_sched_parked.parkedBesideLive(entry) else 0;
+        entry.hot_gauge.publishWithExtra(entry.allocator, io, hc, seated);
+        if (clear_ram) {
+            if (comptime !@import("build_options").host_tier) @import("tensor.zig").engine.trim();
+        }
     } else if (ram_freed > 0) {
         if (comptime !@import("build_options").host_tier) @import("tensor.zig").engine.trim();
     }
-    if (entry.vision_encoder) |ve| {
-        vision_freed = ve.emb_cache.clear();
-        if (vision_freed > 0) releaseHostMallocMagazines();
+    if (clear_ram) {
+        if (entry.vision_encoder) |ve| {
+            vision_freed = ve.emb_cache.clear();
+            if (vision_freed > 0) releaseHostMallocMagazines();
+        }
     }
     syncParked(entry);
     emitPrefixCompactSnapshot(entry);

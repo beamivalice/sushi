@@ -26,6 +26,7 @@ pub const deleteUnused = prefix_cache_ops.deleteUnused;
 pub const deleteNamespaces = prefix_cache_ops.deleteNamespaces;
 pub const deleteUnusedKvp = prefix_cache_ops.deleteUnusedKvp;
 pub const ClearOutcome = prefix_cache_ops.ClearOutcome;
+pub const ClearTier = prefix_cache_ops.ClearTier;
 pub const ClearRequest = prefix_cache_ops.ClearRequest;
 pub const runClear = prefix_cache_ops.runClear;
 
@@ -197,6 +198,23 @@ pub fn parseScope(name: []const u8) ?Scope {
     return std.meta.stringToEnum(Scope, name);
 }
 
+pub fn parseTier(name: []const u8) ?ClearTier {
+    return std.meta.stringToEnum(ClearTier, name);
+}
+
+/// Parses optional `"tier"` from a clear request JSON object: absent defaults to `.all`;
+/// non-string or unknown values return `null` (caller responds HTTP 400).
+pub fn clearTierOf(obj: std.json.ObjectMap) ?ClearTier {
+    const val = obj.get("tier") orelse return .all;
+    if (val != .string) return null;
+    return parseTier(val.string);
+}
+
+/// SSD-only scopes (`namespace`, `stale`, `kvp`) never touch RAM and reject `tier: "ram"`.
+pub fn tierAllowedForScope(scope: Scope, tier: ClearTier) bool {
+    return !(tier == .ram and (scope == .namespace or scope == .stale or scope == .kvp));
+}
+
 pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
     const sch = server_state.shared().global_scheduler orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
@@ -216,6 +234,14 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "scope must be \"model\", \"namespace\", \"stale\", \"all\" or \"kvp\"", 400);
         return;
     };
+    const tier = clearTierOf(obj) orelse {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "tier must be \"ram\", \"ssd\" or \"all\"", 400);
+        return;
+    };
+    if (!tierAllowedForScope(scope, tier)) {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "tier \"ram\" is only valid for scope \"model\" or \"all\"", 400);
+        return;
+    }
     const root = cacheRoot(allocator) catch {
         try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "No cache directory", 500);
         return;
@@ -259,7 +285,7 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
             try http_conn.sendErrorResponse(allocator, stream, if (no_default) "503 Service Unavailable" else "404 Not Found", if (no_default) "no_model" else "model_not_found", if (no_default) http.no_model_message else "Unknown model id", if (no_default) 503 else 404);
             return;
         };
-        const r = sch.prefixAdmin(.{ .entry = entry }) catch {
+        const r = sch.prefixAdmin(.{ .entry = entry, .tier = tier }) catch {
             try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
             return;
         };
@@ -290,7 +316,7 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
                 try busy.append(allocator, l.id);
                 continue;
             }
-            const r = sch.prefixAdmin(.{ .entry = l.entry }) catch break;
+            const r = sch.prefixAdmin(.{ .entry = l.entry, .tier = tier }) catch break;
             switch (r.outcome) {
                 .cleared => {
                     model_freed +|= r.freed_bytes;
@@ -333,7 +359,7 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
         for (loaded, 0..) |l, i| keep[i] = l.snap.namespace;
         stale = deleteUnusedKvp(allocator, stream.io, root, keep);
     }
-    if (scope == .stale or scope == .all) {
+    if (scope == .stale or (scope == .all and tier != .ram)) {
         const loaded = try loadedTiers(allocator, sch.registry);
         defer allocator.free(loaded);
         var keep = try allocator.alloc(u64, loaded.len);
@@ -345,8 +371,8 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     const w = &out.writer;
-    try w.print("{{\"scope\":\"{s}\",\"freed_bytes\":{d},\"model_freed_bytes\":{d},\"ram_freed_bytes\":{d},\"vision_freed_bytes\":{d},\"model_entries_removed\":{d},\"stale_freed_bytes\":{d},\"stale_namespaces_removed\":{d},\"skipped_live_namespaces\":{d},\"refused_symlinks\":{d},\"busy_models\":[", .{
-        @tagName(scope), model_freed +| stale.bytes, model_freed, model_ram_freed, model_vision_freed, model_entries, stale.bytes, stale.namespaces, stale.skipped_live, stale.refused_links,
+    try w.print("{{\"scope\":\"{s}\",\"tier\":\"{s}\",\"freed_bytes\":{d},\"model_freed_bytes\":{d},\"ram_freed_bytes\":{d},\"vision_freed_bytes\":{d},\"model_entries_removed\":{d},\"stale_freed_bytes\":{d},\"stale_namespaces_removed\":{d},\"skipped_live_namespaces\":{d},\"refused_symlinks\":{d},\"busy_models\":[", .{
+        @tagName(scope), @tagName(tier), model_freed +| stale.bytes, model_freed, model_ram_freed, model_vision_freed, model_entries, stale.bytes, stale.namespaces, stale.skipped_live, stale.refused_links,
     });
     for (busy.items, 0..) |id, i| {
         const esc = try http.jsonEscape(allocator, id);
@@ -354,8 +380,8 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
         try w.print("{s}{s}", .{ if (i == 0) "" else ",", esc });
     }
     try w.writeAll("]}");
-    log.info("[prefix-cache-admin] clear scope={s}: freed {d} MB (ram {d} MB, vision {d} MB)\n", .{
-        @tagName(scope), (model_freed +| stale.bytes) >> 20, model_ram_freed >> 20, model_vision_freed >> 20,
+    log.info("[prefix-cache-admin] clear scope={s} tier={s}: freed {d} MB (ram {d} MB, vision {d} MB)\n", .{
+        @tagName(scope), @tagName(tier), (model_freed +| stale.bytes) >> 20, model_ram_freed >> 20, model_vision_freed >> 20,
     });
     try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
 }
@@ -1265,4 +1291,186 @@ test "prefix_cache_admin (M-03): clear empties disk+RAM, RAM-only, and VisionEmb
         try testing.expectEqual(@as(usize, 0), ve.emb_cache.count());
         try testing.expectEqual(@as(u64, 0), l.of(.parked_host));
     }
+}
+
+test "prefix_cache_admin: ClearTier parsing rejects non-string/invalid values and SSD-only scopes reject ram" {
+    const a = testing.allocator;
+    const Case = struct { json: []const u8, want: ?ClearTier };
+    for ([_]Case{
+        .{ .json = "{\"scope\":\"all\"}", .want = .all },
+        .{ .json = "{\"scope\":\"all\",\"tier\":\"all\"}", .want = .all },
+        .{ .json = "{\"scope\":\"all\",\"tier\":\"ram\"}", .want = .ram },
+        .{ .json = "{\"scope\":\"all\",\"tier\":\"ssd\"}", .want = .ssd },
+        .{ .json = "{\"scope\":\"all\",\"tier\":123}", .want = null },
+        .{ .json = "{\"scope\":\"all\",\"tier\":null}", .want = null },
+        .{ .json = "{\"scope\":\"all\",\"tier\":true}", .want = null },
+        .{ .json = "{\"scope\":\"all\",\"tier\":\"\"}", .want = null },
+        .{ .json = "{\"scope\":\"all\",\"tier\":\"memory\"}", .want = null },
+    }) |c| {
+        const p = try std.json.parseFromSlice(std.json.Value, a, c.json, .{});
+        defer p.deinit();
+        try testing.expectEqual(c.want, clearTierOf(p.value.object));
+    }
+
+    try testing.expect(tierAllowedForScope(.model, .ram));
+    try testing.expect(tierAllowedForScope(.model, .ssd));
+    try testing.expect(tierAllowedForScope(.model, .all));
+    try testing.expect(tierAllowedForScope(.all, .ram));
+    try testing.expect(tierAllowedForScope(.all, .ssd));
+    try testing.expect(tierAllowedForScope(.all, .all));
+    try testing.expect(!tierAllowedForScope(.namespace, .ram));
+    try testing.expect(tierAllowedForScope(.namespace, .ssd));
+    try testing.expect(tierAllowedForScope(.namespace, .all));
+    try testing.expect(!tierAllowedForScope(.stale, .ram));
+    try testing.expect(tierAllowedForScope(.stale, .ssd));
+    try testing.expect(tierAllowedForScope(.stale, .all));
+    try testing.expect(!tierAllowedForScope(.kvp, .ram));
+    try testing.expect(tierAllowedForScope(.kvp, .ssd));
+    try testing.expect(tierAllowedForScope(.kvp, .all));
+}
+
+test "prefix_cache_admin: runClear tier .ram and .ssd clear only their targeted tier" {
+    const io = testing.io;
+    const a = testing.allocator;
+    const kv_disk_cache = @import("kv_disk_client.zig");
+    const ledger = @import("billing/ledger.zig");
+    const static_bill = @import("billing/static_bill.zig");
+    const media_types = @import("media_types.zig");
+    const vision_emb_cache = @import("vision_emb_cache.zig");
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &pbuf);
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 4, 0, null);
+    defer reg.deinit();
+
+    const addRamEntry = struct {
+        fn run(alloc: std.mem.Allocator, hc: *prefix_cache_mod.HotPrefixCache, id: u64, bytes: u64) !void {
+            const toks = try alloc.dupe(u32, &.{ 10, 20, 30 });
+            try hc.entries.append(alloc, .{
+                .id = id,
+                .tokens = toks,
+                .has_tools = false,
+                .quant_config = .dense,
+                .kv_bytes = bytes,
+                .last_used = id,
+                .snapshot = .{ .entries = &.{}, .step = 0, .allocator = alloc, .config = .dense },
+            });
+            hc.current_kv_bytes += bytes;
+        }
+    }.run;
+
+    const entry = try reg.registerStub("m-tiered", "m-tiered", 1);
+    entry.state = .ready;
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    l.setBudget(1 << 30);
+    var cfg: @import("model.zig").ModelConfig = .{};
+    cfg.static_ledger = &l;
+    entry.config = &cfg;
+
+    var ve = media_types.VisionEncoder{
+        .allocator = a,
+        .s = .{ .ctx = null },
+        .emb_cache = vision_emb_cache.VisionEmbCache.init(a, 1 << 20),
+    };
+    defer ve.emb_cache.deinit();
+    entry.vision_encoder = &ve;
+
+    entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 1 << 20);
+    entry.prefix_cache.?.disk = try kv_disk_cache.DiskTier.init(a, io, base, "00000000000000d2", 1 << 30, 128);
+    defer {
+        entry.hot_gauge.reset(a);
+        if (entry.prefix_cache) |*hc| hc.deinit();
+        entry.prefix_cache = null;
+        entry.vision_encoder = null;
+        entry.config = null;
+        entry.state = .unloaded;
+    }
+
+    const hc = &entry.prefix_cache.?;
+    const d = &hc.disk.?;
+    try put(&tmp, io, "00000000000000d2/kvp/e9.kvp", filler(4096));
+    try d.entries.append(a, .{
+        .id = 9,
+        .tokens = &.{},
+        .kv_len = 0,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 4096,
+        .kvp_bytes = 4096,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+    });
+    d.kvp_live_bytes = 4096;
+    try addRamEntry(a, hc, 51, 4096);
+    entry.hot_gauge.publish(a, io, hc);
+    const img_bytes = try a.alloc(u8, 2048);
+    @memset(img_bytes, 0xbb);
+    ve.emb_cache.putOwned(vision_emb_cache.keyEncoded(2, 2, "tiered-img"), 2, 2, 1, img_bytes);
+    static_bill.syncParked(entry);
+
+    // 1. tier == .ram clears RAM + VisionEmbCache while leaving SSD entries and pinned kvp intact.
+    hc.last_restored_entry_id = 51;
+    hc.last_restored_disk_id = 9;
+    hc.last_restored_held = true;
+    try d.pinKvpEntry(9);
+    var ram_req: ClearRequest = .{ .entry = entry, .action = .clear, .tier = .ram };
+    runClear(io, &ram_req);
+    try testing.expectEqual(ClearOutcome.cleared, ram_req.outcome);
+    try testing.expectEqual(@as(u64, 0), ram_req.freed_bytes);
+    try testing.expectEqual(@as(u64, 4096), ram_req.ram_freed_bytes);
+    try testing.expectEqual(@as(u64, 2048), ram_req.vision_freed_bytes);
+    try testing.expectEqual(@as(u32, 1), ram_req.entries_removed);
+    try testing.expectEqual(@as(usize, 0), hc.entryCount());
+    try testing.expectEqual(@as(u64, 0), hc.last_restored_entry_id);
+    try testing.expectEqual(@as(?u64, 9), hc.last_restored_disk_id);
+    try testing.expect(hc.last_restored_held);
+    try testing.expectEqual(@as(u64, 0), entry.hot_gauge.resident.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), ve.emb_cache.total_bytes);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(u64, 0), l.of(.parked_host));
+    try testing.expectEqual(@as(usize, 1), d.entryCount());
+
+    // 2. tier == .ssd respects pinned kvp (.busy) and leaves newly added RAM/vision untouched on clear,
+    // while clearing last_restored_disk_id/held and resetting surviving RAM entries' disk_sync to .none.
+    try addRamEntry(a, hc, 52, 6144);
+    hc.entries.items[0].disk_sync = .{ .persisted = .{ .disk_id = 9 } };
+    hc.last_restored_entry_id = 52;
+    hc.last_restored_live = true;
+    entry.hot_gauge.publish(a, io, hc);
+    const img_bytes2 = try a.alloc(u8, 1024);
+    @memset(img_bytes2, 0xcc);
+    ve.emb_cache.putOwned(vision_emb_cache.keyEncoded(2, 2, "tiered-img-2"), 2, 2, 1, img_bytes2);
+    static_bill.syncParked(entry);
+
+    var ssd_busy: ClearRequest = .{ .entry = entry, .action = .clear, .tier = .ssd };
+    runClear(io, &ssd_busy);
+    try testing.expectEqual(ClearOutcome.busy, ssd_busy.outcome);
+    try testing.expectEqual(@as(usize, 1), d.entryCount());
+    d.unpinKvpEntry(9);
+
+    var ssd_req: ClearRequest = .{ .entry = entry, .action = .clear, .tier = .ssd };
+    runClear(io, &ssd_req);
+    try testing.expectEqual(ClearOutcome.cleared, ssd_req.outcome);
+    try testing.expect(ssd_req.freed_bytes >= 1024);
+    try testing.expectEqual(@as(u64, 0), ssd_req.ram_freed_bytes);
+    try testing.expectEqual(@as(u64, 0), ssd_req.vision_freed_bytes);
+    try testing.expectEqual(@as(u32, 1), ssd_req.entries_removed);
+    try testing.expectEqual(@as(usize, 0), d.entryCount());
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(@as(u64, 6144), hc.residentBytes());
+    try testing.expectEqual(@as(u64, 6144), entry.hot_gauge.resident.load(.monotonic));
+    try testing.expectEqual(@as(u64, 52), hc.last_restored_entry_id);
+    try testing.expect(hc.last_restored_live);
+    try testing.expectEqual(@as(?u64, null), hc.last_restored_disk_id);
+    try testing.expect(!hc.last_restored_held);
+    try testing.expect(hc.entries.items[0].disk_sync == .none);
+    try testing.expectEqual(@as(u64, 1024), ve.emb_cache.total_bytes);
+    try testing.expectEqual(@as(u64, 6144), l.of(.parked));
+    try testing.expectEqual(@as(u64, 1024), l.of(.parked_host));
 }
