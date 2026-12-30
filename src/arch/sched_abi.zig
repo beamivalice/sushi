@@ -141,6 +141,10 @@ pub const ParkedAsk = struct {
     kv: ?kv_quant_config.KVQuantConfig = null,
     protect_ids: []const u64 = &.{},
     ablated: bool = false,
+    /// False for admin cache clears (`POST /v1/prefix-cache/clear`): drop parked RAM state without
+    /// flushing its live points to SSD so `tier: "ram"` never mutates SSD and `tier: "all"` avoids
+    /// staging SSD writes right before `clearDisk`.
+    flush_to_disk: bool = true,
 };
 
 /// Minimal scheduler context passed to arch `publishLive` hooks without exposing `*Scheduler`.

@@ -1036,7 +1036,9 @@ pub fn releaseParked(entry: LoadedView, ask: sched.ParkedAsk) void {
     const m = dsv41_state.modelOf(xfm) orelse return;
     if (m.serves_rows) {
         const hc = entry.prefix_cache orelse return;
-        const freed = if (ask.ablated)
+        const freed = if (!ask.flush_to_disk)
+            dsv41_prefix.discardSeats(hc, m, ask.bytes)
+        else if (ask.ablated)
             dsv41_prefix.releaseSeatsForVariant(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits)
         else
             dsv41_prefix.releaseSeatsFor(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, null);
@@ -1045,7 +1047,12 @@ pub fn releaseParked(entry: LoadedView, ask: sched.ParkedAsk) void {
     }
     // Single-row load with an active request owning the sole state: never reset or release it as parked.
     if (group_sched.singleRowStateActive(entry, xfm)) return;
-    if (entry.prefix_cache) |hc| dsv41_prefix.releaseLive(hc, m, "admission");
+    if (entry.prefix_cache) |hc| {
+        if (ask.flush_to_disk)
+            dsv41_prefix.releaseLive(hc, m, "admission")
+        else
+            dsv41_prefix.discardLive(hc, m);
+    }
     dsv41_model.resetState(m);
     group_sched.syncAndTrim();
 }

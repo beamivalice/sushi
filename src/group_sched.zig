@@ -1289,11 +1289,20 @@ pub fn SeatedPrefix(comptime H: type) type {
             const m = H.modelOf(xfm) orelse return;
             if (m.serves_requests) {
                 const hc = entry.prefix_cache orelse return;
-                if (H.prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, ask.kv) > 0) syncAndTrim();
+                const freed = if (ask.flush_to_disk)
+                    H.prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, ask.kv)
+                else
+                    H.prefix.releaseSeatsWithFlush(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, ask.kv, false);
+                if (freed > 0) syncAndTrim();
                 return;
             }
             if (singleRowStateActive(entry, xfm)) return;
-            if (entry.prefix_cache) |hc| H.prefix.releaseLive(hc, m, "admission");
+            if (entry.prefix_cache) |hc| {
+                if (ask.flush_to_disk)
+                    H.prefix.releaseLive(hc, m, "admission")
+                else
+                    H.prefix.discardLive(hc, m);
+            }
             m.reset();
             syncAndTrim();
         }

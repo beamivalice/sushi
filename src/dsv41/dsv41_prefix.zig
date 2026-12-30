@@ -1353,6 +1353,11 @@ pub fn releaseLive(self: *pc.HotPrefixCache, m: *dsv41_model.Model, why: []const
     Ctrl.releaseLive(self, m, why);
 }
 
+/// Drops the live record without flushing to SSD (used by admin RAM/full clears).
+pub fn discardLive(self: *pc.HotPrefixCache, m: *dsv41_model.Model) void {
+    Ctrl.discardLive(self, m);
+}
+
 /// `flushLiveDsv41` for a resident model, if it is a DeepSeek one: its one record, or every parked seat's. Inference
 /// thread.
 pub fn flushResident(entry: @import("../arch/sched_types.zig").LoadedView, why: []const u8) void {
@@ -1429,6 +1434,19 @@ pub fn releaseSeatsForVariant(
         release_ablated_only = prev_only;
     }
     return Ctrl.releaseSeats(self, m, want, prompt, has_tools, media_limits, null);
+}
+
+/// Drops parked seats up to `want` bytes without flushing their live records onto SSD (admin RAM/full clears).
+pub fn discardSeats(self: *pc.HotPrefixCache, m: *dsv41_model.Model, want: u64) u64 {
+    const prev = m.lookup_ablation;
+    const prev_only = release_ablated_only;
+    m.lookup_ablation = null;
+    release_ablated_only = false;
+    defer {
+        m.lookup_ablation = prev;
+        release_ablated_only = prev_only;
+    }
+    return Ctrl.releaseSeatsWithFlush(self, m, want, &.{}, false, .{}, null, false);
 }
 
 /// What a parked seat holds: its state's buffers and its record's tokens. The record's points are the state's own slots.
