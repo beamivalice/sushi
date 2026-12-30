@@ -190,6 +190,7 @@ pub fn Rounds(comptime A: type) type {
             return null;
         }
 
+        const has_solo_verify = @hasDecl(A, "SoloVerify") and A.SoloVerify != void;
         const has_burst_arm: bool = @hasDecl(A, "burstArm") and (!@hasDecl(A, "has_burst_arm") or A.has_burst_arm);
 
         fn burstArmFor(xfm: *Trunk, sampling: sampler.SamplingParams) ?BurstArm {
@@ -331,7 +332,14 @@ pub fn Rounds(comptime A: type) type {
             if (cap == 0) return .{ .drafts = 0, .cap = 0 };
             const idx = try self.ensureLookupIndex(allocator);
             const bm = idx.matchBurst(t1, @intCast(cap), copy_floor) orelse return .{ .drafts = 0, .cap = cap };
-            const n = self.drafter_burst.propose(bm, cap, copy_floor, ba.resident, copy_narrow);
+            const proposed = self.drafter_burst.propose(bm, cap, copy_floor, ba.resident, copy_narrow);
+            const n = if (comptime has_solo_verify)
+                if (ba.resident and self.spec_cost_solo and !self.epoch_moved and !mlx.engine.isSuspended())
+                    A.SoloVerify.burst(bm, proposed, idx.cursor_idle, idx.cursor_proven)
+                else
+                    proposed
+            else
+                proposed;
             if (n == 0) return .{ .drafts = 0, .cap = cap };
             @memcpy(drafts[0..n], bm.match.draft[0..n]);
             idx.lockBurst(bm);
@@ -414,6 +422,18 @@ pub fn Rounds(comptime A: type) type {
         /// Whether non-exact layouts (`fixed_rows != null`) may still gate speculation off via the cost gate
         /// (running plain 1-row steps when fixed-width rounds lose to plain).
         const gate_non_exact: bool = if (@hasDecl(A, "gate_non_exact")) A.gate_non_exact else false;
+
+        fn deferSoloProbe(self: *Generator, adaptive: bool) bool {
+            if (comptime !has_solo_verify) return false;
+            if (!adaptive or !self.spec_cost_solo or self.epoch_moved or mlx.engine.isSuspended()) return false;
+            const p = &self.drafter_policy;
+            if (p.gate.window < p.gate.cfg.window_rounds or p.gate.serial_ms != null) return false;
+            const arm = burstArmFor(self.xfm, self.sampling) orelse return false;
+            if (!arm.resident or !A.SoloVerify.deferProbe(p)) return false;
+            // As in SoloPolicy.next, advance the price estimate once per neural round.
+            p.cost.tick();
+            return true;
+        }
 
         fn plainAfter(self: *const Generator, fixed_rows: ?usize, steps: u32) bool {
             if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx) return true;
@@ -603,7 +623,7 @@ pub fn Rounds(comptime A: type) type {
             const policy_rows: ?usize = if (copied > 0) copied + 1 else if (lookup_mode or (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx)) 1 else switch (diag) {
                 .off, .log => if (policy.range.max_rows <= 1 or (rem_budget != null and rem_budget.? <= 1))
                     1
-                else if (gated and policy.next() == .plain)
+                else if (gated and !deferSoloProbe(self, adaptive) and policy.next() == .plain)
                     1
                 else
                     fixed_rows,
@@ -637,6 +657,18 @@ pub fn Rounds(comptime A: type) type {
                 block = if (comptime @hasDecl(A, "draftMeasured")) blk: {
                     const stage_block = A.stageBlock(xfm);
                     var lim = policy.draftCap(diag, forced, stage_block, rem_budget);
+                    // Offer all first-block candidates to the width picker. The picker
+                    // can still discard any suffix, and fixed-width requests never enter.
+                    if (comptime has_solo_verify) {
+                        if (adaptive and forced == null and self.drafter_stats.rounds == 0 and
+                            self.spec_cost_solo and !self.epoch_moved and !mlx.engine.isSuspended())
+                        {
+                            if (burstArmFor(self.xfm, self.sampling)) |ba| {
+                                if (ba.resident and A.SoloVerify.startFull(policy, stage_block, rem_budget, think_room))
+                                    lim = stage_block;
+                            }
+                        }
+                    }
                     if (diag == .off or diag == .log) if (forced) |f| {
                         const f_drafts: u32 = @intCast(f -| 1);
                         if (f_drafts < stage_block) lim = if (lim) |l| @min(l, f_drafts) else f_drafts;
@@ -735,6 +767,10 @@ pub fn Rounds(comptime A: type) type {
                 }
             }
             const logits = blk_lg: {
+                const sampled_scope = if (comptime @hasDecl(A, "pushSampledVerify")) A.pushSampledVerify(xfm, self.sampling) else null;
+                defer if (comptime @hasDecl(A, "pushSampledVerify")) {
+                    if (sampled_scope) |scope| scope.end();
+                };
                 defer if (comptime @hasDecl(A, "endVerifyMask")) {
                     if (verify_mask_active) A.endVerifyMask(xfm);
                 };
