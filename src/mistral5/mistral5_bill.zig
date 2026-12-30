@@ -258,7 +258,8 @@ pub fn ledgerTermsForWithMtp(c: *const Config, kv_bits: u64, _: u64, copy_cap: u
 }
 
 /// Transient GPU activation scratch for one prefill chunk of `chunk` rows
-/// (wide residual streams + embeddings + worst single-block peak across GDP, MoE, dense FFN, and DSA).
+/// (wide residual streams + embeddings + block peak: alternating GDP + MoE sum under Cooler's
+/// 1.5x pool-retention factor when both exist, else worst single-block peak with 1.25x headroom).
 pub fn prefillScratchBytes(c: *const Config, chunk: u64) u64 {
     return prefillScratchBytesFor(c, chunk, false);
 }
@@ -353,9 +354,12 @@ pub fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u6
         @as(u64, c.moe.num_shared_experts) *| c.moe.expert_hidden_dim *| 4);
     const dense_peak = chunk *| c.hidden_dim *| 6;
     const dsa_peak = chunk *| (@as(u64, c.n_heads) *| c.head_dim *| 6 +| (@as(u64, c.dsa.topk) +| chunk) *| 4);
-    const block_peak = @max(@max(gdp_peak, moe_peak), @max(dense_peak, dsa_peak));
+    const alternating = c.num_gdp_blocks > 0 and c.num_moe_blocks > 0 and c.moe.num_experts > 0;
+    const alt_peak = if (alternating) gdp_peak +| moe_peak else @max(gdp_peak, moe_peak);
+    const block_peak = @max(alt_peak, @max(dense_peak, dsa_peak));
     const raw = streams +| emb +| block_peak;
-    return raw +| raw / 4;
+    // Cooler's size-class pool holds GDP and MoE temporaries across alternating layers (~1.5x sum).
+    return if (alternating) raw +| raw / 2 else raw +| raw / 4;
 }
 
 // Each slot pays for its own share of the joined activations, even on a short cache hit.
@@ -639,8 +643,8 @@ test "mistral5 non-NAX MXFP4 bills FP32 routed hidden for raw and lossless packs
         defer nax.end();
         nax_8192 = prefillScratchBytes(&raw_nano, 8192);
         pair1_nax = prefillScratchBytes(&pair1_nano, 8192);
-        // On NAX at 8192 rows, INT8 routed hidden keeps MoE below GDP (2040 MiB).
-        try t.expectEqual(@as(u64, 2040) * mb, nax_8192);
+        // On NAX at 8192 rows, alternating GDP + MoE pool retention bills 3540 MiB.
+        try t.expectEqual(@as(u64, 3540) * mb, nax_8192);
         try t.expectEqual(nax_8192, prefillScratchBytes(&lossless_nano, 8192));
         try t.expect(pair1_nax > nax_8192);
         try t.expect(prefillScratchBytes(&pair1_nano, 64) > prefillScratchBytes(&raw_nano, 64));
@@ -656,13 +660,13 @@ test "mistral5 non-NAX MXFP4 bills FP32 routed hidden for raw and lossless packs
         defer no_nax.end();
         const non_nax_raw = prefillScratchBytes(&raw_nano, 8192);
         const non_nax_lossless = prefillScratchBytes(&lossless_nano, 8192);
-        // Non-NAX MXFP4 materializes FP32 routed hidden (4*h) alongside FP32 output (4*l) -> 2600 MiB scratch.
-        try t.expectEqual(@as(u64, 2600) * mb, non_nax_raw);
+        // Non-NAX MXFP4 materializes FP32 routed hidden (4*h) alongside FP32 output (4*l) -> 4920 MiB pool-billed scratch.
+        try t.expectEqual(@as(u64, 4920) * mb, non_nax_raw);
         try t.expectEqual(non_nax_raw, non_nax_lossless);
         try t.expect(non_nax_raw > nax_8192);
         // NAX staging overlaps FP32 up with INT8 hidden and one scale per 128 values.
         const extra = (4096 + 32 * 4 - 768 * 4) * 10 * 8192;
-        try t.expectEqual(prefillScratchBytes(&pair1_nano, 8192) + extra * 5 / 4, pair1_nax);
+        try t.expectEqual(prefillScratchBytes(&pair1_nano, 8192) + extra * 3 / 2, pair1_nax);
         try t.expect(prefillScratchBytes(&pair1_nano, 64) > prefillScratchBytes(&raw_nano, 64));
 
         // Issue #1199: 8193-token warm + 96 reply at 8192-row chunks must cover the 2551 MB (--no-mtp raw)
@@ -690,8 +694,8 @@ test "mistral5 non-NAX MXFP4 bills FP32 routed hidden for raw and lossless packs
         try t.expect(bill_stream_lossless > bill_lossless);
         try t.expect(bill_stream_raw - bill_no_mtp > bill_stream_lossless - bill_lossless);
 
-        // Flash-422B non-NAX also bills FP32 routed hidden (4670 MiB scratch at 8192 rows).
-        try t.expectEqual(@as(u64, 4670) * mb, prefillScratchBytes(&raw_flash, 8192));
+        // Flash-422B non-NAX bills alternating GDP + MoE pool peak (8604 MiB scratch at 8192 rows).
+        try t.expectEqual(@as(u64, 8604) * mb, prefillScratchBytes(&raw_flash, 8192));
     }
 }
 
@@ -735,10 +739,10 @@ test "mistral5 Flash non-NAX bills FP32 routed hidden for lossless, PAIR1, and m
         defer no_nax.end();
         const raw_8192 = prefillScratchBytes(&raw_flash, 8192);
         const lossless_8192 = prefillScratchBytes(&lossless_flash, 8192);
-        try t.expectEqual(@as(u64, 4670) * mb, raw_8192);
+        try t.expectEqual(@as(u64, 8604) * mb, raw_8192);
         try t.expectEqual(raw_8192, lossless_8192);
         const extra = (7168 + 56 * 4 - 1536 * 4) * 10 * 8192;
-        try t.expectEqual(prefillScratchBytes(&pair1_flash, 8192) + extra * 5 / 4, pair1_nax_8192);
+        try t.expectEqual(prefillScratchBytes(&pair1_flash, 8192) + extra * 3 / 2, pair1_nax_8192);
         try t.expect(prefillScratchBytes(&pair1_flash, 64) > prefillScratchBytes(&raw_flash, 64));
 
         var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .expert_resident = true };
@@ -757,7 +761,7 @@ test "mistral5 Flash non-NAX bills FP32 routed hidden for lossless, PAIR1, and m
     }
 }
 
-test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom through 4096 and fits 1024 under quarter-share cap" {
+test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom through 2048 and fits 512 under quarter-share cap" {
     const t = std.testing;
     const dev = @import("sushi_device");
     const mb: u64 = 1 << 20;
@@ -772,19 +776,18 @@ test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom throug
     const no_nax = dev.forceMatrix(false);
     defer no_nax.end();
 
-    // Routed peak scales linearly across all prefill rungs after #1265 removed the +192 MiB dense add-on.
-    try t.expectEqual(@as(u64, 512 * 332_800), prefillScratchBytes(&raw_nano, 512));
-    try t.expectEqual(@as(u64, 325 * mb), prefillScratchBytes(&raw_nano, 1024));
-    try t.expectEqual(@as(u64, 650 * mb), prefillScratchBytes(&raw_nano, 2048));
-    try t.expectEqual(@as(u64, 1300 * mb), prefillScratchBytes(&raw_nano, 4096));
+    // Pool-billed alternating GDP + MoE scratch scales linearly across prefill rungs.
+    try t.expectEqual(@as(u64, 322_437_120), prefillScratchBytes(&raw_nano, 512));
+    try t.expectEqual(@as(u64, 615 * mb), prefillScratchBytes(&raw_nano, 1024));
+    try t.expectEqual(@as(u64, 1230 * mb), prefillScratchBytes(&raw_nano, 2048));
+    try t.expectEqual(@as(u64, 2460 * mb), prefillScratchBytes(&raw_nano, 4096));
 
-    // Under bills_policy.prefillChunkCap (headroom / 4 when hot_cache_ask == 0), 1024 fits for both MXFP4 and PAIR1.
+    // Under a quarter-share bar (warm_headroom / 4), 512 fits; full warm_headroom covers up to 2048 (prefillChunkCap halves warm_headroom -> warmChunkAdmitted selects 1024).
     const share_cap = warm_headroom / 4;
-    try t.expect(prefillScratchBytes(&raw_nano, 1024) <= share_cap);
-    try t.expect(prefillScratchBytes(&pair1_nano, 1024) <= share_cap);
-    // Warm admission (no /4 share cap) admits up to 4096 rows inside 2229 MiB headroom.
-    try t.expect(prefillScratchBytes(&raw_nano, 4096) <= warm_headroom);
-    try t.expect(prefillScratchBytes(&pair1_nano, 4096) <= warm_headroom);
+    try t.expect(prefillScratchBytes(&raw_nano, 512) <= share_cap);
+    try t.expect(prefillScratchBytes(&pair1_nano, 512) <= share_cap);
+    try t.expect(prefillScratchBytes(&raw_nano, 2048) <= warm_headroom);
+    try t.expect(prefillScratchBytes(&pair1_nano, 2048) <= warm_headroom);
 }
 
 test "mistral5 a chunk that no longer fits the live headroom steps down to one that does" {
@@ -798,10 +801,12 @@ test "mistral5 a chunk that no longer fits the live headroom steps down to one t
     Config.set(&mc, c);
     try t.expect(plan.adaptivePrefillChunkEnabled(&mc));
     const pos = 163_840;
-    const full = policy.adaptiveChunkCost(&mc, 8, 8192, pos, .{}, null);
+    const reserve = policy.prefillTransientReserve(&mc, 8, 8192);
+    const full = @max(policy.adaptiveChunkCost(&mc, 8, 8192, pos, .{}, null), @max(2 * reserve, reserve + (512 << 20)));
     for ([_]struct { headroom: u64, want: u32 }{
         .{ .headroom = full, .want = 8192 },
         .{ .headroom = full - 1, .want = 4096 },
+        .{ .headroom = 9759 * (1 << 20), .want = 4096 },
     }) |r| {
         var st: @import("../mtp_plan.zig").AdaptiveWidthState = .{ .width_min = 8192, .width_max = 8192 };
         const w = plan.adaptivePrefillWidth(&mc, 8, pos, r.headroom, 8192, 8192, &st);
@@ -868,7 +873,7 @@ test "mistral5 requestBill includes checkpointReserve when prefix cache is activ
     try t.expectEqual(without_cache + cp, with_cache);
 }
 
-test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down under tight KV or RAM" {
+test "mistral5 prefillChunkCap selects 1024 on 32 GB @ 100K while stepping down under tight KV or RAM" {
     const t = std.testing;
     const dev = @import("sushi_device");
     const bills_policy = @import("../billing/policy.zig");
@@ -894,15 +899,15 @@ test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down 
     const kv_200k_mtp: u64 = 200_000 * (kvBytesPerToken(&c) + drafterBytesPerToken(&c));
     const kv_50k_mtp: u64 = 50_000 * (kvBytesPerToken(&c) + drafterBytesPerToken(&c));
 
-    // 32 GB M1 Max (2160 MiB headroom) @ 100K ctx: unlocks 2048, rejects 4096.
-    try t.expectEqual(@as(u32, 2048), bills_ledger.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_100k_mtp, 0));
-    // 32 GB M1 Max (2160 MiB headroom) @ 200K ctx: steps down safely to 1024.
-    try t.expectEqual(@as(u32, 1024), bills_ledger.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_200k_mtp, 0));
-    // 24 GB tight (1024 MiB headroom) @ 50K ctx: steps down safely to 512; @ 0 KV stays at 1024.
+    // 32 GB M1 Max (2160 MiB headroom) @ 100K ctx: steps safely to 1024 (respecting pool retention).
+    try t.expectEqual(@as(u32, 1024), bills_ledger.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_100k_mtp, 0));
+    // 32 GB M1 Max (2160 MiB headroom) @ 200K ctx: steps down safely to 512.
+    try t.expectEqual(@as(u32, 512), bills_ledger.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_200k_mtp, 0));
+    // 24 GB tight (1024 MiB headroom) @ 50K ctx or @ 0 KV: stays at 512.
     try t.expectEqual(@as(u32, 512), bills_ledger.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, kv_50k_mtp, 0));
-    try t.expectEqual(@as(u32, 1024), bills_ledger.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, 0, 0));
-    // 36 GB (4096 MiB headroom) @ 100K ctx: admits 4096.
-    try t.expectEqual(@as(u32, 4096), bills_ledger.resolvePrefillChunk(&mc, 8, active + 4096 * mb, active, kv_100k_mtp, 0));
+    try t.expectEqual(@as(u32, 512), bills_ledger.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, 0, 0));
+    // 36 GB (4096 MiB headroom) @ 100K ctx: admits 2048.
+    try t.expectEqual(@as(u32, 2048), bills_ledger.resolvePrefillChunk(&mc, 8, active + 4096 * mb, active, kv_100k_mtp, 0));
     // 128 GB roomy (40960 MiB headroom) @ 100K ctx: keeps 8192.
     try t.expectEqual(@as(u32, 8192), bills_ledger.resolvePrefillChunk(&mc, 8, active + 40960 * mb, active, kv_100k_mtp, 0));
     // Verify prefillChunkCap leaves >= 512 MiB safety floor after KV + scratch on 32 GB @ 100K.
@@ -912,10 +917,77 @@ test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down 
     // never attempts an 8192-row warm chunk that overshoots wired memory.
     mc.stream_mtp_head = false;
     const warm_nomtp_32 = bills_policy.warmChunkAdmitted(&mc, 8, 8192, 3150 * mb);
-    try t.expect(warm_nomtp_32 >= 2048 and warm_nomtp_32 <= 4096);
+    try t.expect(warm_nomtp_32 >= 1024 and warm_nomtp_32 <= 2048);
     mc.stream_mtp_head = true;
-    try t.expectEqual(@as(u32, 2048), bills_policy.warmChunkAdmitted(&mc, 8, 8192, 2160 * mb));
+    try t.expectEqual(@as(u32, 1024), bills_policy.warmChunkAdmitted(&mc, 8, 8192, 2160 * mb));
     try t.expectEqual(@as(u32, 8192), bills_policy.warmChunkAdmitted(&mc, 8, 8192, 40960 * mb));
+}
+
+test "mistral5 Flash-422B PAIR1 bills alternating pool peak and rejects 8192 on tight 128 GB resident headroom" {
+    const t = std.testing;
+    const dev = @import("sushi_device");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
+    const mb: u64 = 1 << 20;
+
+    var c = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer c.deinit(t.allocator);
+    c.pack = .{ .expert_format = .pair1 };
+    var mc: ModelConfig = .{
+        .model_type = "mistral5",
+        .expert_streaming = true,
+        .expert_resident = true,
+        .stream_mtp_head = true,
+    };
+    Config.set(&mc, c);
+
+    const nax = dev.forceMatrix(true);
+    defer nax.end();
+
+    // Must cover observed Cooler cache_bytes (2.13 / 4.23 / 8.19 GB at 2048 / 4096 / 8192).
+    try t.expect(prefillScratchBytes(&c, 2048) >= 2_130_000_000);
+    try t.expect(prefillScratchBytes(&c, 4096) >= 4_230_000_000);
+    try t.expect(prefillScratchBytes(&c, 8192) >= 8_190_000_000);
+
+    const active: u64 = 112_734 * mb;
+    // Tight 128 GB resident (~9.5 GiB headroom): rejects 8192 and selects 4096; at 8 GiB selects 2048.
+    try t.expectEqual(@as(u32, 4096), bills_ledger.resolvePrefillChunk(&mc, 8, active + 9759 * mb, active, 638 * mb, 0));
+    try t.expectEqual(@as(u32, 2048), bills_ledger.resolvePrefillChunk(&mc, 8, active + 8192 * mb, active, 638 * mb, 0));
+
+    // Per-request and adaptive chunk selection must also enforce prefillChunkCap (P1 #1).
+    try t.expectEqual(@as(u32, 4096), bills_ledger.requestPrefillPick(&mc, 9244, 256, 8, 9759 * mb, false, .{ .mtp_on = true }));
+    try t.expectEqual(@as(u32, 4096), bills_ledger.requestPrefillPick(&mc, 17538, 256, 8, 9759 * mb, false, .{ .mtp_on = true }));
+    try t.expectEqual(@as(u32, 2048), bills_ledger.requestPrefillPick(&mc, 9244, 256, 8, 8192 * mb, false, .{ .mtp_on = true }));
+
+    var st_down: @import("../mtp_plan.zig").AdaptiveWidthState = .{ .width_min = 8192, .width_max = 8192 };
+    try t.expectEqual(@as(u32, 4096), bills_ledger.adaptivePrefillWidth(&mc, 8, 0, 9759 * mb, 8192, 8192, &st_down));
+    var st_hold: @import("../mtp_plan.zig").AdaptiveWidthState = .{ .width_min = 4096, .width_max = 8192 };
+    for (0..3) |_| {
+        try t.expectEqual(@as(u32, 4096), bills_ledger.adaptivePrefillWidth(&mc, 8, 0, 9759 * mb, 4096, 8192, &st_hold));
+    }
+    // Widen cap race (P1 #1) and absorbed tail rows (P2 #3 in ledger_plan):
+    try t.expect(bills_ledger.adaptiveScratchOverCap(&mc, 8, 8192, 0, 16_600 * mb, null));
+    try t.expect(!bills_ledger.adaptiveScratchOverCap(&mc, 8, 8192, 0, 17_600 * mb, null));
+    const tail_hr = 2 * prefillScratchBytes(&c, 4096);
+    try t.expect(!bills_ledger.adaptiveScratchOverCap(&mc, 8, 4096, 0, tail_hr, null));
+    try t.expect(bills_ledger.adaptiveScratchOverCap(&mc, 8, 4096, 0, tail_hr, 4352));
+
+    // Warm floor rung must remain admissible whenever warmNeedBytes / warmFloorChunkBytes fits (P1 #2).
+    const bills_policy = @import("../billing/policy.zig");
+    for ([_]bool{ true, false }) |mtp_on| {
+        mc.stream_mtp_head = mtp_on;
+        const warm_need = bills_ledger.warmNeedBytes(&mc);
+        try t.expectEqual(@as(u32, 512), bills_policy.warmChunkAdmitted(&mc, 8, 8192, warm_need));
+        try t.expectEqual(@as(u32, 0), bills_policy.warmChunkAdmitted(&mc, 8, 8192, bills_policy.warmFloorChunkBytes(&mc) - 1));
+    }
+    mc.stream_mtp_head = true;
+
+    // Dense-only hybrid (num_moe_blocks == 0 despite non-zero num_experts) must not trigger alternating 1.5x sum (P2 #3).
+    var dense_hybrid = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer dense_hybrid.deinit(t.allocator);
+    dense_hybrid.pack = .{ .expert_format = .pair1 };
+    dense_hybrid.num_moe_blocks = 0;
+    try t.expect(dense_hybrid.moe.num_experts > 0);
+    try t.expect(prefillScratchBytes(&dense_hybrid, 8192) < prefillScratchBytes(&c, 8192));
 }
 
 test "mistral5 PAIR1 split finish holds two scattered planes and the mixed output" {
@@ -929,8 +1001,14 @@ test "mistral5 PAIR1 split finish holds two scattered planes and the mixed outpu
     c.moe.top_k = 16;
     const finish = (2 * 256 + 16) * 2048 * 4;
     const metadata = 256 * 8 * 4;
+    const g = c.gdp;
+    const qk: u64 = @as(u64, g.n_qk_heads) * g.qk_head_dim;
+    const v: u64 = @as(u64, g.n_v_heads) * g.v_head_dim;
+    const ch = qk + @as(u64, g.num_householder) * (qk + v);
+    const proj = ch + v;
+    const gdp = 16 * (proj * 4 + ch * 4 + v * 8);
     const other = 16 * (3072 * (3 * 4 + 6) + 256 * 4);
-    try std.testing.expectEqual((finish + metadata + other) * 5 / 4, prefillScratchBytes(&c, 16));
+    try std.testing.expectEqual((finish + metadata + gdp + other) * 3 / 2, prefillScratchBytes(&c, 16));
 }
 
 test "mistral5 PAIR1 decode scratch covers single-token NAX and short non-NAX tails" {

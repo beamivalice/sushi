@@ -507,12 +507,14 @@ pub fn adaptivePrefillWidenStillFits(
     if (!bills_ledger.adaptivePrefillChunkEnabled(config)) return false;
     const headroom = prefillHeadroomNow(config, staged_host);
     const asked: u64 = bills_policy.chunkAsk(config, bills_policy.adaptiveChunkCost(config, kv_bits, want, pos, room, loop_end));
-    if (asked <= headroom) return true;
-    log.info("[prefill] widen to {d} withdrawn at pos {d} (headroom {d} MB after the decode tick, cost {d} MB)\n", .{
+    const over_cap = bills_ledger.adaptiveScratchOverCap(config, kv_bits, want, pos, headroom, loop_end);
+    if (asked <= headroom and !over_cap) return true;
+    log.info("[prefill] widen to {d} withdrawn at pos {d} (headroom {d} MB after the decode tick, cost {d} MB, over_cap={})\n", .{
         want,
         pos,
         headroom >> 20,
         asked >> 20,
+        over_cap,
     });
     return false;
 }

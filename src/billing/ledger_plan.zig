@@ -2128,11 +2128,13 @@ pub fn chooseRequestPrefillChunk(
 ) u32 {
     if (!perRequestPrefillChunkEnabled(config)) return load_time_pin;
     const b = chunkBoundsOf(config);
+    const scratch_cap: ?u64 = if (bills_policy.billingOf(config).prefill_chunk_cap) |cap_fn| cap_fn(config, available, 0, 0, 0) else null;
     var rung_warm = warm;
     rung_warm.checkpoints = 0;
     for (bills_policy.PREFILL_CHUNK_LADDER) |r| {
         if (r > b.max or r < b.min) continue;
         const width: u64 = rungWidth(config, seq, r, config.longCtxGated());
+        if (scratch_cap) |cap| if (bills_policy.prefillTransientReserve(config, kv_bits, width) > cap) continue;
         const bill = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, width, rung_warm);
         const needed = if (width > rungWidth(config, seq, r, false))
             bill *| (100 + bills_policy.PREFILL_WIDE_RUNG_MARGIN_PCT) / 100
@@ -2155,6 +2157,22 @@ pub fn requestPrefillPick(config: *const model_mod.ModelConfig, seq: u64, max_to
     return chooseRequestPrefillChunk(config, seq, max_tokens, kv_bits, available, config.pinned_prefill_chunk, warm);
 }
 
+/// Whether a chunk of `width` at `kv_len` (including any absorbed tail at `loop_end`) exceeds the
+/// arch's `prefill_chunk_cap` at `headroom`.
+pub fn adaptiveScratchOverCap(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    width: u64,
+    kv_len: u64,
+    headroom: u64,
+    loop_end: ?usize,
+) bool {
+    const cap_fn = bills_policy.billingOf(config).prefill_chunk_cap orelse return false;
+    const cap = cap_fn(config, headroom, 0, 0, 0) orelse return false;
+    const rows: u64 = if (loop_end) |e| prefill_plan.adaptiveForwardRows(@intCast(kv_len), e, @intCast(width)) else width;
+    return bills_policy.prefillTransientReserve(config, kv_bits, rows) > cap;
+}
+
 /// The width the next chunk runs at under adaptive chunk sizing.
 pub fn adaptivePrefillWidth(
     config: *const model_mod.ModelConfig,
@@ -2168,14 +2186,16 @@ pub fn adaptivePrefillWidth(
     if (cap == 0 or current == 0) return current;
     const floor: u32 = @min(cap, chunkBoundsOf(config).min);
 
-    if (bills_policy.adaptiveChunkCost(config, kv_bits, current, kv_len, st.room, st.loop_end) > headroom) {
+    const cur_over_cap = current > floor and adaptiveScratchOverCap(config, kv_bits, current, kv_len, headroom, st.loop_end);
+    if (cur_over_cap or bills_policy.adaptiveChunkCost(config, kv_bits, current, kv_len, st.room, st.loop_end) > headroom) {
         st.supporting = 0;
         st.ratcheted = true;
         var best: u32 = floor;
         for (bills_policy.PREFILL_CHUNK_LADDER) |rung| {
             const w: u32 = @min(rung, cap);
             if (w >= current or w < floor) continue;
-            if (bills_policy.adaptiveChunkCost(config, kv_bits, w, kv_len, st.room, st.loop_end) <= headroom) {
+            const w_over_cap = w > floor and adaptiveScratchOverCap(config, kv_bits, w, kv_len, headroom, st.loop_end);
+            if (!w_over_cap and bills_policy.adaptiveChunkCost(config, kv_bits, w, kv_len, st.room, st.loop_end) <= headroom) {
                 best = w;
                 break;
             }
@@ -2193,7 +2213,8 @@ pub fn adaptivePrefillWidth(
         return current;
     }
     const asked: u64 = bills_policy.chunkAsk(config, bills_policy.adaptiveChunkCost(config, kv_bits, next, kv_len, st.room, st.loop_end));
-    if (asked > headroom) {
+    const next_over_cap = adaptiveScratchOverCap(config, kv_bits, next, kv_len, headroom, st.loop_end);
+    if (asked > headroom or next_over_cap) {
         st.supporting = 0;
         return current;
     }

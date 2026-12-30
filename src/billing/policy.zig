@@ -2078,6 +2078,11 @@ pub fn warmChunkAdmitted(config: *const model_mod.ModelConfig, kv_bits: u64, top
     for (PREFILL_CHUNK_LADDER) |w| {
         if (w <= top and warmChunkPeakBytes(config, kv_bits, w) <= budget) return w;
     }
+    const floor: u32 = switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| b.min,
+        .refused => PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1],
+    };
+    if (floor <= top and warmChunkPeakBytes(config, kv_bits, floor) <= headroom) return floor;
     return 0;
 }
 
