@@ -940,6 +940,21 @@ pub fn verifyMaskProbeWidths(v_max: usize, spec_v_max: usize, nax_avail: bool, o
     return out[0..len];
 }
 
+fn dsv41SharedSmatMinRows(m: *const Model) c_int {
+    if (m.cfg.dim == 0 or m.cfg.moe_inter == 0) return exl3.policy.PROJECT_ROWS_MAX + 1;
+    return exl3.policy.sharedSmatMinRowsFor(.{
+        .hidden = @intCast(m.cfg.dim),
+        .inter = @intCast(m.cfg.moe_inter),
+        .tile_major = true,
+    }, exl3.device.current(), m.dspark_exact);
+}
+
+fn appendDsv41SmatCliff(buf: []usize, cur: []const usize, max_rows: usize, min_val: usize, min_r: c_int) []const usize {
+    var len = cur.len;
+    plan_host.cliffs.appendSmatThreshold(buf, &len, max_rows, min_val, min_r);
+    return buf[0..len];
+}
+
 fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     const t0 = @import("../load_clock.zig").now();
     const gpa = p.gpa;
@@ -953,13 +968,14 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     const max_r = maxRatio(&m.cfg);
     const has_vision = hasVisionRows(m);
     const spec_off_differs = m.route_spec;
+    const smat_min_r = dsv41SharedSmatMinRows(m);
     var probes: usize = 0;
 
     // 1. Decode step (L = 1) and narrow forwards (2, route_spec_rows, DECODE_ROWS_MAX).
     const max_narrow = @min(@as(usize, exl3.kernels.DECODE_ROWS_MAX), reach);
     if (max_narrow > 0) {
         var narrow_buf: [plan_host.cliffs.narrow_buf_len]usize = undefined;
-        for (plan_host.cliffs.narrowCliffWidths(max_narrow, &narrow_buf)) |rows| {
+        for (appendDsv41SmatCliff(&narrow_buf, plan_host.cliffs.narrowCliffWidths(max_narrow, &narrow_buf), max_narrow, 1, smat_min_r)) |rows| {
             const max_p0 = reach -| rows;
             const pend_p0 = pendPos(max_p0, max_r);
             if (rows == 1) {
@@ -1018,7 +1034,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         const spec_v_max = @min(@as(usize, cfg_mod.route_spec_rows), v_max);
         if (v_max >= 2) {
             var vrows_buf: [plan_host.cliffs.verify_buf_len]usize = undefined;
-            for (plan_host.cliffs.verifyCliffWidths(v_max, &vrows_buf)) |vrows| {
+            for (appendDsv41SmatCliff(&vrows_buf, plan_host.cliffs.verifyCliffWidths(v_max, &vrows_buf), v_max, 2, smat_min_r)) |vrows| {
                 const max_v = reach -| vrows;
                 const pend_v = pendPos(max_v, max_r);
                 try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec });
@@ -1034,7 +1050,9 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
             }
             if (cfg_mod.verifyMaskTau() > 0.0) {
                 var mask_rows_buf: [plan_host.cliffs.verify_buf_len + 2]usize = undefined;
-                for (verifyMaskProbeWidths(v_max, spec_v_max, exl3.kernels.gemmNaxOn(), &mask_rows_buf)) |vrows| {
+                const mask_base = verifyMaskProbeWidths(v_max, spec_v_max, exl3.kernels.gemmNaxOn(), &mask_rows_buf);
+                const mask_rows = if (exl3.kernels.gemmNaxOn()) mask_base else appendDsv41SmatCliff(&mask_rows_buf, mask_base, v_max, 2, smat_min_r);
+                for (mask_rows) |vrows| {
                     const max_v = reach -| vrows;
                     const pend_v = pendPos(max_v, max_r);
                     try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 });
@@ -1110,7 +1128,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         const pend_p0 = pendPos(max_p0, max_r);
         const max_plain = @min(p.joined, store_mod.max_joined_slots);
         var joined_buf: [plan_host.cliffs.plain_joined_buf_len]usize = undefined;
-        for (plan_host.cliffs.plainJoinedWidths(p.joined, store_mod.max_joined_slots, &joined_buf)) |nrows| {
+        for (appendDsv41SmatCliff(&joined_buf, plan_host.cliffs.plainJoinedWidths(p.joined, store_mod.max_joined_slots, &joined_buf), max_plain, 2, smat_min_r)) |nrows| {
             var groups: [store_mod.max_joined_slots]u32 = @splat(1);
             var ns: [store_mod.max_joined_slots]usize = @splat(max_p0);
             try measureProbe(m, p, .{
@@ -1210,7 +1228,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     if (m.loop == null) {
         if (max_narrow > 0) {
             var abl_narrow_buf: [plan_host.cliffs.narrow_buf_len]usize = undefined;
-            for (plan_host.cliffs.narrowCliffWidths(max_narrow, &abl_narrow_buf)) |rows| {
+            for (appendDsv41SmatCliff(&abl_narrow_buf, plan_host.cliffs.narrowCliffWidths(max_narrow, &abl_narrow_buf), max_narrow, 1, smat_min_r)) |rows| {
                 const max_p0 = reach -| rows;
                 const pend_p0 = pendPos(max_p0, max_r);
                 const lazy = rows == 1 and m.lazy_head;
@@ -4769,4 +4787,48 @@ test "dsv41_plan verifyMask: verifyMaskProbeWidths covers cliffs and envelopeKey
     const k_on2 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_off, &k_on1));
     try t.expectEqualSlices(u8, &k_on1, &k_on2);
+}
+
+test "dsv41_plan: non-NAX wide DSv4.1 default shared_smat threshold injects 3 and 4 cliff widths" {
+    const t = std.testing;
+    const prev_sm = exl3.policy.sharedSmatMinRowsOverridePtr().*;
+    exl3.policy.sharedSmatMinRowsOverridePtr().* = null;
+    defer exl3.policy.sharedSmatMinRowsOverridePtr().* = prev_sm;
+
+    var m: Model = .{
+        .gpa = t.allocator,
+        .s = .{},
+        .cfg = try cfg_mod.parseText(cfg_mod.release_config),
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = undefined,
+        .head = undefined,
+        .norm = undefined,
+        .layers = &.{},
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+    };
+    const ok_os: exl3.device.Os = .{ .major = 26, .minor = 4 };
+    {
+        const sc = exl3.device.withProfile(exl3.device.Profile.from("applegpu_g16s", ok_os, false));
+        defer sc.end();
+        m.dspark_exact = true;
+        try t.expectEqual(exl3.policy.PROJECT_ROWS_MAX + 1, dsv41SharedSmatMinRows(&m));
+        m.dspark_exact = false;
+        const min_r = dsv41SharedSmatMinRows(&m);
+        try t.expectEqual(exl3.policy.WIDE_NON_NAX_SHARED_SMAT_MIN_ROWS, min_r);
+        var nbuf: [plan_host.cliffs.narrow_buf_len]usize = undefined;
+        const widths = appendDsv41SmatCliff(&nbuf, plan_host.cliffs.narrowCliffWidths(16, &nbuf), 16, 1, min_r);
+        try t.expectEqualSlices(usize, &.{ 1, 2, 8, 9, 16, 3, 4 }, widths);
+    }
+    {
+        const sc = exl3.device.withProfile(exl3.device.Profile.from("applegpu_g17s", ok_os, false));
+        defer sc.end();
+        try t.expectEqual(exl3.policy.PROJECT_ROWS_MAX + 1, dsv41SharedSmatMinRows(&m));
+    }
+    {
+        const sc = exl3.device.withProfile(exl3.device.Profile.from("applegpu_g16g", ok_os, false));
+        defer sc.end();
+        try t.expectEqual(exl3.policy.PROJECT_ROWS_MAX + 1, dsv41SharedSmatMinRows(&m));
+    }
 }

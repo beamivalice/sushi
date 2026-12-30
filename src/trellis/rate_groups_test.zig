@@ -5983,6 +5983,208 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
     }
 }
 
+test "exl3 rate groups: fz_{pair,down}[_g2]_smat NSG=8 matches NSG=4 on GPU and wide 5120x2304 switches at rows=4" {
+    const t = std.testing;
+    const ms = mlx.gpuStream();
+    if (!mlx.streamIsGpu(ms)) return error.SkipZigTest;
+    const simd_scope = root.device.forceMatrix(false);
+    defer simd_scope.end();
+    const was_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = was_eng;
+    defer kernels.setDecodeParams(.mul1);
+    defer {
+        rg.preparedForcePtr().* = null;
+        rg.group_force = null;
+        rg.fused_shared_first = null;
+        rg.shared_nax_off = false;
+        rg.pair_sgs_force = null;
+        rg.down_sgs_force = null;
+    }
+    rg.preparedForcePtr().* = true;
+    mlx.engine.enabled = true;
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 40, 40, 40 } };
+    const experts = [_]u32{ 4, 4 };
+    const limit: c_int = 10;
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var f = try sharedLayer(arena.allocator(), es, 1024, 512, &rates, &experts, 6, 0x5aa8);
+    defer f.deinit();
+    var se = try sharedOf(&f);
+    defer freeBank(&se.bank);
+    se.dec = dec;
+
+    // Both g=0 (fz_{pair,down}_smat) and g=2 (fz_{pair,down}_g2_smat) at even (9) and odd tail (11) rows:
+    // NSG=8 pair/down dispatches (Part-B sg >= 4u guard) must match NSG=4 tightly and separateShared numerically.
+    for ([_]usize{ 9, 11 }) |rows| {
+        try t.expect(rg.sharedSmatActive(@intCast(rows), &f.rb, se));
+        try f.redraw(arena.allocator(), rows, 400, null, 0x5aa8 + rows);
+        const xb = try rg.cast(es, f.x, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb);
+
+        kernels.setDecodeParams(se.dec);
+        const want = try separateShared(es, xb, &f.rb, f.slots, f.scores, f.topk(), se, limit, dec);
+        defer _ = mlx.mlx_array_free(want);
+        var cw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cw);
+        const want_f32 = std.mem.bytesAsSlice(f32, try bytesOf(es, want, &cw));
+
+        for ([_]c_int{ 0, 2 }) |grp| {
+            rg.group_force = grp;
+            rg.pair_sgs_force = 4;
+            rg.down_sgs_force = 4;
+            var kept_ref: rg.Kept = .{};
+            defer kept_ref.deinit();
+            kernels.setDecodeParams(dec);
+            const ref_arr = (try rg.moeDecodeClampedSharedFusedWith(es, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, limit, .{
+                .keep = &kept_ref,
+            })) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(ref_arr);
+            var cr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cr);
+            const ref_bytes = try bytesOf(es, ref_arr, &cr);
+            try t.expectEqual(@as(c_int, 4), kept_ref.shared_nsplit);
+
+            for ([_][2]u32{ .{ 8, 4 }, .{ 4, 8 }, .{ 8, 8 } }) |nsgs| {
+                rg.pair_sgs_force = nsgs[0];
+                rg.down_sgs_force = nsgs[1];
+                var kept: rg.Kept = .{};
+                defer kept.deinit();
+                kernels.setDecodeParams(dec);
+                const got_arr = (try rg.moeDecodeClampedSharedFusedWith(es, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, limit, .{
+                    .keep = &kept,
+                })) orelse return error.TestUnexpectedResult;
+                defer _ = mlx.mlx_array_free(got_arr);
+                var cg = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cg);
+                const got_bytes = try bytesOf(es, got_arr, &cg);
+                try t.expectEqual(@as(c_int, 4), kept.shared_nsplit);
+
+                const ref_f32 = std.mem.bytesAsSlice(f32, ref_bytes);
+                const got_f32 = std.mem.bytesAsSlice(f32, got_bytes);
+                var max_diff_ref: f32 = 0;
+                var max_diff_sep: f32 = 0;
+                var max_mag: f32 = 0;
+                var live: usize = 0;
+                for (want_f32, ref_f32, got_f32) |w, r, g| {
+                    try t.expect(std.math.isFinite(g));
+                    if (g != 0) live += 1;
+                    max_diff_ref = @max(max_diff_ref, @abs(r - g));
+                    max_diff_sep = @max(max_diff_sep, @abs(w - g));
+                    max_mag = @max(max_mag, @abs(w));
+                }
+                try t.expect(live > got_f32.len / 8);
+                try t.expect(max_diff_ref <= @max(@as(f32, 2e-3), max_mag * 1e-3));
+                try t.expect(max_diff_sep <= @max(@as(f32, 2e-2), max_mag * 1e-2));
+            }
+        }
+    }
+
+    // Wide non-NAX Class.s/.c/.d tile-major DSv4.1 (5120x2304):
+    // - exact routed (routed_nax_off=true): rows=4 stays bit-exact with separateShared (!shared_smat, NSPLIT=2).
+    // - non-exact (routed_nax_off=false): rows=3 non-SMAT (NSPLIT=1), rows=4 shared_smat (NSG=8/4).
+    rg.group_force = null;
+    rg.pair_sgs_force = null;
+    rg.down_sgs_force = null;
+    const prof = root.device.current();
+    if (prof.class == .s or prof.class == .c or prof.class == .d) {
+        var f_wide = try sharedLayer(arena.allocator(), es, 5120, 2304, &rates, &experts, 6, 0x5aa9);
+        defer f_wide.deinit();
+        var tm_wide = try rg.tileMajorCopy(es, &f_wide.rb);
+        defer tm_wide.deinit();
+        var se_wide = try sharedOf(&f_wide);
+        defer freeBank(&se_wide.bank);
+        try t.expect(tm_wide.tile_major);
+        try t.expect(!rg.sharedSmatActive(1, &tm_wide, se_wide));
+        try t.expect(!rg.sharedSmatActive(2, &tm_wide, se_wide));
+        try t.expect(!rg.sharedSmatActive(3, &tm_wide, se_wide));
+        try t.expect(rg.sharedSmatActive(4, &tm_wide, se_wide));
+
+        // Exact routed mode keeps rows=4 bit-identical to separateShared.
+        {
+            try f_wide.redraw(arena.allocator(), 4, 400, null, 0x5aa9 + 40);
+            const xb = try rg.cast(es, f_wide.x, .bfloat16);
+            defer _ = mlx.mlx_array_free(xb);
+            kernels.setDecodeParams(se_wide.dec);
+            const want = try separateShared(es, xb, &tm_wide, f_wide.slots, f_wide.scores, f_wide.topk(), se_wide, limit, dec);
+            defer _ = mlx.mlx_array_free(want);
+            var cw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cw);
+            const want_bytes = try bytesOf(es, want, &cw);
+
+            var kept_ex: rg.Kept = .{};
+            defer kept_ex.deinit();
+            kernels.setDecodeParams(dec);
+            const got_ex = (try rg.moeDecodeClampedSharedFusedWith(es, xb, &tm_wide, f_wide.slots, f_wide.scores, f_wide.topk(), .float32, se_wide, limit, .{
+                .keep = &kept_ex,
+                .routed_nax_off = true,
+            })) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(got_ex);
+            var cg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cg);
+            try t.expectEqual(@as(c_int, 1), kept_ex.shared_nsplit);
+            try t.expect(kept_ex.routed_nax_off);
+            try t.expectEqualSlices(u8, want_bytes, try bytesOf(es, got_ex, &cg));
+
+            var cs = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cs);
+            const slots_u32 = std.mem.bytesAsSlice(u32, try bytesOf(es, f_wide.slots, &cs));
+            const host16 = try arena.allocator().alloc(u16, slots_u32.len);
+            for (slots_u32, host16) |sv, *dv| dv.* = @intCast(sv);
+            const bad = [_]u32{ 0, 5 };
+            kernels.setDecodeParams(dec);
+            const redo_ex = (try rg.moeDecodeClampedSharedRedo(es, xb, &tm_wide, f_wide.slots, host16, f_wide.scores, f_wide.topk(), .float32, se_wide, limit, kept_ex, &bad)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(redo_ex);
+            var cr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cr);
+            try t.expectEqualSlices(u8, want_bytes, try bytesOf(es, redo_ex, &cr));
+        }
+
+        for ([_]usize{ 3, 4 }) |rows| {
+            try f_wide.redraw(arena.allocator(), rows, 400, null, 0x5aa9 + rows);
+            const xb = try rg.cast(es, f_wide.x, .bfloat16);
+            defer _ = mlx.mlx_array_free(xb);
+            kernels.setDecodeParams(se_wide.dec);
+            const want = try separateShared(es, xb, &tm_wide, f_wide.slots, f_wide.scores, f_wide.topk(), se_wide, limit, dec);
+            defer _ = mlx.mlx_array_free(want);
+            var cw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cw);
+            const want_bytes = try bytesOf(es, want, &cw);
+
+            var kept: rg.Kept = .{};
+            defer kept.deinit();
+            kernels.setDecodeParams(dec);
+            const got = (try rg.moeDecodeClampedSharedFusedWith(es, xb, &tm_wide, f_wide.slots, f_wide.scores, f_wide.topk(), .float32, se_wide, limit, .{
+                .keep = &kept,
+            })) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(got);
+            var cg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cg);
+            const got_bytes = try bytesOf(es, got, &cg);
+            try t.expectEqual(@as(c_int, if (rows == 3) 1 else 4), kept.shared_nsplit);
+            const wf = std.mem.bytesAsSlice(f32, want_bytes);
+            const gf = std.mem.bytesAsSlice(f32, got_bytes);
+            var max_diff: f32 = 0;
+            var max_ref: f32 = 0;
+            var live: usize = 0;
+            for (wf, gf) |a, b| {
+                try t.expect(std.math.isFinite(b));
+                if (b != 0) live += 1;
+                max_diff = @max(max_diff, @abs(a - b));
+                max_ref = @max(max_ref, @abs(a));
+            }
+            try t.expect(live > gf.len / 8);
+            const tol = if (rows == 3) @max(@as(f32, 5e-3), max_ref * 1e-3) else @max(@as(f32, 2e-2), max_ref * 1e-2);
+            try t.expect(max_diff <= tol);
+        }
+    }
+}
+
 test "exl3 EnvU32 parses and caches atomically with release/acquire" {
     const t = std.testing;
     const env = struct {

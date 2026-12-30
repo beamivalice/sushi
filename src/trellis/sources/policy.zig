@@ -843,6 +843,14 @@ fn clampMinRows(val: c_int, default_val: c_int) c_int {
     return if (val >= 1 and val <= ROWS_SMAT_MAX + 1) val else default_val;
 }
 
+/// Default `shared_smat` row threshold on wide non-NAX Pro/Max/Ultra tile-major DSv4.1 MoE.
+pub const WIDE_NON_NAX_SHARED_SMAT_MIN_ROWS: c_int = 4;
+
+fn isWideNonNaxDs41(geo: Geometry, profile: device.Profile) bool {
+    const wide_class = profile.class == .s or profile.class == .c or profile.class == .d;
+    return !profile.has(.matrix_g17) and wide_class and geo.tile_major and isWideSgsGeometry(geo);
+}
+
 fn envMinRows(cache: *std.atomic.Value(i32), comptime suffix: []const u8, default_val: c_int) c_int {
     const v = cache.load(.acquire);
     if (v >= 0) return v;
@@ -856,6 +864,28 @@ fn envMinRows(cache: *std.atomic.Value(i32), comptime suffix: []const u8, defaul
     return clamped;
 }
 
+fn envMinRowsOverride(cache: *std.atomic.Value(i32), comptime suffix: []const u8) ?c_int {
+    const v = cache.load(.acquire);
+    if (v == 0) return null;
+    if (v > 0) return v;
+    const raw = trellisEnvSlice(suffix) orelse {
+        cache.store(0, .release);
+        return null;
+    };
+    const parsed = std.fmt.parseInt(c_int, raw, 10) catch {
+        cache.store(0, .release);
+        return null;
+    };
+    const clamped = clampMinRows(parsed, PROJECT_ROWS_MAX + 1);
+    cache.store(clamped, .release);
+    return clamped;
+}
+
+fn sharedSmatMinRowsOverride() ?c_int {
+    if (comptime @import("build_options").test_seams) if (sharedSmatMinRowsOverridePtr().*) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
+    return envMinRowsOverride(&shared_smat_min_rows_cached, "SHARED_SMAT_MIN_ROWS");
+}
+
 /// Minimum row count where non-NAX dense `project_rows` switches from scalar SIMD to `ROWS_SMAT`
 /// (`SUSHI_TRELLIS_SMAT_MIN_ROWS`, legacy `SUSHI_EXL3_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
 pub fn smatMinRows() c_int {
@@ -866,12 +896,29 @@ pub fn smatMinRows() c_int {
 /// Minimum row count where non-NAX ungated shared experts switch from scalar SIMD to `ROWS_SMAT`
 /// (`SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS`, legacy `SUSHI_EXL3_SHARED_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
 pub fn sharedSmatMinRows() c_int {
-    if (comptime @import("build_options").test_seams) if (sharedSmatMinRowsOverridePtr().*) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
-    return envMinRows(&shared_smat_min_rows_cached, "SHARED_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
+    return sharedSmatMinRowsOverride() orelse PROJECT_ROWS_MAX + 1;
 }
 
-/// Whether single-pass `ROWS_SMAT` runs for the non-NAX ungated shared expert (`rows` in `sharedSmatMinRows()..16`,
+/// Effective `shared_smat` row threshold for `(geo, profile, exact_routed)`: honors an explicit override,
+/// else lowers to `WIDE_NON_NAX_SHARED_SMAT_MIN_ROWS` (`4`) on non-exact (`!exact_routed`) wide non-NAX
+/// Pro/Max/Ultra tile-major DSv4.1 while keeping `PROJECT_ROWS_MAX + 1` (`9`) when `1..8` bit-exactness is active.
+pub fn sharedSmatMinRowsFor(geo: Geometry, profile: device.Profile, exact_routed: bool) c_int {
+    if (sharedSmatMinRowsOverride()) |v| return v;
+    if (!exact_routed and isWideNonNaxDs41(geo, profile)) return WIDE_NON_NAX_SHARED_SMAT_MIN_ROWS;
+    return PROJECT_ROWS_MAX + 1;
+}
+
+/// Whether single-pass `ROWS_SMAT` runs for the non-NAX ungated shared expert (`rows` in `min_r..16`,
 /// `inter >= 512`, both `hidden` and `inter` 128-multiples, shared scales present).
+pub fn sharedSmatActiveFor(geo: Geometry, rows: c_int, profile: device.Profile, has_shared_scales: bool, overrides: Overrides) bool {
+    const min_r = sharedSmatMinRowsFor(geo, profile, overrides.routed_nax_off);
+    return !overrides.shared_nax_off and
+        rows >= min_r and rows <= ROWS_SMAT_MAX and
+        geo.hidden > 0 and geo.inter >= 512 and
+        @rem(geo.inter, 128) == 0 and @rem(geo.hidden, 128) == 0 and
+        has_shared_scales;
+}
+
 pub fn sharedSmatActive(geo: Geometry, rows: c_int, has_shared_scales: bool, overrides: Overrides) bool {
     const min_r = sharedSmatMinRows();
     return !overrides.shared_nax_off and
@@ -1096,7 +1143,7 @@ pub fn decodePolicy(
             down_kind = .prepared;
             group = if (eligible) raggedGroup(geo, rows, nslots, true, overrides) else 0;
             shared_nax = eligible and sharedNaxActive(geo, rows, profile, has_shared_scales, overrides);
-            shared_smat = eligible and !shared_nax and sharedSmatActive(geo, rows, has_shared_scales, overrides);
+            shared_smat = eligible and !shared_nax and sharedSmatActiveFor(geo, rows, profile, has_shared_scales, overrides);
             shared_first = overrides.shared_first orelse true;
             routed_nax_prefill = eligible and routedNaxPrefillOn(.ungated_fused, geo, rows, nslots, profile, overrides);
             routed_nax_i8 = eligible and routedNaxI8PrefillOn(.ungated_fused, geo, rows, nslots, profile, overrides);
@@ -1121,22 +1168,26 @@ pub fn decodePolicy(
     const wide_snax = shared_nax and profile.class == .d and geo.tile_major and geo.experts >= 384 and
         geo.topk == 6 and rows >= ROUTED_NAX_MIN_ROWS and nslots < 128 and group == 2 and overrides.group == null;
     const final_group: c_int = if (wide_snax) 4 else group;
+    const shared_linear = shared_nax or shared_smat;
     const none_pair_nsg = mode == .none and (final_group == 0 or (final_group == 2 and !lowRegPairG2(profile)));
     const none_down_nsg = mode == .none and final_group <= 2;
-    const nsg_pair_ok = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4) or none_pair_nsg);
-    const nsg_down_ok = eligible and down_kind == .prepared and ((shared_nax and final_group <= 4) or none_down_nsg);
+    const nsg_pair_ok = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4) or (shared_smat and final_group <= 2) or none_pair_nsg);
+    const nsg_down_ok = eligible and down_kind == .prepared and ((shared_nax and final_group <= 4) or (shared_smat and final_group <= 2) or none_down_nsg);
     const wide_sgs_pair_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 2 and isWideSgsGeometry(geo);
     const wide_sgs_down_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 4 and isWideSgsGeometry(geo);
+    const wide_non_nax_ds41 = isWideNonNaxDs41(geo, profile);
+    const m4_smat_pair_default = wide_non_nax_ds41 and shared_smat and final_group <= 2;
+    const m4_srows_split1_default = wide_non_nax_ds41 and mode == .ungated_fused and !shared_linear and !overrides.shared_nax_off and !overrides.routed_nax_off and final_group == 2;
     const square_1536_pair_default = none_pair_nsg and isSquare1536Geometry(geo);
     const square_1536_down_default = none_down_nsg and isSquare1536Geometry(geo);
-    const allow_split1 = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4 and isWideSgsGeometry(geo)) or square_1536_pair_default);
-    const pair_nsplit = pairSplitCountForPrepared(geo, profile, allow_split1, wide_sgs_pair_default or square_1536_pair_default, overrides.pair_splits);
+    const allow_split1 = eligible and pair_kind == .prepared and ((((shared_nax and final_group <= 4) or (shared_smat and final_group <= 2) or m4_srows_split1_default) and isWideSgsGeometry(geo)) or square_1536_pair_default);
+    const pair_nsplit = pairSplitCountForPrepared(geo, profile, allow_split1, wide_sgs_pair_default or m4_smat_pair_default or m4_srows_split1_default or square_1536_pair_default, overrides.pair_splits);
     const pair_k_tiles: c_int = if (geo.hidden > 0 and pair_nsplit > 0 and @rem(geo.hidden, @as(c_int, @intCast(pair_nsplit)) * 16) == 0)
         @divExact(geo.hidden, @as(c_int, @intCast(pair_nsplit)) * 16)
     else
         0;
     const down_k_tiles: c_int = if (geo.inter > 0 and @rem(geo.inter, 16) == 0) @divExact(geo.inter, 16) else 0;
-    const pair_sgs_default: u32 = if (wide_sgs_pair_default) 16 else if (square_1536_pair_default) 8 else 4;
+    const pair_sgs_default: u32 = if (wide_sgs_pair_default) 16 else if (m4_smat_pair_default or square_1536_pair_default) 8 else 4;
     const down_sgs_default: u32 = if (wide_sgs_down_default) 6 else if (square_1536_down_default) 8 else 4;
     const pair_sgs_ask: u32 = if (nsg_pair_ok) (overrides.pair_sgs orelse pair_sgs_default) else 4;
     const down_sgs_ask: u32 = if (nsg_down_ok) (overrides.down_sgs orelse down_sgs_default) else 4;
@@ -2677,7 +2728,7 @@ test "exl3 policy: DS4.1 wide-SG NSG and NSPLIT=1 dispatch, overrides, and guard
     try t.expect(!preferM16F16Kpar(.d, false, true, 1024, 384, 6, null));
     try t.expect(!preferM16F16Kpar(.d, true, true, 1024, 384, 6, false));
 
-    // Non-Ultra (M5 Max), non-NAX (M4 Max), shared_nax_off, tile_major=false, and standalone .none stay at legacy NSG=4, NSPLIT=2.
+    // Non-Ultra NAX (M5 Max), non-NAX rows=1 (M4 Max ONE_ROW 128t), shared_nax_off, tile_major=false, and standalone .none stay at legacy NSG=4, NSPLIT=2.
     for ([_]DecodePolicy{
         decodePolicy(.ungated_fused, g_ds41, 1, 6, prof_m5_max, true, .{}),
         decodePolicy(.ungated_fused, g_ds41, 1, 6, prof_m4_max, true, .{}),
@@ -2689,6 +2740,63 @@ test "exl3 policy: DS4.1 wide-SG NSG and NSPLIT=1 dispatch, overrides, and guard
         try t.expectEqual(@as(u32, 2), p.pair_nsplit);
         try t.expectEqual(@as(u32, 4), p.pair_sgs);
         try t.expectEqual(@as(u32, 4), p.down_sgs);
+    }
+    // Non-NAX Pro/Max/Ultra wide tile-major DS4.1:
+    // - exact routed (routed_nax_off=true): 1..8 stays bit-exact (NSPLIT=2, !shared_smat, 4/4); 9..16 runs shared_smat (NSPLIT=1, 8/4).
+    // - non-exact (routed_nax_off=false): 2..3 SHARED_ROWS (NSPLIT=1, 4/4), 4..16 shared_smat (NSPLIT=1, 8/4).
+    // Explicit override wins and base .g stays legacy.
+    {
+        const prev_sm = sharedSmatMinRowsOverridePtr().*;
+        sharedSmatMinRowsOverridePtr().* = null;
+        defer sharedSmatMinRowsOverridePtr().* = prev_sm;
+
+        for ([_]c_int{ 2, 3, 4, 8 }) |r| {
+            const p_ex = decodePolicy(.ungated_fused, g_ds41, r, r * 6, prof_m4_max, true, .{ .routed_nax_off = true });
+            try t.expect(!p_ex.shared_smat);
+            try t.expectEqual(@as(u32, 2), p_ex.pair_nsplit);
+            try t.expectEqual(@as(u32, 4), p_ex.pair_sgs);
+            try t.expectEqual(@as(u32, 4), p_ex.down_sgs);
+        }
+        const p_ex_r9 = decodePolicy(.ungated_fused, g_ds41, 9, 54, prof_m4_max, true, .{ .routed_nax_off = true });
+        try t.expect(p_ex_r9.shared_smat);
+        try t.expectEqual(@as(u32, 1), p_ex_r9.pair_nsplit);
+        try t.expectEqual(@as(u32, 8), p_ex_r9.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_ex_r9.down_sgs);
+
+        const p_m4_r2 = decodePolicy(.ungated_fused, g_ds41, 2, 12, prof_m4_max, true, .{});
+        try t.expect(!p_m4_r2.shared_smat);
+        try t.expectEqual(@as(u32, 1), p_m4_r2.pair_nsplit);
+        try t.expectEqual(@as(u32, 4), p_m4_r2.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_m4_r2.down_sgs);
+
+        const p_m4_r3 = decodePolicy(.ungated_fused, g_ds41, 3, 18, prof_m4_max, true, .{});
+        try t.expect(!p_m4_r3.shared_smat);
+        try t.expectEqual(@as(u32, 1), p_m4_r3.pair_nsplit);
+        try t.expectEqual(@as(u32, 4), p_m4_r3.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_m4_r3.down_sgs);
+
+        const p_m4_r4 = decodePolicy(.ungated_fused, g_ds41, 4, 24, prof_m4_max, true, .{});
+        try t.expect(p_m4_r4.shared_smat);
+        try t.expectEqual(@as(u32, 1), p_m4_r4.pair_nsplit);
+        try t.expectEqual(@as(u32, 8), p_m4_r4.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_m4_r4.down_sgs);
+
+        sharedSmatMinRowsOverridePtr().* = 4;
+        const p_ex_ov = decodePolicy(.ungated_fused, g_ds41, 4, 24, prof_m4_max, true, .{ .routed_nax_off = true });
+        try t.expect(p_ex_ov.shared_smat);
+        try t.expectEqual(@as(u32, 1), p_ex_ov.pair_nsplit);
+        try t.expectEqual(@as(u32, 8), p_ex_ov.pair_sgs);
+        sharedSmatMinRowsOverridePtr().* = 9;
+        const p_m4_optout = decodePolicy(.ungated_fused, g_ds41, 4, 24, prof_m4_max, true, .{});
+        try t.expect(!p_m4_optout.shared_smat);
+        sharedSmatMinRowsOverridePtr().* = null;
+
+        const prof_m4_base = device.Profile.from("applegpu_g16g", ok_os, false);
+        const p_m4_base = decodePolicy(.ungated_fused, g_ds41, 4, 24, prof_m4_base, true, .{});
+        try t.expect(!p_m4_base.shared_smat);
+        try t.expectEqual(@as(u32, 2), p_m4_base.pair_nsplit);
+        try t.expectEqual(@as(u32, 4), p_m4_base.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p_m4_base.down_sgs);
     }
 
     // Overrides allow zero-rebuild A/B sweeps across {4, 6, 8, 16} and {1, 2}, rejecting indivisible k_tiles cleanly.

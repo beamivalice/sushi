@@ -782,9 +782,10 @@ fn hdrFzSmatStage() ?custom.SourceFn {
 
 fn srcFzSmatStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
+    const use_nsg = group <= 2;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false, false);
+            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, true, use_nsg);
             const a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
             const split_rep = if (!is_down)
                 \\const bool upper = (threadgroup_position_in_grid.z & 1u) != 0u;
@@ -803,7 +804,8 @@ fn srcFzSmatStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn 
             s = try common.replaceOnceAlloc(a, s, "if constexpr (TRELLIS_LANE_FIRST == 0u) {", "if (TRELLIS_LANE_FIRST == 0u) {");
             s = try common.replaceAllAlloc(a, s, "#pragma clang loop unroll(full)\n    for (uint u = 0u; u < uint(UNR); u++) {", "#pragma clang loop unroll(full)\n    for (uint u = 0u; u < 2u; u++) { if (u >= uint(UNR)) break;");
             const tr_fc = try common.fcSingleRateNhw(a, s);
-            const b_full = try std.mem.concat(a, u8, &.{ "{\n", tr_fc, "\n}\n" });
+            const sg_guard = if (use_nsg) "if (uint(simdgroup_index_in_threadgroup) >= 4u) return;\n" else "";
+            const b_full = try std.mem.concat(a, u8, &.{ "{\n", sg_guard, tr_fc, "\n}\n" });
             const b_io: []const []const u8 = if (is_down)
                 &.{ "x", "trellis", "y" }
             else
@@ -1653,8 +1655,11 @@ fn foldTrellisSpec(comptime mixed: bool, comptime kind: common.RgKind, comptime 
 
 fn fzPairSmatSpec(comptime group: u32) KernelSpec {
     const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
+    const use_nsg = group <= 2;
     const a_p = if (group == 0)
-        &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") }
+        &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), fc_nsg }
+    else if (use_nsg)
+        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.ign("NSLOTS"), fc_nsg }
     else
         &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.ign("NSLOTS") };
     const b_p = [_]ParamSpec{
@@ -1670,14 +1675,17 @@ fn fzPairSmatSpec(comptime group: u32) KernelSpec {
         },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)), common.outSlot("s_yg", common.fix(.float32)), common.outSlot("s_yu", common.fix(.float32)) },
         .params = a_p ++ &b_p,
-        .fc_filter = if (group == 0) common.capPairPrepared else null,
+        .fc_filter = if (use_nsg) capPairDevicePreparedNsg else null,
     };
 }
 
 fn fzDownSmatSpec(comptime group: u32) KernelSpec {
     const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
+    const use_nsg = group <= 2;
     const a_p = if (group == 0)
-        &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") }
+        &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), fc_nsg }
+    else if (use_nsg)
+        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.ign("NSLOTS"), fc_nsg }
     else
         &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.ign("NSLOTS") };
     const b_p = [_]ParamSpec{
@@ -1693,7 +1701,7 @@ fn fzDownSmatSpec(comptime group: u32) KernelSpec {
         },
         .outputs = &.{ common.outSlot("y", common.fix(.float16)), common.outSlot("s_y", common.fix(.float32)) },
         .params = a_p ++ &b_p,
-        .fc_filter = if (group == 0) common.capDownPrepared else null,
+        .fc_filter = if (use_nsg) capDownDevicePreparedNsg else null,
     };
 }
 

@@ -65,7 +65,7 @@ pub fn isCompatibleType(comptime A: type, comptime B: type) bool {
     if (A == B) return true;
     const ta = @typeInfo(A);
     const tb = @typeInfo(B);
-    if (@intFromEnum(ta) != @intFromEnum(tb)) return false;
+    if (@backingInt(ta) != @backingInt(tb)) return false;
     if (ta == .@"fn") {
         const af = ta.@"fn";
         const bf = tb.@"fn";
@@ -783,6 +783,8 @@ pub const Kept = struct {
     shared: Arr = .{ .ctx = null },
     shared_nsplit: c_int = 1,
     pre_shared: bool = false,
+    shared_nax_off: bool = false,
+    routed_nax_off: bool = false,
 
     pub fn deinit(self: *Kept) void {
         for ([_]Arr{ self.down, self.shared }) |a| if (a.ctx != null) {

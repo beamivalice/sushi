@@ -62,10 +62,16 @@ Key policy constants and rules:
   generations (excluding `_snax`/`_smat`).
 - **Shared NAX / SMAT:** `.ungated_fused` requires `isWidePreparedGeometry` (`hidden == 5120`, `inter >= 512`,
   `inter % 128 == 0`, guarding TP4 `576` and sub-512 slices). `sharedNaxActive` runs `1..16` rows on `.matrix_g17`;
-  non-NAX uses `sharedSmatActive` at `9..16` rows. On `Class.d` + `shared_nax` + `tile_major` with `group <= 2` and
-  `isWideSgsGeometry` (`5120×2304` or TP2 `5120×1152`), `decodePolicy` selects wide-SG prepared decode (`pair_sgs = 16`,
+  non-NAX uses `sharedSmatActiveFor` (`9..16` rows under `dspark_exact=true`, or `4..16` under non-exact
+  `SUSHI_DSV41_DSPARK_EXACT=0` / explicit `SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS` on `Class.s/.c/.d` + `tile_major` +
+  `isWideSgsGeometry`). On `Class.d` + `shared_nax` + `tile_major` with `group <= 2` and `isWideSgsGeometry`
+  (`5120×2304` or TP2 `5120×1152`), `decodePolicy` selects wide-SG prepared decode (`pair_sgs = 16`,
   `pair_nsplit = 1`, `down_sgs = 6`; `NSG in {4, 6, 8, 16}` with barrier-free Part-B `sg >= 4u` guard); `group = 4`
-  (`wide_snax`) keeps `pair_sgs = 4`, `pair_nsplit = 2`, `down_sgs = 6`, and narrower shapes remain on `NSG = 4`, `NSPLIT = 2`.
+  (`wide_snax`) keeps `pair_sgs = 4`, `pair_nsplit = 2`, `down_sgs = 6`. On non-NAX `Class.s/.c/.d` + `tile_major` +
+  `isWideSgsGeometry`, exact `1..8` stays bit-exact (`NSG = 4, NSPLIT = 2`) while `shared_smat` (`rows >= 9` default,
+  or `rows >= 4` when non-exact/overridden) runs `NSPLIT = 1, pair_sgs = 8, down_sgs = 4` (`group <= 2`), and non-exact
+  `rows == 2..3` uses non-SMAT `SHARED_ROWS` (`NSPLIT = 1, NSG = 4/4`); base `Class.g` and narrower shapes remain on
+  `NSG = 4`, `NSPLIT = 2`.
 - **Sorted NAX redirect (`routedNaxPrefillOn` / `routedNaxI8PrefillOn`):**
   - BF16 NAX (`routedNaxPrefillOn`): `rows >= 9` (`9..16` for `.ungated_fused`, `9..192` for `.none`),
     `nslots >= 96`, 128-aligned `(hidden, inter)`, `1..512` experts, no exactness overrides. On `Class.d` (M5 Ultra)

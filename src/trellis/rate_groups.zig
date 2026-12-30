@@ -1112,7 +1112,7 @@ fn sharedSmatInts(alloc: std.mem.Allocator, in_dim: c_int, out_dim: c_int, rows:
     });
 }
 
-fn sharedSmatPairBody(alloc: std.mem.Allocator) ![]const u8 {
+fn sharedSmatPairBody(alloc: std.mem.Allocator, guard_sg: bool) ![]const u8 {
     const rep =
         \\const bool upper = (threadgroup_position_in_grid.z & 1u) != 0u;
         \\const uint split = uint(threadgroup_position_in_grid.z) >> 1u;
@@ -1120,11 +1120,15 @@ fn sharedSmatPairBody(alloc: std.mem.Allocator) ![]const u8 {
         \\const device ushort *trellis = upper ? tu : tg;
         \\device float *y = upper ? yu : yg;
     ;
-    return alloc.dupe(u8, src_f16.metalReplaceFound(project_rows.ROWS_SMAT_PREPPED_SOURCE, "const uint split = uint(threadgroup_position_in_grid.y);", rep));
+    const s0 = src_f16.metalReplaceFound(project_rows.ROWS_SMAT_PREPPED_SOURCE, "const uint split = uint(threadgroup_position_in_grid.y);", rep);
+    const guard = if (guard_sg) "if (uint(simdgroup_index_in_threadgroup) >= 4u) return;\n" else "";
+    return std.mem.concat(alloc, u8, &.{ guard, s0 });
 }
 
-fn sharedSmatDownBody(alloc: std.mem.Allocator) ![]const u8 {
-    return alloc.dupe(u8, src_f16.metalReplaceFound(project_rows.ROWS_SMAT_PREPPED_SOURCE, "const uint split = uint(threadgroup_position_in_grid.y);", "const uint split = uint(threadgroup_position_in_grid.z);"));
+fn sharedSmatDownBody(alloc: std.mem.Allocator, guard_sg: bool) ![]const u8 {
+    const s0 = src_f16.metalReplaceFound(project_rows.ROWS_SMAT_PREPPED_SOURCE, "const uint split = uint(threadgroup_position_in_grid.y);", "const uint split = uint(threadgroup_position_in_grid.z);");
+    const guard = if (guard_sg) "if (uint(simdgroup_index_in_threadgroup) >= 4u) return;\n" else "";
+    return std.mem.concat(alloc, u8, &.{ guard, s0 });
 }
 
 fn sharedNaxPairBody(alloc: std.mem.Allocator, guard_sg: bool) ![]const u8 {
@@ -1181,10 +1185,10 @@ pub fn sharedNaxActive(rows: c_int, rb: *const Ragged, se: SharedExpert) bool {
     return policy.sharedNaxActive(raggedGeometry(rb, 0), rows, device.current(), sharedHasScales(se), raggedOverrides());
 }
 
-/// Single-pass `ROWS_SMAT` shared expert for non-NAX hardware (`9..16` rows).
+/// Single-pass `ROWS_SMAT` shared expert for non-NAX hardware.
 pub fn sharedSmatActive(rows: c_int, rb: *const Ragged, se: SharedExpert) bool {
     return !sharedNaxActive(rows, rb, se) and
-        policy.sharedSmatActive(raggedGeometry(rb, 0), rows, sharedHasScales(se), raggedOverrides());
+        policy.sharedSmatActiveFor(raggedGeometry(rb, 0), rows, device.current(), sharedHasScales(se), raggedOverrides());
 }
 
 fn outs1(alloc: std.mem.Allocator, a: fuse.Out) ![]const fuse.Out {
@@ -1209,7 +1213,7 @@ fn i8MidOuts(alloc: std.mem.Allocator, rows: c_int, dim: c_int) ![]const fuse.Ou
 }
 
 fn fzUsesNsg(k: FuseKey) bool {
-    return (k.stage == .pair or k.stage == .down) and k.shared_nax and k.group <= 4;
+    return (k.stage == .pair or k.stage == .down) and ((k.shared_nax and k.group <= 4) or (k.shared_smat and k.group <= 2));
 }
 
 fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fuse.Part {
@@ -1223,11 +1227,12 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
             .outs = &.{"prep"},
         },
         .pair => {
-            const lowreg = !k.shared_nax and !k.shared_smat and k.group == 2 and k.lowreg;
+            const shared_wide = k.shared_nax or k.shared_smat;
+            const lowreg = !shared_wide and k.group == 2 and k.lowreg;
             return .{
-                .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = k.nslots, .topk = k.topk, .down = false, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .split_proj = true, .nsplit = k.nsplit, .nsg = if (use_nsg) k.nsg else 4, .use_nsg = use_nsg }),
+                .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = k.nslots, .topk = k.topk, .down = false, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = shared_wide, .split_proj = true, .nsplit = k.nsplit, .nsg = if (use_nsg) k.nsg else 4, .use_nsg = use_nsg }),
                 .body = if (k.group > 0)
-                    try rg_kernels.mixedGroupedSourceNsg(alloc, .pair_prepared, classes, k.group, k.tile_major, k.shared_nax, lowreg, use_nsg)
+                    try rg_kernels.mixedGroupedSourceNsg(alloc, .pair_prepared, classes, k.group, k.tile_major, shared_wide, lowreg, use_nsg)
                 else
                     try rg_kernels.mixedTextNsg(alloc, .pair_prepared, classes, 0, k.group, k.tile_major, false, use_nsg),
                 .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
@@ -1245,15 +1250,18 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
                 .outs = &.{"prepared"},
             };
         },
-        .down => return .{
-            .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = k.nslots, .topk = 0, .down = true, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .nsplit = k.nsplit, .nsg = if (use_nsg) k.nsg else 4, .use_nsg = use_nsg }),
-            .body = if (k.group > 0)
-                try rg_kernels.mixedGroupedSourceNsg(alloc, .down_prepared, classes, k.group, k.tile_major, k.shared_nax, false, use_nsg)
-            else
-                try rg_kernels.mixedTextNsg(alloc, .down_prepared, classes, 0, k.group, k.tile_major, false, use_nsg),
-            .ins = &.{ "middle", "trellis", "slots", "meta" },
-            .outs = &.{"y"},
-            .header = header_text,
+        .down => {
+            const shared_wide = k.shared_nax or k.shared_smat;
+            return .{
+                .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = k.nslots, .topk = 0, .down = true, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = shared_wide, .nsplit = k.nsplit, .nsg = if (use_nsg) k.nsg else 4, .use_nsg = use_nsg }),
+                .body = if (k.group > 0)
+                    try rg_kernels.mixedGroupedSourceNsg(alloc, .down_prepared, classes, k.group, k.tile_major, shared_wide, false, use_nsg)
+                else
+                    try rg_kernels.mixedTextNsg(alloc, .down_prepared, classes, 0, k.group, k.tile_major, false, use_nsg),
+                .ins = &.{ "middle", "trellis", "slots", "meta" },
+                .outs = &.{"y"},
+                .header = header_text,
+            };
         },
     }
 }
@@ -1292,8 +1300,8 @@ pub fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8)
             .outs = &.{ "yg", "yu" },
             .header = try std.mem.concat(alloc, u8, &.{ header_text, project_rows.ROWS_NAX_FRAGS }),
         } else if (k.shared_smat) return .{
-            .launch = .{ .tgs = .{ @divExact(k.inter, 128), 1, 2 * nsplit }, .threads = 128, .ints = try sharedSmatInts(alloc, k.hidden, k.inter, rows, nsplit, n), .outs = try outs2(alloc, try typedOut(alloc, rows * nsplit, k.inter, .float32), try typedOut(alloc, rows * nsplit, k.inter, .float32)) },
-            .body = try sharedSmatPairBody(alloc),
+            .launch = .{ .tgs = .{ @divExact(k.inter, 128), 1, 2 * nsplit }, .threads = snax_threads, .ints = try sharedSmatInts(alloc, k.hidden, k.inter, rows, nsplit, n), .outs = try outs2(alloc, try typedOut(alloc, rows * nsplit, k.inter, .float32), try typedOut(alloc, rows * nsplit, k.inter, .float32)) },
+            .body = try sharedSmatPairBody(alloc, use_nsg),
             .ins = &.{ "xg", "xu", "tg", "tu" },
             .outs = &.{ "yg", "yu" },
             .header = try std.mem.concat(alloc, u8, &.{ header_text, project_rows.ROWS_SMAT_FRAGS }),
@@ -1325,8 +1333,8 @@ pub fn sharedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8)
             .outs = &.{"y"},
             .header = try std.mem.concat(alloc, u8, &.{ header_text, project_rows.ROWS_NAX_FRAGS }),
         } else if (k.shared_smat) return .{
-            .launch = .{ .tgs = .{ @divExact(k.hidden, 128), 1, nsplit }, .threads = 128, .ints = try sharedSmatInts(alloc, k.inter, k.hidden, rows, nsplit, n), .outs = try outs1(alloc, try typedOut(alloc, rows * nsplit, k.hidden, .float32)) },
-            .body = try sharedSmatDownBody(alloc),
+            .launch = .{ .tgs = .{ @divExact(k.hidden, 128), 1, nsplit }, .threads = snax_threads, .ints = try sharedSmatInts(alloc, k.inter, k.hidden, rows, nsplit, n), .outs = try outs1(alloc, try typedOut(alloc, rows * nsplit, k.hidden, .float32)) },
+            .body = try sharedSmatDownBody(alloc, use_nsg),
             .ins = &.{ "x", "trellis" },
             .outs = &.{"y"},
             .header = try std.mem.concat(alloc, u8, &.{ header_text, project_rows.ROWS_SMAT_FRAGS }),
@@ -1357,7 +1365,7 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     const b = try sharedPart(alloc, k, if (coded) try headerOf(alloc, k.sdec) else "");
     if (!coded) {
         comptime fuse.assertStaticThreads(32, 32);
-    } else if (!k.shared_nax) {
+    } else if (!fzUsesNsg(k)) {
         comptime fuse.assertStaticThreads(128, 128);
     }
     const full = try fuse.sourceHorizontal(alloc, a, b);
@@ -2006,7 +2014,11 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     defer _ = mlx.mlx_array_free(down);
     const sdown = try getOut(down_ov, 1);
     defer _ = mlx.mlx_array_free(sdown);
-    if (opts.keep) |k| k.hold(down, sdown, shared_down_nsplit);
+    if (opts.keep) |k| {
+        k.hold(down, sdown, shared_down_nsplit);
+        k.shared_nax_off = opts.shared_nax_off;
+        k.routed_nax_off = opts.routed_nax_off;
+    }
     if (valid_lora) |vl| if (vl.has_d) {
         const sl = opts.shared_lora.?;
         return try reduceFusedLora(s, down, rb, slots, scores, sdown, se, rows, topk, out_dtype, opts.expand, shared_down_nsplit, mid_d, sl.b_down.?, sl.scale_down, sl.sushi_down, vl.rd);
@@ -2020,7 +2032,9 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
 /// Null where the whole chain would not have been this one.
 pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, host_slots: []const u16, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, kept: Kept, bad: []const u32) anyerror!?mlx.mlx_array {
     const geo = raggedGeometry(rb, topk);
-    const ov = raggedOverrides();
+    var ov = raggedOverrides();
+    if (kept.shared_nax_off) ov.shared_nax_off = true;
+    if (kept.routed_nax_off) ov.routed_nax_off = true;
     if (kept.pre_shared or kept.down.ctx == null or kept.shared.ctx == null or bad.len == 0 or topk < 1 or !policy.modeAdmitsBank(.ungated_fused, geo, ov) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const rows = mlx.getShape(x)[0];
     const n = host_slots.len;
@@ -2069,7 +2083,8 @@ pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *cons
 /// `downFinishReduceSharedRedo`, matching `moeDecodeClampedWith` bit-for-bit without re-running `sharedExpert`.
 pub fn moeDecodeClampedPreSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, host_slots: []const u16, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, limit: c_int, kept: Kept, bad: []const u32) anyerror!?mlx.mlx_array {
     const geo = raggedGeometry(rb, topk);
-    const ov = raggedOverrides();
+    var ov = raggedOverrides();
+    if (kept.routed_nax_off) ov.routed_nax_off = true;
     if (!kept.pre_shared or kept.down.ctx == null or kept.shared.ctx == null or bad.len == 0 or topk < 1 or limit < -128 or limit > 128 or rb.prefill_only or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     if (!policy.tileMajorAdmitted(geo, ov.funnel_off)) return null;
     const rows = mlx.getShape(x)[0];
@@ -2580,6 +2595,7 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     defer _ = mlx.mlx_array_free(down);
     if (opts.keep) |k| if (opts.keep_shared_f32) |sh_f32| if (prepared and gate == null and shared != null) {
         k.holdPreShared(down, sh_f32);
+        k.routed_nax_off = opts.routed_nax_off;
     };
     if (opts.expand) |e| {
         return kernels.downFinishReduceSharedExpandWith(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared.?, e.x, e.post, e.comb, e.fp32);
