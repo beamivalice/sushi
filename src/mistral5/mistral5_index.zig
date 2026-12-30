@@ -113,12 +113,10 @@ pub fn projectBatch(s: api.Stream, x: A, w: Weights, eps: f32, need_scores: bool
     defer ops.deinit();
     const q = try @import("mistral5_forward.zig").linear(&ops, xn, w.wq_b);
     try mlp.check(q, .bfloat16, &.{ t, n_heads * 128 });
-    const zero = try api.newData(&@as(i32, 0), &.{1}, .int32);
-    defer api.free(zero);
     if (t > @divTrunc(@as(c_int, std.math.maxInt(c_int)), n_heads)) return error.TensorShape;
     var cfg: api.KernelConfig = .{ .grid = .{ 32, t * n_heads, 1 }, .group = .{ 32, 1, 1 } };
     try cfg.addOutput(&.{ t * n_heads, 132 }, .uint8);
-    const fq = try api.launch1(try mlp.kernel(specs[1]), &.{ q, zero }, &cfg);
+    const fq = try api.launch1(try mlp.kernel(specs[7]), &.{q}, &cfg);
     errdefer api.free(fq);
     const weights_raw = try mlp.linear(x, w.weights_proj);
     const weights = try @import("mistral5_forward.zig").applyLoraConsumeBase(s, weights_raw, x, w.weights_proj_lora, null);

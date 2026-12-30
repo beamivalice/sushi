@@ -2780,6 +2780,18 @@ pub const idx = struct {
         \\if(lane==0) reinterpret_cast<device float*>(dst+128)[0]=scale;
         \\for(uint i=0;i<4;i++) dst[lane+i*32]=m5_encode(a[i]/scale);
     ;
+    pub const quant0_source =
+        \\uint lane = thread_position_in_threadgroup.x, h = threadgroup_position_in_grid.y;
+        \\device uchar* dst = out + size_t(h)*132;
+        \\float a[4], peak = 1e-10f;
+        \\for(uint i=0;i<4;i++) {
+        \\    a[i]=float(x[size_t(h)*128+lane+i*32]);
+        \\    peak=max(peak,abs(a[i]));
+        \\}
+        \\float scale=m5_scale(simd_max(peak));
+        \\if(lane==0) reinterpret_cast<device float*>(dst+128)[0]=scale;
+        \\for(uint i=0;i<4;i++) dst[lane+i*32]=m5_encode(a[i]/scale);
+    ;
     pub const score_source =
         \\uint lane=thread_index_in_simdgroup, j=8*threadgroup_position_in_grid.x;
         \\uint t0=4*threadgroup_position_in_grid.y, heads=uint(N_HEADS);
@@ -3005,6 +3017,7 @@ pub const idx = struct {
         .{ .name = "sushi_m5_score_nax", .source = score_nax_source, .nax = true, .header = fp8_header, .inputs = &.{ input("q", .uint8), input("keys", .uint8), input("weights", .bfloat16), input("start", .int32) }, .outputs = &.{output("scores", .float32)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "WSCALE", .kind = .fc_int } } },
         .{ .name = "sushi_m5_quant_batch", .source = quant_batch_source, .header = fp8_header, .inputs = &.{ input("x", .bfloat16), input("meta", .int32) }, .outputs = &.{ output("slot0", .uint8), output("slot1", .uint8), output("slot2", .uint8), output("slot3", .uint8), output("slot4", .uint8), output("slot5", .uint8), output("slot6", .uint8), output("slot7", .uint8) } },
         .{ .name = "sushi_m5_score_batch", .source = score_batch_source, .header = fp8_header, .inputs = &.{ input("q", .uint8), input("keys0", .uint8), input("keys1", .uint8), input("keys2", .uint8), input("keys3", .uint8), input("keys4", .uint8), input("keys5", .uint8), input("keys6", .uint8), input("keys7", .uint8), input("weights", .bfloat16), input("meta", .int32) }, .outputs = &.{output("scores", .float32)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "WSCALE", .kind = .fc_int } } },
+        .{ .name = "sushi_m5_quant0", .source = quant0_source, .header = fp8_header, .inputs = &.{input("x", .bfloat16)}, .outputs = &.{output("out", .uint8)} },
     };
 };
 

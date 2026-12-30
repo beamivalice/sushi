@@ -2,7 +2,7 @@
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.md), [engine-arch-seam](engine-arch-seam.md), [engine-prefix-cache](engine-prefix-cache.md), [engine-expert-streaming](engine-expert-streaming.md).
 
-> Constraints: **Sushi Cooler only** (`cooler = .{ .opt_out = null }`, no MLX fallback; `87` precompiled Metal kernel specs in `src/mistral5/metallib.zig`), **`kv_quant = 8` only** (`sym_i8_gs16` DSA cache), and **`pair_major` W16 `PAIR1` only** for STQ packs (`reads_pack_order = false`).
+> Constraints: **Sushi Cooler only** (`cooler = .{ .opt_out = null }`, no MLX fallback; `88` precompiled Metal kernel specs in `src/mistral5/metallib.zig`), **`kv_quant = 8` only** (`sym_i8_gs16` DSA cache), and **`pair_major` W16 `PAIR1` only** for STQ packs (`reads_pack_order = false`).
 
 ---
 
