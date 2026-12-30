@@ -2586,10 +2586,13 @@ pub const StreamEngine = struct {
                 const chunk_max: usize = 128;
                 var total_bytes: u64 = 0;
                 var i: usize = 0;
-                var ops: [chunk_max * 4]expert_io.ReadOp = undefined;
+                var ops: [chunk_max * 6]expert_io.ReadOp = undefined;
                 var bounce_offs: [chunk_max]usize = undefined;
                 var ws1_runs: [chunk_max]ScaleRun = undefined;
                 var ws2_runs: [chunk_max]ScaleRun = undefined;
+                var direct1: [chunk_max]bool = undefined;
+                var direct2: [chunk_max]bool = undefined;
+                var mode_vals: [chunk_max * 2]u8 = undefined;
                 const expert_h_slice = std.mem.bytesAsSlice(u32, slab_bytes[b.off_expert_h..][0 .. @as(usize, lc.slots) * 4]);
                 const l_dim: usize = self.latent_dim;
 
@@ -2602,7 +2605,12 @@ pub const StreamEngine = struct {
                         const span = self.ragged_spans[self.spanIndex(moe_idx, misses[chunk_end].expert)];
                         const r1: ScaleRun = if (span.h == 0) .{ .lo = 0, .len = 0 } else try raggedScaleRun(span.ws1);
                         const r2: ScaleRun = if (span.h == 0) .{ .lo = 0, .len = 0 } else try raggedScaleRun(span.ws2);
-                        const need = std.math.add(usize, @as(usize, r1.len), @as(usize, r2.len)) catch return error.InvalidScale;
+                        const h: usize = span.h;
+                        const d1 = h != 0 and raggedScaleDirect(span.ws1, h, l_dim / 32);
+                        const d2 = h != 0 and raggedScaleDirect(span.ws2, l_dim, h / 32);
+                        direct1[ci] = d1;
+                        direct2[ci] = d2;
+                        const need = (if (d1) 0 else @as(usize, r1.len)) + (if (d2) 0 else @as(usize, r2.len));
                         if (need > self.ragged_bounce.len -| bounce_pos and chunk_end > i) break;
                         if (need > self.ragged_bounce.len -| bounce_pos) {
                             // Grow bounce if a single expert somehow exceeded initial cap.
@@ -2644,14 +2652,31 @@ pub const StreamEngine = struct {
                             total_bytes += span.w2_len;
                         }
                         const r1 = ws1_runs[ci];
-                        if (r1.len > 0) {
+                        if (direct1[ci]) {
+                            const len1: usize = span.ws1.data_len;
+                            const ws1_dst = slab_bytes[b.off_ws1 + s * b.slot_ws1 ..][0..b.slot_ws1];
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + span.ws1.mode_rel, .dst = mode_vals[ci * 2 ..][0..1] };
+                            n_ops += 1;
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + span.ws1.data_rel, .dst = ws1_dst[0..len1] };
+                            n_ops += 1;
+                            total_bytes += 1 + len1;
+                        } else if (r1.len > 0) {
                             ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + r1.lo, .dst = self.ragged_bounce[bounce_offs[ci]..][0..r1.len] };
                             n_ops += 1;
                             total_bytes += r1.len;
                         }
                         const r2 = ws2_runs[ci];
-                        if (r2.len > 0) {
-                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + r2.lo, .dst = self.ragged_bounce[bounce_offs[ci] + r1.len ..][0..r2.len] };
+                        if (direct2[ci]) {
+                            const len2: usize = span.ws2.data_len;
+                            const ws2_dst = slab_bytes[b.off_ws2 + s * b.slot_ws2 ..][0..b.slot_ws2];
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + span.ws2.mode_rel, .dst = mode_vals[ci * 2 + 1 ..][0..1] };
+                            n_ops += 1;
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + span.ws2.data_rel, .dst = ws2_dst[0..len2] };
+                            n_ops += 1;
+                            total_bytes += 1 + len2;
+                        } else if (r2.len > 0) {
+                            const bounce1: usize = if (direct1[ci]) 0 else r1.len;
+                            ops[n_ops] = .{ .fd = self.fds[span.file_idx], .offset = span.start + r2.lo, .dst = self.ragged_bounce[bounce_offs[ci] + bounce1 ..][0..r2.len] };
                             n_ops += 1;
                             total_bytes += r2.len;
                         }
@@ -2672,8 +2697,15 @@ pub const StreamEngine = struct {
                         const h: usize = span.h;
                         const r1 = ws1_runs[ci];
                         const r2 = ws2_runs[ci];
-                        try unpackRaggedScaleRun(self.ragged_bounce[bounce_offs[ci]..][0..r1.len], span.ws1, r1.lo, h, l_dim / 32, ws1_dst);
-                        try unpackRaggedScaleRun(self.ragged_bounce[bounce_offs[ci] + r1.len ..][0..r2.len], span.ws2, r2.lo, l_dim, h / 32, ws2_dst);
+                        if (direct1[ci]) {
+                            if (mode_vals[ci * 2] != 0) return error.InvalidScale;
+                        } else try unpackRaggedScaleRun(self.ragged_bounce[bounce_offs[ci]..][0..r1.len], span.ws1, r1.lo, h, l_dim / 32, ws1_dst);
+                        if (direct2[ci]) {
+                            if (mode_vals[ci * 2 + 1] != 0) return error.InvalidScale;
+                        } else {
+                            const bounce1: usize = if (direct1[ci]) 0 else r1.len;
+                            try unpackRaggedScaleRun(self.ragged_bounce[bounce_offs[ci] + bounce1 ..][0..r2.len], span.ws2, r2.lo, l_dim, h / 32, ws2_dst);
+                        }
                     }
                     i = chunk_end;
                 }
@@ -2810,6 +2842,16 @@ fn scaleRunSlice(run: []const u8, run_lo: u32, rel: u32, len: usize) error{Inval
     const end = std.math.add(usize, off, len) catch return error.InvalidScale;
     if (end > run.len) return error.InvalidScale;
     return run[off..end];
+}
+
+const ragged_direct_min_bytes: usize = 16 << 10;
+
+/// Whether a Mode-0 scale tensor is large enough to pread straight into its slot instead of
+/// bouncing through `ragged_bounce`; the 1-byte mode marker is still read and validated.
+fn raggedScaleDirect(meta: RaggedScaleMeta, rows: usize, cols: usize) bool {
+    if (meta.mode != 0 or meta.aux_len != 0 or meta.esc_count != 0) return false;
+    const total = std.math.mul(usize, rows, cols) catch return false;
+    return total >= ragged_direct_min_bytes and meta.data_len == total;
 }
 
 fn unpackRaggedScaleRun(run: []const u8, meta: RaggedScaleMeta, run_lo: u32, rows: usize, cols: usize, out: []u8) !void {
@@ -4140,6 +4182,16 @@ test "mistral5_stream: branded GlobalExpertId, LocalExpertId, and CacheSlotId en
     var big_out: [600]u16 = undefined;
     const n_uniq = try collectHitsFirst(&.{ 2, 3, 0, 1, 2 }, 4, &cached, &seen, &big_out);
     try t.expectEqualSlices(u16, &.{ 3, 1, 2, 0 }, big_out[0..n_uniq]);
+}
+
+test "mistral5_stream: ragged scale direct pread eligibility" {
+    const t = std.testing;
+    const total = 128 * 128;
+    try t.expect(raggedScaleDirect(.{ .mode = 0, .data_len = total }, 128, 128));
+    try t.expect(!raggedScaleDirect(.{ .mode = 0, .data_len = total - 1 }, 128, 128));
+    try t.expect(!raggedScaleDirect(.{ .mode = 1, .data_len = total }, 128, 128));
+    try t.expect(!raggedScaleDirect(.{ .mode = 0, .data_len = total, .esc_count = 1 }, 128, 128));
+    try t.expect(!raggedScaleDirect(.{ .mode = 0, .data_len = 64 * 24 }, 64, 24));
 }
 
 test "mistral5_stream: decodeRaggedScales Mode 1 LUT fast path, 0xFF sentinel fallback, escapes, and odd tails" {
