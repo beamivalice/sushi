@@ -348,6 +348,10 @@ pub fn parkStateShouldSync(other_active: bool, released_seats: bool, need_trim: 
     return (released_seats or !other_active) and (need_trim or pool_free > 0);
 }
 
+fn restoreEndShouldSync(other_active: bool, released_state: bool, dropped: bool, pool_free: u64) bool {
+    return parkStateShouldSync(other_active, released_state, dropped, pool_free);
+}
+
 /// Speculative rows past `prompt + max_tokens` billed for `slot` on `xfm`.
 pub fn slotPastEnd(slot: *const Slot, xfm: *const Trunk) u64 {
     return bills_policy.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.has_mtp });
@@ -1073,15 +1077,22 @@ pub fn restoreResume(comptime H: type, slot: *Slot, xfm: *Trunk) void {
 }
 
 /// Shared seated/single-row `restoreEnd` lifecycle: preserves latched MLX errors, clears and resets on cold
-/// miss (`slot.cache.step == 0`), shrinks or drops oversized parked reserves on hit, trims
-/// the engine pool, unbinds multi-row seat lend, and syncs static-ledger `.parked`.
+/// miss (`slot.cache.step == 0`), shrinks or drops oversized parked reserves on hit, drains and trims
+/// the engine pool when releasing held state or when no other seat is active, unbinds multi-row seat lend,
+/// and syncs static-ledger `.parked`.
 pub fn restoreEnd(comptime H: type, slot: *Slot, xfm: *Trunk) void {
+    restoreEndWith(H, slot, xfm, mlx.engine.poolFree(), syncAndTrim);
+}
+
+fn restoreEndWith(comptime H: type, slot: *Slot, xfm: *Trunk, pool_free: u64, comptime onSync: fn () void) void {
     const m = H.modelOf(xfm) orelse return;
     if (H.servesMulti(m)) H.assertBound(m, slot);
     const had = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had);
     var dropped = false;
+    var released_state = false;
     if (slot.cache.step == 0) {
+        released_state = H.heldBytes(m) > 0;
         H.clearLiveAndReset(slot, m);
         dropped = true;
     } else {
@@ -1094,10 +1105,12 @@ pub fn restoreEnd(comptime H: type, slot: *Slot, xfm: *Trunk) void {
                 slot.cache.step = 0;
                 slot.moe_seq_offset.* = 0;
                 dropped = true;
+                released_state = true;
             }
         };
     }
-    if (dropped or mlx.engine.poolFree() > 0) syncAndTrim();
+    const other_active = H.servesMulti(m) and H.otherActive(m, slot);
+    if (restoreEndShouldSync(other_active, released_state, dropped, pool_free)) onSync();
     if (H.servesMulti(m)) H.unbind(m);
     slot.model.syncParked();
 }
@@ -1138,6 +1151,14 @@ pub fn SeatedPrefix(comptime H: type) type {
             }
             pub fn unbind(m: H.Model) void {
                 m.unbind(null);
+            }
+            pub fn otherActive(m: H.Model, slot: *Slot) bool {
+                const ModelT = @typeInfo(H.Model).pointer.child;
+                if (comptime !@hasField(ModelT, "seats")) return false;
+                if (!m.serves_requests) return false;
+                const cur = H.slotRequest(slot);
+                for (m.seats) |*seat| if (seat.holder != null and seat.holder != cur) return true;
+                return false;
             }
         };
 
@@ -3802,6 +3823,265 @@ test "group_sched: parkStateShouldSync defers GPU drain while other seats decode
     try testing.expect(parkStateShouldSync(false, false, true, 0));
     try testing.expect(parkStateShouldSync(false, false, false, 4096));
     try testing.expect(!parkStateShouldSync(false, false, false, 0));
+}
+
+test "group_sched: restoreEnd defers its GPU drain and trim while another seat decodes" {
+    try testing.expect(!restoreEndShouldSync(true, false, true, 8 << 20));
+    try testing.expect(!restoreEndShouldSync(true, false, false, 8 << 20));
+    try testing.expect(restoreEndShouldSync(true, true, true, 0));
+    try testing.expect(restoreEndShouldSync(true, true, false, 4096));
+    try testing.expect(!restoreEndShouldSync(true, true, false, 0));
+    try testing.expect(restoreEndShouldSync(false, false, true, 0));
+    try testing.expect(restoreEndShouldSync(false, false, false, 4096));
+    try testing.expect(!restoreEndShouldSync(false, false, false, 0));
+}
+
+test "group_sched: restoreEndWith queries heldBytes before reset, defers while another seat is active, and drains on held drop or sole seat" {
+    const MockModel = struct {
+        serves_multi: bool = true,
+        other_active: bool = false,
+        held_bytes: u64 = 0,
+        reserve_fails: bool = false,
+        stores_exceed: bool = false,
+        bound: bool = true,
+        clears: usize = 0,
+        unbinds: usize = 0,
+        held_read_before_clear: bool = false,
+    };
+    const S = struct {
+        var model_ptr: ?*MockModel = null;
+        var syncs: usize = 0;
+        var parked_syncs: usize = 0;
+
+        fn onSync() void {
+            syncs += 1;
+        }
+        fn syncParkedCb(_: *anyopaque) callconv(.c) void {
+            parked_syncs += 1;
+        }
+        const Hooks = struct {
+            pub const log_tag = "[test-restore]";
+            pub fn modelOf(_: *Trunk) ?*MockModel {
+                return model_ptr;
+            }
+            pub fn servesMulti(m: *MockModel) bool {
+                return m.serves_multi;
+            }
+            pub fn assertBound(m: *MockModel, _: *Slot) void {
+                std.debug.assert(m.bound);
+            }
+            pub fn clearLiveAndReset(_: *Slot, m: *MockModel) void {
+                m.clears += 1;
+                m.held_bytes = 0;
+            }
+            pub fn reserveSlot(m: *MockModel, _: *Slot, _: *Trunk) !void {
+                if (m.reserve_fails) return error.OutOfMemory;
+            }
+            pub fn heldBytes(m: *MockModel) u64 {
+                if (m.clears == 0) m.held_read_before_clear = true;
+                return m.held_bytes;
+            }
+            pub fn storesExceed(m: *MockModel, _: usize) bool {
+                return m.stores_exceed;
+            }
+            pub fn unbind(m: *MockModel) void {
+                m.bound = false;
+                m.unbinds += 1;
+            }
+            pub fn otherActive(m: *MockModel, _: *Slot) bool {
+                return m.other_active;
+            }
+        };
+    };
+
+    var xfm = @import("test_support.zig").testTrunk("test");
+    xfm.config = .{ .model_type = "test" };
+
+    // 1. Cold miss with held == 0 and another seat active: defers sync, still clears, unbinds, and syncs parked.
+    {
+        var m: MockModel = .{ .other_active = true, .held_bytes = 0 };
+        S.model_ptr = &m;
+        S.syncs = 0;
+        S.parked_syncs = 0;
+        var box: TestSlotBox = .{};
+        var slot = box.view();
+        slot.model = .{ .raw = @ptrCast(&m), .sync_parked = S.syncParkedCb };
+        restoreEndWith(S.Hooks, &slot, &xfm, 4 << 20, S.onSync);
+        try testing.expect(m.held_read_before_clear);
+        try testing.expectEqual(@as(usize, 1), m.clears);
+        try testing.expectEqual(@as(usize, 0), S.syncs);
+        try testing.expectEqual(@as(usize, 1), m.unbinds);
+        try testing.expectEqual(@as(usize, 1), S.parked_syncs);
+    }
+
+    // 2. Cold miss with held > 0 and another seat active: reads heldBytes before reset clears it, so drains.
+    {
+        var m: MockModel = .{ .other_active = true, .held_bytes = 64 << 20 };
+        S.model_ptr = &m;
+        S.syncs = 0;
+        var box: TestSlotBox = .{};
+        var slot = box.view();
+        restoreEndWith(S.Hooks, &slot, &xfm, 0, S.onSync);
+        try testing.expect(m.held_read_before_clear);
+        try testing.expectEqual(@as(usize, 1), m.clears);
+        try testing.expectEqual(@as(u64, 0), m.held_bytes);
+        try testing.expectEqual(@as(usize, 1), S.syncs);
+    }
+
+    // 3. Cold miss as sole active seat (`other_active == false`): drains even when held == 0 and pool_free == 0.
+    {
+        var m: MockModel = .{ .other_active = false, .held_bytes = 0 };
+        S.model_ptr = &m;
+        S.syncs = 0;
+        var box: TestSlotBox = .{};
+        var slot = box.view();
+        restoreEndWith(S.Hooks, &slot, &xfm, 0, S.onSync);
+        try testing.expectEqual(@as(usize, 1), S.syncs);
+    }
+
+    // 4. Single-row load (`serves_multi == false`): never defers even if `otherActive` reports true, and never unbinds.
+    {
+        var m: MockModel = .{ .serves_multi = false, .other_active = true, .held_bytes = 0 };
+        S.model_ptr = &m;
+        S.syncs = 0;
+        var box: TestSlotBox = .{};
+        var slot = box.view();
+        restoreEndWith(S.Hooks, &slot, &xfm, 4096, S.onSync);
+        try testing.expectEqual(@as(usize, 1), S.syncs);
+        try testing.expectEqual(@as(usize, 0), m.unbinds);
+    }
+
+    // 5. Cache hit (`step > 0`), `reserveSlot` succeeds, another seat active: defers sync even with pool_free > 0.
+    {
+        var m: MockModel = .{ .other_active = true, .held_bytes = 16 << 20 };
+        S.model_ptr = &m;
+        S.syncs = 0;
+        var box: TestSlotBox = .{};
+        box.cache.step = 128;
+        box.moe_seq_offset = 128;
+        var slot = box.view();
+        restoreEndWith(S.Hooks, &slot, &xfm, 8 << 20, S.onSync);
+        try testing.expectEqual(@as(usize, 0), m.clears);
+        try testing.expectEqual(@as(usize, 128), box.cache.step);
+        try testing.expectEqual(@as(usize, 0), S.syncs);
+    }
+
+    // 6. Cache hit (`step > 0`), `reserveSlot` fails and `storesExceed` triggers cold fallback (even with held == 0):
+    // clears live state, zeroes step/offset, and drains even while another seat is active.
+    {
+        var m: MockModel = .{ .other_active = true, .held_bytes = 0, .reserve_fails = true, .stores_exceed = true };
+        S.model_ptr = &m;
+        S.syncs = 0;
+        var box: TestSlotBox = .{};
+        box.cache.step = 128;
+        box.moe_seq_offset = 128;
+        var slot = box.view();
+        restoreEndWith(S.Hooks, &slot, &xfm, 0, S.onSync);
+        try testing.expectEqual(@as(usize, 1), m.clears);
+        try testing.expectEqual(@as(usize, 0), box.cache.step);
+        try testing.expectEqual(@as(usize, 0), box.moe_seq_offset);
+        try testing.expectEqual(@as(usize, 1), S.syncs);
+    }
+
+    // 7. Cache hit (`step > 0`), `reserveSlot` fails but state fits bill/stores: keeps state and defers sync.
+    {
+        var m: MockModel = .{ .other_active = true, .held_bytes = 1024, .reserve_fails = true, .stores_exceed = false };
+        S.model_ptr = &m;
+        S.syncs = 0;
+        var box: TestSlotBox = .{};
+        box.cache.step = 128;
+        box.moe_seq_offset = 128;
+        var slot = box.view();
+        slot.ledger_state_bytes = 4096;
+        restoreEndWith(S.Hooks, &slot, &xfm, 8 << 20, S.onSync);
+        try testing.expectEqual(@as(usize, 0), m.clears);
+        try testing.expectEqual(@as(usize, 128), box.cache.step);
+        try testing.expectEqual(@as(usize, 0), S.syncs);
+    }
+}
+
+test "group_sched: SeatedPrefix.Restore.otherActive distinguishes active seats from parked seats, self, unseated, and single-row" {
+    const MockReq = struct {
+        pos: usize = 0,
+        seat: ?u8 = null,
+    };
+    const MockSeat = struct {
+        holder: ?*MockReq = null,
+        req: MockReq = .{},
+    };
+    const SeatedModel = struct {
+        serves_requests: bool = true,
+        seats: []MockSeat = &.{},
+        pub const Lent = struct {
+            pub fn end(_: @This()) void {}
+        };
+    };
+    const SeatlessModel = struct {
+        serves_requests: bool = true,
+        pub const Lent = struct {
+            pub fn end(_: @This()) void {}
+        };
+    };
+    const State = struct {
+        var cur_req: ?*MockReq = null;
+    };
+    const SeatedHooks = struct {
+        pub const Model = *SeatedModel;
+        pub const log_tag = "[mock-seated]";
+        pub const prefix = struct {};
+        pub fn modelOf(_: *const Trunk) ?Model {
+            return null;
+        }
+        pub fn slotRequest(_: *Slot) ?*MockReq {
+            return State.cur_req;
+        }
+    };
+    const SeatlessHooks = struct {
+        pub const Model = *SeatlessModel;
+        pub const log_tag = "[mock-seatless]";
+        pub const prefix = struct {};
+        pub fn modelOf(_: *const Trunk) ?Model {
+            return null;
+        }
+        pub fn slotRequest(_: *Slot) ?*MockReq {
+            return State.cur_req;
+        }
+    };
+
+    var box: TestSlotBox = .{};
+    var slot = box.view();
+    var req_cur: MockReq = .{ .seat = 1 };
+    var req_other: MockReq = .{ .seat = 0 };
+    var seats = [_]MockSeat{
+        .{ .holder = null, .req = .{ .pos = 512, .seat = 0 } }, // parked seat (holder == null)
+        .{ .holder = null, .req = .{ .pos = 0, .seat = 1 } },
+    };
+    var m: SeatedModel = .{ .serves_requests = true, .seats = &seats };
+
+    // Parked seat (holder == null, pos > 0) + empty seat -> false.
+    State.cur_req = &req_cur;
+    try testing.expect(!SeatedPrefix(SeatedHooks).Restore.otherActive(&m, &slot));
+
+    // Parked seat 0 + self holding seat 1 -> false.
+    seats[1].holder = &req_cur;
+    try testing.expect(!SeatedPrefix(SeatedHooks).Restore.otherActive(&m, &slot));
+
+    // Active other seat 0 + self holding seat 1 -> true.
+    seats[0].holder = &req_other;
+    try testing.expect(SeatedPrefix(SeatedHooks).Restore.otherActive(&m, &slot));
+
+    // Unseated / null slot request while seat 0 is active -> true.
+    State.cur_req = null;
+    try testing.expect(SeatedPrefix(SeatedHooks).Restore.otherActive(&m, &slot));
+
+    // Single-row load (`serves_requests == false`) -> false even if seat holder is non-null.
+    m.serves_requests = false;
+    State.cur_req = &req_cur;
+    try testing.expect(!SeatedPrefix(SeatedHooks).Restore.otherActive(&m, &slot));
+
+    // Model without `seats` field -> false.
+    var seatless: SeatlessModel = .{};
+    try testing.expect(!SeatedPrefix(SeatlessHooks).Restore.otherActive(&seatless, &slot));
 }
 
 test "group_sched: fillTemplateSlotBounds converts raw confidence logits via sigmoid into (0, 1) probabilities" {
