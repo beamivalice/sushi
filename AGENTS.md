@@ -2,7 +2,7 @@ The engine is your own code base and you will keep working on this, any defect y
 
 # Sushi — Agent & Project Guide
 
-A native Zig inference server for Apple Silicon (version `2.0.0-preview2` in `build.zig.zon`; Zig 0.17.1; macOS 26.2+, M1+),
+A native Zig inference server for Apple Silicon (version `2.0.0` in `build.zig.zon`; Zig 0.17.1; macOS 26.2+, M1+),
 OpenAI/Anthropic/Gemini HTTP, no serve-time Python; a detached fork of `ddalcu/mlx-serve`, and its guest engine
 (`libsushi_engine.dylib`). **Sushi Cooler** (`src/tensor/`, precompiled `sushi.metallib`) is the sole Metal engine
 (zero MLX).
