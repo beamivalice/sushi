@@ -224,47 +224,6 @@ const Spec = struct {
         );
     }
 
-    pub const SoloVerify = struct {
-        const Match = @import("../mtp_lookup.zig").BurstMatch;
-        const narrow = hy4_config.verify_rows_max - 1;
-
-        // An absolute marker is only used in a private, single-request A/B test.
-        fn enabled() bool {
-            const value = std.c.getenv("SUSHI_HY4_DFLY_SOLO") orelse return true;
-            if (value[0] == '/') return std.c.access(value, 0) == 0;
-            return std.mem.eql(u8, std.mem.span(value), "1");
-        }
-
-        pub fn startFull(p: *const drafter_rows.Policy, block: u32, remaining: ?u32, room: ?u32) bool {
-            return block == narrow and p.range.max_rows == block + 1 and !p.range.floored() and
-                !p.cost.streamed and (remaining orelse 0) > block and (room orelse block + 1) > block and enabled();
-        }
-
-        // Delay only the first three serial measurements. Require both a high
-        // commit rate and a wall-time margin, and recheck after every block.
-        pub fn deferProbe(p: *const drafter_rows.Policy) bool {
-            const g = &p.gate;
-            if (p.range.floored() or p.cost.streamed or g.mode != .rounds or g.owed != 0 or
-                g.serial_ms != null or g.window < g.cfg.window_rounds or g.since_probe >= 384 or
-                g.since_probe < g.window *| 5 or p.low_stages != 0 or g.trial or g.strike) return false;
-            return g.ms > 0 and g.tokens > 0 and g.ms < 0.85 * g.tokens * @as(f64, p.cost.plain_ms) and enabled();
-        }
-
-        pub fn burst(bm: Match, proposed: usize, idle: u32, proven: bool) usize {
-            // A resynced cursor may only match punctuation. Stay within the
-            // narrow verify window until the match spans three 4-grams.
-            if (proposed <= narrow or bm.from_prediction or bm.match.suffix >= 12) return proposed;
-            if (idle == 0 and proven and bm.tier == .cursor_direct) return proposed;
-            return if (enabled()) narrow else proposed;
-        }
-    };
-
-    pub fn pushSampledVerify(xfm: *Trunk, sampling: @import("../sampler.zig").SamplingParams) ?@import("../arch/prefix_controller.zig").ScopedOptBool {
-        const m = hy4_state.ofConst(xfm).model orelse return null;
-        const enable = !drafter_round.burstStrictExact(sampling) and !tp.on() and m.tp_shard == null;
-        return @import("../arch/prefix_controller.zig").ScopedOptBool.push(&m.sampled_verify, enable);
-    }
-
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
         const m = hy4_state.ofConst(xfm).model orelse return null;
         const p = m.plans orelse return null;
@@ -581,14 +540,6 @@ test "hy4_drafter: burstArm unlocks 64-row wide verify only on unseeded sampled 
     const seeded: sampler_mod.SamplingParams = .{ .temperature = 0.8, .seed = 7 };
     const topk1: sampler_mod.SamplingParams = .{ .temperature = 0.8, .top_k = 1 };
 
-    m.sampled_verify = null;
-    for ([_]sampler_mod.SamplingParams{ sampled, greedy, seeded, topk1 }, 0..) |params, i| {
-        const guard = Kit.Hooks.pushSampledVerify(&trunk, params).?;
-        try t.expectEqual(@as(?bool, i == 0), m.sampled_verify);
-        guard.end();
-        try t.expect(m.sampled_verify == null);
-    }
-
     // Without drafter loaded, burstArm returns null.
     try t.expectEqual(@as(?drafter_round.BurstArm, null), burstArm(&trunk, sampled));
 
@@ -639,51 +590,4 @@ test "hy4_drafter: burstArm unlocks 64-row wide verify only on unseeded sampled 
     m.plans = &plans;
     defer m.plans = null;
     try t.expectEqual(@as(?usize, hy4_config.verify_rows_max), Spec.narrowVerifyMax(&trunk));
-}
-
-test "hy4 solo verify respects remaining tokens, thinking room, width and plain probes" {
-    const t = std.testing;
-    const v = Kit.Hooks.SoloVerify;
-    var p = drafter_rows.Policy.initWithPriors(.{}, 7, .{ .plain_ms = 15 });
-    try t.expect(v.startFull(&p, 7, 8, null));
-    try t.expect(!v.startFull(&p, 7, 7, null));
-    try t.expect(!v.startFull(&p, 7, 8, 7));
-    p.range.max_rows = 6;
-    try t.expect(!v.startFull(&p, 7, 10, null));
-    p.range.max_rows = 8;
-    for (0..8) |_| p.gate.observeRound(45, 7);
-    try t.expect(v.deferProbe(&p));
-    p.gate.since_probe = 39;
-    try t.expect(!v.deferProbe(&p));
-    p.gate.since_probe = 384;
-    try t.expect(!v.deferProbe(&p));
-    p.gate.since_probe = 56;
-    p.low_stages = 1;
-    try t.expect(!v.deferProbe(&p));
-    p.low_stages = 0;
-    p.cost.streamed = true;
-    try t.expect(!v.deferProbe(&p));
-    p.cost.streamed = false;
-    p.gate.serial_ms = 20;
-    try t.expect(!v.deferProbe(&p));
-    p.gate.serial_ms = null;
-    p.gate.ms = 60 * p.gate.tokens;
-    try t.expect(!v.deferProbe(&p));
-}
-
-test "hy4 solo burst narrows only uncertain copies and never grows an existing proposal" {
-    const t = std.testing;
-    const v = Kit.Hooks.SoloVerify;
-    const ids: [63]u32 = @splat(1);
-    var m: v.Match = .{ .match = .{ .draft = &ids, .suffix = 8 }, .tier = .cursor_resync, .available = 63 };
-    try t.expectEqual(@as(usize, 7), v.burst(m, 31, 1, true));
-    for (0..8) |n| try t.expectEqual(n, v.burst(m, n, 1, false));
-    m.tier = .cursor_direct;
-    try t.expectEqual(@as(usize, 31), v.burst(m, 31, 0, true));
-    try t.expectEqual(@as(usize, 7), v.burst(m, 31, 1, true));
-    m.from_prediction = true;
-    try t.expectEqual(@as(usize, 31), v.burst(m, 31, 1, false));
-    m.from_prediction = false;
-    m.match.suffix = 12;
-    try t.expectEqual(@as(usize, 31), v.burst(m, 31, 1, false));
 }
