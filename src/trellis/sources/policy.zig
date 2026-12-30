@@ -400,7 +400,12 @@ pub const SIMD_SCALAR_TUNED = [_]SimdTuned{
     .{ .in_dim = 5120, .out_dim = 64640, .groups = 1, .kph = 2, .nsplit = 1 },
     .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1 },
     .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 2, .nsplit = 2 },
-    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
+    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 8 },
+    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 2, .nsplit = 10 },
+    .{ .in_dim = 5120, .out_dim = 2304, .groups = 1, .kph = 2, .nsplit = 10 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 2, .nsplit = 4 },
+    .{ .in_dim = 1280, .out_dim = 4096, .groups = 1, .kph = 2, .nsplit = 5 },
+    .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 2 },
 };
 
 /// Tuned `(kph, nsplit)` pair for the NAX dense-rows arm.
@@ -2086,9 +2091,11 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         try t.expectEqual(@as(c_int, 16), rowsMax(exact_wide, p, .{}));
         try t.expectEqual(@as(c_int, 8), exactRowsMax(p, .{}));
         try t.expectEqual(@as(c_int, 8), rowsMax(.{ .exact = true }, p, .{}));
-        // Untuned trunk shapes at rows <= 8 stay on the generic scalar fallback (!smat, tgrp=2, kph=4).
+        // Tuned 5120-hidden trunk shapes at rows <= 8 use SIMD_SCALAR_TUNED; untuned shapes stay on generic fallback.
         const g4 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, true, null, .{});
-        try t.expect(!g4.nax and !g4.smat and g4.tgrp == 2 and g4.kph == 4);
+        try t.expect(!g4.nax and !g4.smat and g4.tgrp == 4 and g4.kph == 2 and g4.nsplit == 10);
+        const g4_u = rowsGeometry(5120, 1536, 4, 1, 80, exact_wide, p, true, null, .{});
+        try t.expect(!g4_u.nax and !g4_u.smat and g4_u.tgrp == 2 and g4_u.kph == 4);
         const g_lm8 = rowsGeometry(2560, 248320, 8, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(!g_lm8.nax and !g_lm8.smat and g_lm8.tgrp == 4 and g_lm8.kph == 2 and g_lm8.nsplit == 1 and rowsFolds(g_lm8));
         // Trunk & lm_head shapes at rows 9..16 engage ROWS_SMAT (`tgrp = 4, kph = 1`).

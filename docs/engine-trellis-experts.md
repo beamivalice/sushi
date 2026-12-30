@@ -79,7 +79,7 @@ Key policy constants and rules:
   - Non-`Class.d` (e.g. M5 Max `Class.s`): `17..24 * E` -> `.bm32_bn64` (`32×16×32`, 4 SGs, 0 B TG);
     `> 24 * E` -> `.bm64_bn64_8sg` (8 SGs, 16 KiB TG).
 - **Dense-rows tables:** `NAX_TUNED`, `NAX_ULTRA_K4`, `NAX_ULTRA_K5`, `NAX_ULTRA_K6`, `NAX_ULTRA_K6_WIDE`,
-  `SIMD_TUNED`, and `SIMD_SCALAR_TUNED` hold per-shape `(kph, nsplit)` pairs; `NAX_ULTRA_SCALAR_R1` explicitly lists
+  `SIMD_TUNED`, and `SIMD_SCALAR_TUNED` (including non-NAX Qwen4 and 5120-hidden DSv4.1 trunk shapes) hold per-shape `(kph, nsplit)` pairs; `NAX_ULTRA_SCALAR_R1` explicitly lists
   wide 3072-hidden shapes routed to scalar SIMD at `rows == 1` on `Class.d`; shared-expert shapes stay off
   `NAX_TUNED`/`SIMD_TUNED` so `shared_trellis` receives `kph == 1` and `nsplit >= 2`.
 
