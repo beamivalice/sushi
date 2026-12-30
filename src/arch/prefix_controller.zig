@@ -1880,6 +1880,18 @@ pub fn PointPrefix(comptime Spec: type) type {
             return Ctrl.rollbackLive(hc, m, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, ram_match);
         }
 
+        pub fn borrowCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, cp: *const ssm_cache.SSMCheckpoint) !?ssm_cache.SSMCheckpoint {
+            const m = modelOfTrunk(xfm) orelse return null;
+            const r = Spec.requestOf(ctx) orelse return null;
+            const lent = m.lendFor(r) orelse return null;
+            defer lent.end();
+            for (r.live_points.items) |*p| {
+                if (p.pos == cp.pos) return try captureLive(allocator, m, p);
+            }
+            if (r.pos == cp.pos) return try capture(allocator, m, cp.pos);
+            return null;
+        }
+
         pub fn captureKept(allocator: std.mem.Allocator, m: State, pos: usize) !ssm_cache.SSMCheckpoint {
             const r = try m.liveReqConst();
             if (r.pos != pos) return Spec.CachePositionMismatch;
@@ -1889,6 +1901,9 @@ pub fn PointPrefix(comptime Spec: type) type {
         }
 
         pub fn capture(allocator: std.mem.Allocator, m: State, pos: usize) !ssm_cache.SSMCheckpoint {
+            const has_wide = comptime @hasDecl(mlx, "engine") and @hasDecl(mlx.engine, "widePhase");
+            const owned = if (has_wide) mlx.engine.widePhase() else {};
+            defer if (has_wide) owned.end();
             const points = try allocator.alloc(Point, Spec.modelLayers(m));
             defer allocator.free(points);
             try m.capturePoint(points);
@@ -4245,4 +4260,149 @@ test "PointPrefix.Live.publishWithChain preserves sole pre-media anchor across p
         try testing.expectEqual(@as(usize, 1400), live.points.items[default_live_point_cap - 1].pos);
         try testing.expectEqualSlices(usize, &.{ 300, 700 }, m.released_positions.items);
     }
+}
+
+test "PointPrefix.capture enters widePhase before calling capturePoint" {
+    const FakeWide = struct {
+        var active: bool = false;
+        var entered: usize = 0;
+        var exited: usize = 0;
+        const Handle = struct {
+            pub fn end(_: Handle) void {
+                active = false;
+                exited += 1;
+            }
+        };
+        pub fn widePhase() Handle {
+            active = true;
+            entered += 1;
+            return .{};
+        }
+    };
+    FakeWide.active = false;
+    FakeWide.entered = 0;
+    FakeWide.exited = 0;
+    const MockArr = struct { ctx: ?*anyopaque = null };
+    const MockSnap = struct {
+        conv_state: MockArr = .{},
+        ssm_state: MockArr = .{},
+        initialized: bool = false,
+    };
+    const MockCp = struct {
+        pos: usize = 0,
+        layers: []MockSnap = &.{},
+        pub fn deinit(self: *@This(), a: std.mem.Allocator) void {
+            a.free(self.layers);
+        }
+    };
+    const MockModel = struct {
+        placeholder: ?MockArr = MockArr{ .ctx = @ptrFromInt(8) },
+        saw_wide: bool = false,
+        pub fn capturePoint(self: *@This(), _: [][1]?MockArr) !void {
+            self.saw_wide = FakeWide.active;
+            return error.StopAfterCheck;
+        }
+    };
+    const MockSpec = struct {
+        pub const deps = .{
+            .mlx = struct {
+                pub const mlx_array = MockArr;
+                pub const mlx_stream = void;
+                pub const engine = FakeWide;
+                pub fn mlx_array_new() MockArr {
+                    return .{};
+                }
+                pub fn mlx_array_set(dst: *MockArr, src: MockArr) c_int {
+                    dst.* = src;
+                    return 0;
+                }
+                pub fn check(_: c_int) !void {}
+                pub fn mlx_array_free(_: MockArr) c_int {
+                    return 0;
+                }
+            },
+            .trunk = struct {
+                pub const Trunk = struct {};
+                pub const ForwardCtx = struct {};
+                pub const KVCache = struct {};
+            },
+            .pc = struct {
+                pub const HotPrefixCache = struct {};
+                pub const MediaStamp = struct {};
+                pub const MediaSpan = struct {};
+                pub const RamMatch = struct {};
+                pub const LookupResult = struct {};
+            },
+            .kv_disk_cache = struct {
+                pub const DiskTier = struct {};
+                pub const RestoredRows = struct {};
+                pub const MediaLimits = struct {};
+                pub const MIN_PERSIST_TOKENS: usize = 1024;
+            },
+            .ssm_cache = struct {
+                pub const SSMCheckpoint = MockCp;
+                pub const SSMCacheEntrySnapshot = MockSnap;
+            },
+            .live_points = struct {
+                pub const Stage = enum { chunk, prompt_end, shared_prompt, decode };
+            },
+            .prefix_arch = struct {
+                pub const RamBacking = enum { snapshots, seats };
+            },
+            .pool_class = struct {},
+            .restore_dump = struct {},
+            .prefix_vfs_tensors = struct {},
+            .model = struct {
+                pub const ModelConfig = struct {};
+            },
+            .kv_quant = struct {
+                pub const KVQuantConfig = struct {};
+            },
+        };
+        pub const Model = MockModel;
+        pub const Request = struct {};
+        pub const LivePoint = struct { pos: usize = 0 };
+        pub const point_arrays: usize = 1;
+        pub const max_state_arrays: usize = 1;
+        pub const max_layers: usize = 1;
+        pub const per_layer: usize = 1;
+        pub const snap_slots = [1][2]?usize{.{ 0, null }};
+        pub const arch_field = "mock";
+        pub const state_mod = struct {
+            pub const State = struct { model: ?*MockModel = null };
+        };
+        pub const log_tag = "[mock]";
+        pub const disk_log_name = "mock";
+        pub const record_point_cap: u32 = 8;
+        pub const ram_tier_max_bytes: u64 = 1024;
+        pub const CachePositionMismatch = error.CachePositionMismatch;
+        pub const CheckpointPlaceholder = error.CheckpointPlaceholder;
+        pub const CheckpointMismatch = error.CheckpointMismatch;
+        pub const PointMismatch = error.PointMismatch;
+        pub const KvWidthUnsupported = error.KvWidthUnsupported;
+        pub fn modelLayers(_: *const MockModel) usize {
+            return 1;
+        }
+        pub fn requestOf(_: *const struct {}) ?*Request {
+            return null;
+        }
+        pub fn acceptsDiskKv(_: struct {}) bool {
+            return true;
+        }
+        pub fn stateArrays(_: anytype, out: *[1]MockArr) []const MockArr {
+            return out[0..0];
+        }
+        pub fn addPoints(_: anytype, _: *const Request, _: usize) !void {}
+        pub fn addRequest(_: anytype, _: *const Request, _: usize) !void {}
+        pub fn requestHeldBytes(_: *const Request) u64 {
+            return 0;
+        }
+    };
+    const PP = PointPrefix(MockSpec);
+    var m: MockModel = .{};
+    try @import("../test_expect.zig").expectError(error.StopAfterCheck, PP.capture(testing.allocator, &m, 4096));
+    try testing.expect(m.saw_wide);
+    try testing.expectEqual(@as(usize, 1), FakeWide.entered);
+    try testing.expectEqual(@as(usize, 1), FakeWide.exited);
+    try testing.expect(!FakeWide.active);
 }

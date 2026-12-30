@@ -121,6 +121,7 @@ pub const restorePointModel = P.restorePointModel;
 pub const ramBacking = P.ramBacking;
 pub const parkedSeatBytes = P.parkedSeatBytes;
 pub const captureCheckpoint = P.captureCheckpoint;
+pub const borrowCheckpoint = P.borrowCheckpoint;
 pub const writeThrough = P.writeThrough;
 pub const writeEndPoint = P.writeEndPoint;
 pub const flushLive = P.flushLive;

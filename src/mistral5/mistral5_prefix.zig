@@ -331,6 +331,19 @@ pub fn dropLentRows(cp: *Checkpoint) void {
     cp.lean = true;
 }
 
+pub fn borrowCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, cp: *const Checkpoint) !?Checkpoint {
+    if (!cp.lean or cp.isReleased() or cp.tp_snap_id != 0) return null;
+    const m = try fwd_call.of(xfm);
+    const r = fwd_call.modelRequest(m, ctx);
+    if (r.offload_rt != null) return null;
+    const scope = api.enter(fwd_call.modelStream(m));
+    defer scope.end();
+    var point = try trunk.shareSsmCheckpoint(a, cp);
+    errdefer point.deinit(a);
+    _ = try lendRowsForWriteThrough(r, &point);
+    return point;
+}
+
 pub fn captureRequest(a: Allocator, r: State, pos: usize, s: api.Stream) !Checkpoint {
     return captureRequestWithKv(a, r, pos, s, true);
 }
@@ -1225,6 +1238,38 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
             try stateDigest(&dst, &got, s);
             try t.expectEqualSlices(u8, &want_digest, &got.finalResult());
         }
+
+        // The on-disk point wins a tie with a loan. A failed stepped read can still use the loan.
+        var dst = native.Request{ .spec = spec, .dim = dim, .mtp_enabled = true, .limit = 1024 };
+        defer dst.deinit();
+        var dst_kv = try trunk.KVCache.init(a, 0);
+        defer dst_kv.deinit();
+        var loan = [_]Checkpoint{try captureRequest(a, &src, pos, s)};
+        defer loan[0].deinit(a);
+        try hc.entries.append(a, .{
+            .tokens = tokens[0..pos],
+            .has_tools = false,
+            .quant_config = empty_kv.config,
+            .snapshot = try empty_kv.snapshot(),
+            .ssm_checkpoints = &loan,
+            .kv_bytes = 0,
+            .last_used = 0,
+        });
+        defer {
+            var entry = hc.entries.pop().?;
+            entry.snapshot.deinit();
+        }
+        var offset: usize = 0;
+        const rec = @import("../arch/prefix.zig").recurrent("mistral5", &dst);
+        const first = try hc.lookupImpl(&dst_kv, &offset, rec, s, tokens[0 .. pos + 1], false, 0, null, &.{}, null, 1, false, &.{}, .stepped);
+        try t.expect(first.pending);
+        try t.expect(hc.finishRestore(&offset, error.InputOutput) == null);
+        const fallback = try hc.lookupImpl(&dst_kv, &offset, rec, s, tokens[0 .. pos + 1], false, 0, null, &.{}, null, 1, false, &.{}, .off);
+        try t.expectEqual(pos, fallback.matched);
+        try t.expect(!fallback.checked_out and fallback.disk_restore == null);
+        var got = Hash.init(.{});
+        try stateDigest(&dst, &got, s);
+        try t.expectEqualSlices(u8, &want_digest, &got.finalResult());
     }
 
     // 2. SSD-only HotPrefixCache (ram_enabled = false, 0-entry KVCache, background writer armed):
@@ -1740,6 +1785,13 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
         try key.print(allocator, "tp{d}", .{tp_size});
     }
     return try key.toOwnedSlice(allocator);
+}
+
+test "shared prefill: a lean TP point cannot borrow local rows under its peer snapshot ID" {
+    var xfm = @import("../test_support.zig").testTrunk("mistral5");
+    const ctx: trunk.ForwardCtx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    const cp: Checkpoint = .{ .pos = 4096, .layers = &.{}, .lean = true, .tp_snap_id = 1, .tp_snap_epoch = 2 };
+    try std.testing.expect(try borrowCheckpoint(std.testing.allocator, &xfm, &ctx, &cp) == null);
 }
 
 test "mistral5 prefix: defer_checkpoint_rows keeps prefill and EOS lean and donates DSA rows once at commit" {

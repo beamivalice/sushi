@@ -370,6 +370,8 @@ pub const PrefillJob = struct {
     vision_rows_consumed: usize,
     ssm_checkpoints: std.ArrayList(SSMCheckpoint) = std.ArrayList(SSMCheckpoint).empty,
     ssm_cp_peak: u32 = 0,
+    readers: ?Readers = null,
+    shared_prefix: bool = false,
     mtp_cache: ?MtpCacheRef,
     mtp_position_base: usize,
     mtp_start_pos: usize,
@@ -388,6 +390,12 @@ pub const PrefillJob = struct {
     n_chunks: usize = 0,
 
     pub const Step = enum { more, done };
+
+    pub const Readers = struct {
+        scheduler: *anyopaque,
+        slot: *anyopaque,
+        waiting: *const fn (*anyopaque, *anyopaque, usize) bool,
+    };
 
     pub fn init(
         io: std.Io,
@@ -807,6 +815,22 @@ pub const PrefillJob = struct {
         return error.Cancelled;
     }
 
+    /// The last capture at or before divergence. The next capture may evict it.
+    pub fn shareTarget(self: *const PrefillJob, shared: usize) usize {
+        const tip = self.ssm_cp_offset + self.loop_end;
+        if (shared >= tip) return tip;
+        return if (self.cp_grid == 0) 0 else shared - shared % self.cp_grid;
+    }
+
+    pub fn canBorrowCheckpoint(self: *const PrefillJob, point: *const trunk.SSMCheckpoint) bool {
+        if (!point.isReleased() and (!point.lean or point.tp_snap_id != 0)) return true;
+        return prefix_arch.canBorrowCheckpoint(self.xfm, point);
+    }
+
+    pub fn borrowCheckpoint(self: *const PrefillJob, a: std.mem.Allocator, point: *const trunk.SSMCheckpoint) !?trunk.SSMCheckpoint {
+        return prefix_arch.borrowCheckpoint(a, self.xfm, &self.ctx, point);
+    }
+
     /// Steps the prefix has left at its width, or at `cap` where that is narrower (0 = none): its chunks, one
     /// while it is not `.done` (and 1 when `.prefix_done` is waiting on its `finish()` unit).
     pub fn stepsLeft(self: *const PrefillJob, cap: usize) u32 {
@@ -1178,11 +1202,19 @@ pub const PrefillJob = struct {
         if (options.prefill_progress_ms) |p| p.store(self.prefill_sw.read() / std.time.ns_per_ms, .monotonic);
         if (options.prefill_wake) |w| w.call(w.ctx);
         // Persist this chunk now: the KV bytes for [0, pos) are final.
+        const pos = self.pos + self.ssm_cp_offset;
+        self.shared_prefix = false;
+        if (self.want_ssm_cp and self.cp_grid > 0 and pos % self.cp_grid == 0) self.checkReaders(pos);
         if (options.write_through_hook) |wt| {
-            wt.call(wt.ctx, self.pos + self.ssm_cp_offset, self.ssm_checkpoints.items, self.pos == self.loop_end);
+            wt.call(wt.ctx, pos, self.ssm_checkpoints.items, self.pos == self.loop_end);
         }
+
         // The next chunk's width is priced at this boundary, after the `mlx_clear_cache` (steady state).
         self.reprice_due = options.width_priced and self.adapt_chunked and self.pos < self.loop_end;
+    }
+
+    fn checkReaders(self: *PrefillJob, pos: usize) void {
+        if (self.readers) |r| self.shared_prefix = self.shared_prefix or r.waiting(r.scheduler, r.slot, pos);
     }
 
     fn closePrefix(self: *PrefillJob) !void {
@@ -1239,7 +1271,11 @@ pub const PrefillJob = struct {
                     return e;
                 };
                 // DeepSeek's shared point leaves before the final span appends to the rows it views.
-                if (prefix_arch.restorePointModel(xfm)) if (options.write_through_hook) |wt| wt.call(wt.ctx, final_abs, self.ssm_checkpoints.items, true);
+                if (options.write_through_hook) |wt| {
+                    self.checkReaders(final_abs);
+                    if (self.shared_prefix or prefix_arch.restorePointModel(xfm)) wt.call(wt.ctx, final_abs, self.ssm_checkpoints.items, true);
+                }
+
                 self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
                 // The head's own QSA leftover at this position: its ring is 32 rows and
                 // the clamp back to this checkpoint comes a whole generated tail later.
@@ -1252,6 +1288,8 @@ pub const PrefillJob = struct {
                     if (xfm.config.static_ledger == null) mlx.engine.trimFreeAbove(mlx.engine.offledgerPoolKeepBytes()) else mlx.engine.trim();
                 }
             }
+            // RAM readers can arrive during capture, before the final forward takes ownership of the points.
+            if (options.write_through_hook == null) self.checkReaders(final_abs);
         }
     }
 
@@ -1845,6 +1883,30 @@ test "prefill-trace mem line names active_bytes, cache_bytes and the engine pool
     try std.testing.expect(std.mem.indexOf(u8, line, "cache_bytes=22") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "peak_bytes=33") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "eval_ms=12") != null);
+}
+
+test "shared prefill: a reader arriving during checkpoint capture sees the handoff" {
+    var job: PrefillJob = undefined;
+    var point = [_]SSMCheckpoint{.{ .pos = 4096, .layers = &.{} }};
+    job.ssm_checkpoints = .initBuffer(&point);
+    job.ssm_checkpoints.items.len = 1;
+    job.shared_prefix = false;
+    job.ssm_cp_offset = 2048;
+    job.pos = 2048;
+    job.loop_end = job.pos;
+    job.want_ssm_cp = true;
+    job.options = .{};
+    job.adapt_state = .{};
+    var xfm = @import("test_support.zig").testTrunk("");
+    job.xfm = &xfm;
+    job.readers = .{ .scheduler = &job, .slot = &job, .waiting = struct {
+        fn waiting(raw: *anyopaque, _: *anyopaque, pos: usize) bool {
+            const j: *PrefillJob = @ptrCast(@alignCast(raw));
+            return j.ssm_checkpoints.items[0].pos == pos;
+        }
+    }.waiting };
+    try job.closePrefix();
+    try testing.expect(job.shared_prefix);
 }
 
 test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == loop_end with salvage" {

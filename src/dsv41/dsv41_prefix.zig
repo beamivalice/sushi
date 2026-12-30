@@ -664,6 +664,18 @@ fn offloadActiveFor(config: *const @import("../model.zig").ModelConfig, c: *cons
     return config.kv_offload_active and @import("dsv41_bill.zig").pageGeometryFor(c).offloaded_layers > 0;
 }
 
+pub fn borrowCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, ctx: *const transformer.ForwardCtx, cp: *const SSMCheckpoint) !?SSMCheckpoint {
+    const m = dsv41_state.modelOf(xfm) orelse return null;
+    if (m.kv_offload != null or offloadActiveFor(&xfm.config, &m.cfg)) return null;
+    const req = dsv41_state.requestOf(ctx);
+    if (m.serves_rows and req == null) return null;
+    const lent = model.lendFor(m, req);
+    defer if (lent) |l| l.end();
+    const st = (try model.currentState(m)) orelse return null;
+    if (st.n != cp.pos) return null;
+    return try captureShared(allocator, m, cp.pos);
+}
+
 pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, ctx: *const transformer.ForwardCtx, pos: usize, to_ssd: bool) !?SSMCheckpoint {
     const m = dsv41_state.modelOf(xfm) orelse return null;
     const lent = model.lendFor(m, dsv41_state.requestOf(ctx));
@@ -1267,7 +1279,7 @@ pub fn restoreKvOffloadSidecar(
 
 /// DeepSeek's write-through: the request's restore points on the tier's row-segment grid go to the SSD tier and every
 /// point leaves RAM at once, the newest too: the writer has copied each into its own bounded host buffers when the
-/// commit returns. A point off the grid is kept live only (`Live`); a request with no record writes one, its tip
+/// commit returns. A point off the grid is kept live only (`Live`) except for a shared prompt or an unseated tip
 /// (`live_points.Stage.tip` of `stage`). Below the tier's floor nothing is written: the points stay for the commit
 /// and are kept live, so the next turn rolls back to them as above it.
 pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, cps: []SSMCheckpoint, stage: live_points.Stage) void {

@@ -65,6 +65,7 @@ pub const PrefixSlot = struct {
     ring_cps: *prefix_cache_mod.SlotRingCps,
     prefill_progress: *slot_mod.PrefillProgress,
     facts: slot_mod.Facts = .{},
+    share_prefill: bool = false,
     vision_key: u64 = 0,
     cache_key: u64 = 0,
     no_store_prefix_cache: bool = false,
@@ -393,6 +394,12 @@ pub fn prefillWriteThroughCb(
     prefillWriteThroughImpl(wc.hooks, &slot, &wc.chunks, &wc.entry_id, abs_kv_pos, cps, prompt_end);
 }
 
+/// A RAM-first cache with an SSD writer publishes only the requested tip, leaving older RAM points intact.
+pub fn publishSharedTip(wc: *WriteThroughCtx, pos: usize, cps: []trunk.SSMCheckpoint, prompt_end: bool) void {
+    if (cps.len == 0 or cps[cps.len - 1].pos != pos or cps[cps.len - 1].isReleased()) return;
+    prefillWriteThroughCb(wc, pos, cps[cps.len - 1 ..], prompt_end);
+}
+
 fn prefillWriteThroughImpl(
     hooks: *const PrefixHooks,
     slot: *const PrefixSlot,
@@ -404,7 +411,8 @@ fn prefillWriteThroughImpl(
 ) void {
     if (slot.no_store_prefix_cache) return;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
-    if (!hc.ssd_first) return;
+    if (!hc.ssd_first and !slot.share_prefill) return;
+
     const d = if (hc.disk) |*dd| dd else return;
     if (d.writer == null) return;
     if (abs_kv_pos == 0 or abs_kv_pos > slot.full_prompt.len) return;
@@ -429,7 +437,7 @@ fn prefillWriteThroughImpl(
         slot.restored_disk.*,
         cps,
         slot.ssm_entries orelse &.{},
-        if (hc.ram_enabled) WRITE_THROUGH_FLUSH_BOUND_BYTES else std.math.maxInt(u64),
+        if (hc.ram_enabled and !slot.share_prefill) WRITE_THROUGH_FLUSH_BOUND_BYTES else std.math.maxInt(u64),
         s,
     );
 }
@@ -854,6 +862,7 @@ const StubOpsState = struct {
     var write_through_calls: usize = 0;
     var write_through_handled: bool = false;
     var write_through_last_len: usize = 0;
+    var prompt_end: bool = false;
     var commit_own_calls: usize = 0;
 
     fn reset() void {
@@ -872,9 +881,10 @@ const StubOps = struct {
         tokens: []const u32,
         _: prefix_cache_mod.MediaStamp,
         _: []trunk.SSMCheckpoint,
-        _: bool,
+        prompt_end: bool,
         _: mlx.mlx_stream,
     ) bool {
+        StubOpsState.prompt_end = prompt_end;
         StubOpsState.write_through_calls += 1;
         StubOpsState.write_through_last_len = tokens.len;
         entry_id.* = 42;
@@ -1014,9 +1024,8 @@ test "prefix_ops: writeThroughArmed and prefillWriteThroughCb gate and dispatch"
     defer m_gpu.handle = null;
     m_gpu.prefix_cache.?.ssd_first = true;
     m_gpu.prefix_cache.?.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "fp-wt", 0, 256);
-    m_gpu.prefix_cache.?.disk.?.writer = @ptrFromInt(8);
+    m_gpu.prefix_cache.?.disk.?.enableBackgroundWriter();
     defer {
-        m_gpu.prefix_cache.?.disk.?.writer = null;
         m_gpu.prefix_cache.?.disk.?.deinit();
         m_gpu.prefix_cache.?.disk = null;
     }
@@ -1060,6 +1069,28 @@ test "prefix_ops: writeThroughArmed and prefillWriteThroughCb gate and dispatch"
     commitSlotIfApplicable(host, &pv_cancelled);
     try testing.expectEqual(@as(usize, 0), StubOpsState.commit_own_calls);
     try testing.expectEqual(@as(usize, 0), m_gpu.prefix_cache.?.entries.items.len);
+
+    xfm.s = mlx.gpuStream();
+    pslot.no_store_prefix_cache = false;
+    var interior = [_]trunk.SSMCheckpoint{.{ .pos = 384, .layers = &.{} }};
+    publishSharedTip(&wt_ctx, 384, &interior, false);
+    try testing.expectEqual(@as(usize, 384), StubOpsState.write_through_last_len);
+    try testing.expect(!StubOpsState.prompt_end);
+
+    // A requested tip needs both KV chunks even when the cache also retains RAM entries.
+    try @import("../prefix_cache_helpers_test.zig").testFillCache(&pslot.cache, xfm.s, 2, tokens.len);
+    StubOpsState.write_through_handled = false;
+    wt_ctx.view_slot = struct {
+        fn shared(raw: *SlotOpaque) PrefixSlot {
+            var view = StubSlot.viewOpaque(raw);
+            view.share_prefill = true;
+            return view;
+        }
+    }.shared;
+    prefillWriteThroughCb(&wt_ctx, tokens.len, &.{}, true);
+    const disk = &m_gpu.prefix_cache.?.disk.?;
+    try testing.expectEqual(@as(usize, 1), disk.entries.items.len);
+    try testing.expectEqual(tokens.len, disk.entries.items[0].kv_len);
 }
 
 test "prefix_ops: SlotOpaque and SchedOpaque are distinct and hooks have zero production defaults" {

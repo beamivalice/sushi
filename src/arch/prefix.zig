@@ -157,6 +157,24 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *
     return null;
 }
 
+/// True when `borrowCheckpoint` can return a usable view or snapshot for `cp`.
+pub fn canBorrowCheckpoint(xfm: *const trunk.Trunk, cp: *const trunk.SSMCheckpoint) bool {
+    if (!cp.isReleased() and (!cp.lean or cp.tp_snap_id != 0)) return true;
+    return vtable.get(xfm.arch).prefix.borrow_checkpoint != null;
+}
+
+/// The caller drops the point before the source request can advance again.
+pub fn borrowCheckpoint(a: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, cp: *const trunk.SSMCheckpoint) !?trunk.SSMCheckpoint {
+    if (cp.lean or cp.isReleased()) {
+        const lend = vtable.get(xfm.arch).prefix.borrow_checkpoint orelse return null;
+        return try lend(a, xfm.toOpaque(), ctx, cp).unwrap();
+    }
+    var points = [_]trunk.SSMCheckpoint{try trunk.shareSsmCheckpoint(a, cp)};
+    errdefer points[0].deinit(a);
+    if (ctx.ssm_entries) |entries| try aux.attachQsaHistoryToLatest(&points, entries, xfm.s);
+    return points[0];
+}
+
 pub fn rowCaps(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, into: *@FieldType(trunk.Room, "rows")) !void {
     if (vtable.get(xfm.arch).prefix.row_caps) |f| try f(xfm.toOpaque(), ctx, into).unwrap();
 }

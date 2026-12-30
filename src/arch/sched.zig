@@ -148,6 +148,7 @@ pub fn slotView(slot: *Slot, orig_idx: u16) SlotView {
         .has_deferred_media = slot.deferred_media != null,
         .prefill_driver_started = pref_driver_started,
         .prefill_hot_matched = pref_hot_matched,
+        .share_prefill = if (slot.prefillDriver()) |sp| sp.sharedPrefix() else false,
         .skip_prefix_cache = skip_pc,
         .no_store_prefix_cache = slot.no_store_prefix_cache,
         .restored_disk = slot.restored_disk,
