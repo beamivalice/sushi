@@ -743,6 +743,7 @@ fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: b
         .ram_backing = pt.ram_backing,
         .parked_seat_bytes = pt.parked_seat_bytes,
         .capture_checkpoint = pt.capture_checkpoint,
+        .borrow_checkpoint = pt.borrow_checkpoint,
         .row_caps = pt.row_caps,
         .bind_rows = pt.bind_rows,
         .checkpoint_max = pt.checkpoint_max,

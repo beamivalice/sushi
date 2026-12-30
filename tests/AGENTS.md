@@ -228,6 +228,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/test_prefix_cache_mem.sh` | own default ×1 | `--prefix-cache-mem` budget is never exceeded. |
 | `tests/test_prefix_cache_rearm.sh` | own default ×2 | An SSD tier that the load declined (no room) comes back when space frees. |
 | `tests/test_prefix_cache_restart.sh` | own each ×2 | SSD-only tier persists across a restart and restores. |
+| `tests/test_shared_prefill.sh` | own each ×3 | Staggered requests restore before the producer starts decoding, with either tier or both. For Hy4 run `SUSHI_PASS_MODEL=hy4flash SUSHI_TEST_PACK_HY4FLASH=<pack> tests/test_shared_prefill.sh` directly. |
 | `tests/test_prefix_cache_ssd_default.sh` | own default ×3 | Default tiers: no RAM retention, SSD tier sized per model. |
 | `tests/test_prefix_cache_tiers.sh` | own qwen4 ×2 | The SSD tier gets the whole entry on the commit turn, whatever the RAM tier keeps. |
 | `tests/test_vision_prefix_cache.sh` | own default ×1 | Image conversations reuse the prefix cache. |

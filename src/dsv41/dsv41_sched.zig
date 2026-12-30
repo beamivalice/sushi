@@ -1342,7 +1342,7 @@ pub fn writeThrough(
     dsv41_prefix.writeThroughDsv41WithMeta(hc, dsv, slot.cache, prompt, slot.has_tools, media, .{
         .restored = slot.restored_disk,
         .media_chain = slot.media_chain,
-    }, cps, if (prompt_end) .prompt_end else .chunk);
+    }, cps, @import("../live_points.zig").Stage.prefill(prompt_end, slot.share_prefill));
     return true;
 }
 

@@ -780,7 +780,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         pub fn checkoutIfEligible(self: *HotPrefixCache, idx: usize, shared: usize, slot_id: ?usize, live_shared_ids: []const u64) bool {
             const e = &self.entries.items[idx];
             if (!upFrontTakeEligible(self.ssd_first, slot_id != null, restoreMoveEnabled(), self.pending_disk != null, e.tokens.len, shared)) return false;
-            if (e.id != 0 and std.mem.indexOfScalar(u64, live_shared_ids, e.id) != null) return false;
+            // An unnumbered entry is a synchronous loan, never a source of donated buffers.
+            if (e.id == 0 or std.mem.indexOfScalar(u64, live_shared_ids, e.id) != null) return false;
             beginCheckout(e, slot_id.?, .whole);
             log.info("  [hot-cache] checked out {d}-token entry to the slot (restore by move; the append donates in place)\n", .{e.tokens.len});
             return true;

@@ -717,6 +717,7 @@ pub const prefix_traits = traits.make(PrefixTypes, .{
     .set_disk_grown_spec = prefix.setDiskGrownSpec,
     .capture_request = prefix.captureRequest,
     .capture_checkpoint = prefix.captureCheckpoint,
+    .borrow_checkpoint = prefix.borrowCheckpoint,
     .reset = prefix.reset,
     .state_digest = prefix.stateDigest,
     .plan_disk_restore = prefix.planDiskRestore,

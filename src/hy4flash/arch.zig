@@ -1038,6 +1038,7 @@ pub const prefix_traits: PrefixTypes = traits.make(
         .ram_backing = prefix.ramBacking,
         .parked_seat_bytes = prefix.parkedSeatBytes,
         .capture_checkpoint = prefix.captureCheckpoint,
+        .borrow_checkpoint = prefix.borrowCheckpoint,
         .checkpoint_max = prefix.checkpointMax,
         .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
         .set_disk_grown_spec = prefix.setDiskGrownSpec,

@@ -2942,6 +2942,10 @@ test "HotPrefixCache: a budget shrink under a sole checked-out entry settles onc
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     const slot: usize = 0x5151;
     hc.ssd_first = true;
+    const retained_id = hc.entries.items[0].id;
+    hc.entries.items[0].id = 0;
+    try testing.expect(!hc.checkoutIfEligible(0, 600, slot, &.{}));
+    hc.entries.items[0].id = retained_id;
     try testing.expect(hc.checkoutIfEligible(0, 600, slot, &.{}));
     // Donate: the slot owns the buffers; the cache still bills them.
     hc.donateCheckout(slot);

@@ -1880,6 +1880,17 @@ pub fn PointPrefix(comptime Spec: type) type {
             return Ctrl.rollbackLive(hc, m, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, ram_match);
         }
 
+        pub fn borrowCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, cp: *const ssm_cache.SSMCheckpoint) !?ssm_cache.SSMCheckpoint {
+            const m = modelOfTrunk(xfm) orelse return null;
+            const r = Spec.requestOf(ctx) orelse return null;
+            const lent = m.lendFor(r) orelse return null;
+            defer lent.end();
+            for (r.live_points.items) |*p| {
+                if (p.pos == cp.pos) return try captureLive(allocator, m, p);
+            }
+            return null;
+        }
+
         pub fn captureKept(allocator: std.mem.Allocator, m: State, pos: usize) !ssm_cache.SSMCheckpoint {
             const r = try m.liveReqConst();
             if (r.pos != pos) return Spec.CachePositionMismatch;

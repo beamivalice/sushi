@@ -43,10 +43,17 @@ pub fn anyUnflushedFrom(points: anytype, base: usize, disk: ?*const DiskTier) bo
 pub const Stage = enum {
     chunk,
     prompt_end,
+    shared_prompt,
     decode,
+
+    pub fn prefill(prompt_end: bool, shared: bool) Stage {
+        if (!prompt_end) return .chunk;
+        return if (shared) .shared_prompt else .prompt_end;
+    }
 
     /// The position of the one point off the grid this write may take to the tier, for a request `seated` or not.
     pub fn tip(stage: Stage, seated: bool, top: usize) ?usize {
+        if (stage == .shared_prompt) return top;
         return if (seated or stage == .chunk) null else top;
     }
 };
@@ -58,7 +65,7 @@ pub fn gridSpan(disk: *const DiskTier) usize {
 
 /// Releases the stored points of `cps` off the row-segment grid of `span` tokens: their rows past the last segment
 /// would be written again by the next point. The one exception is `tip`, the point at the end of a prompt or a reply
-/// whose request keeps no live record (`Stage.tip`): no later write of that request covers it. A prefill chunk's point
+/// whose request keeps no live record, or a prompt another request needs now (`Stage.tip`). A prefill chunk's point
 /// off the grid is never written, whoever the request is. True when a point is left to write.
 pub fn releaseOffGrid(span: usize, cps: []trunk.SSMCheckpoint, tip: ?usize) bool {
     var pending = false;
@@ -170,13 +177,14 @@ pub fn flush(ctx: anytype, hc: *pc.HotPrefixCache, points: anytype, rec: Record,
     return .{ .points = cps.items.len, .top = top, .bytes = w.bytes, .id = w.id };
 }
 
-test "a write-through takes a point off the row-segment grid to the tier only as the tip of a request with no live record, never after a prefill chunk" {
+test "a write-through shares off-grid tips for unseated requests or waiting siblings, never after a prefill chunk" {
     const t = std.testing;
     const Case = struct { stage: Stage, seated: bool, written: []const usize };
     for ([_]Case{
-        .{ .stage = .chunk, .seated = true, .written = &.{8192} },
+        .{ .stage = Stage.prefill(false, true), .seated = true, .written = &.{8192} },
         .{ .stage = .chunk, .seated = false, .written = &.{8192} },
-        .{ .stage = .prompt_end, .seated = true, .written = &.{8192} },
+        .{ .stage = Stage.prefill(true, false), .seated = true, .written = &.{8192} },
+        .{ .stage = Stage.prefill(true, true), .seated = true, .written = &.{ 8192, 12288 } },
         .{ .stage = .prompt_end, .seated = false, .written = &.{ 8192, 12288 } },
         .{ .stage = .decode, .seated = false, .written = &.{ 8192, 12288 } },
         .{ .stage = .decode, .seated = true, .written = &.{8192} },

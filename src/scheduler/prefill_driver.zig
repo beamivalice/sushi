@@ -313,6 +313,8 @@ pub const PrefillHost = struct {
     inflight_tokens: *std.atomic.Value(u64),
     inflight_expected: *std.atomic.Value(u64),
     restore_unit_bytes: u64 = sched_policy.RESTORE_UNIT_BYTES,
+    readers: ?prefill_job.PrefillJob.Readers = null,
+    source: ?PrefillSource = null,
     work_epoch: u64 = 0,
     cancel_after_chunks_for_test: ?u32 = null,
     hooks: *const PrefillHooks,
@@ -695,6 +697,40 @@ pub fn effectiveCheckpointStride(slot: *const PrefillSlot) u32 {
     return if (slot.no_store_prefix_cache) 0 else walkCheckpointStride(slot.model);
 }
 
+/// The inference thread owns both jobs. Nothing borrowed here can survive the synchronous RAM lookup.
+pub const PrefillSource = struct {
+    job: *const prefill_job.PrefillJob,
+    tokens: []u32,
+    point: *const trunk.SSMCheckpoint,
+
+    fn checkpoints(src: PrefillSource, a: std.mem.Allocator, point: *[1]trunk.SSMCheckpoint) !?[]trunk.SSMCheckpoint {
+        // A mirrored lean point must keep its own state ID and the later row holder's distinct ID.
+        if (src.point.tp_snap_id != 0) return src.job.ssm_checkpoints.items;
+        point[0] = try src.job.borrowCheckpoint(a, src.point) orelse return null;
+        return point;
+    }
+
+    fn lend(src: PrefillSource, slot: *const PrefillSlot, hc: *prefix_cache_mod.HotPrefixCache, point: *[1]trunk.SSMCheckpoint) !bool {
+        const cache = src.job.ctx.cache;
+        const media = prefix_cache_mod.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, src.point.pos);
+
+        try hc.entries.ensureUnusedCapacity(hc.allocator, 1);
+        const cps = try src.checkpoints(hc.allocator, point) orelse return false;
+        hc.entries.appendAssumeCapacity(.{
+            .tokens = src.tokens[0..src.point.pos],
+            .has_tools = slot.has_tools,
+            .vision_key = media.key,
+            .media_start = if (media.start) |start| start else null,
+            .quant_config = cache.config,
+            .snapshot = .{ .entries = cache.entries, .step = src.point.pos, .allocator = cache.allocator, .config = cache.config },
+            .ssm_checkpoints = cps,
+            .kv_bytes = 0,
+            .last_used = 0,
+        });
+        return true;
+    }
+};
+
 /// Runs `HotPrefixCache.lookupImpl` into `lk`, shielding any entries whose buffers live siblings still share.
 pub fn restoreLookup(
     host: *const PrefillHost,
@@ -714,6 +750,15 @@ pub fn restoreLookup(
         defer host.queue_mu.unlock(host.io);
         try host.hooks.add_live_shared(host.allocator, host.raw, @intFromPtr(slot.model), slot.raw, &live_shared);
     }
+    var point: [1]trunk.SSMCheckpoint = undefined;
+    const lent = if (host.source) |src| !slot.skipPrefixCache() and (src.lend(slot, hc, &point) catch |err| blk: {
+        log.warn("[prefix] sibling checkpoint unavailable: {s}\n", .{mlx.settledErrorName(err)});
+        break :blk false;
+    }) else false;
+    defer if (lent) {
+        const entry = hc.entries.pop().?;
+        if (entry.ssm_checkpoints.?.ptr == &point) point[0].deinit(hc.allocator);
+    };
     return hc.lookupImpl(
         slot.cache,
         slot.moe_seq_offset,
@@ -831,6 +876,10 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 .chunks => |*j| j,
                 .restore, .encode, .plan => null,
             };
+        }
+
+        pub fn sharedPrefix(sp: *const Self) bool {
+            return if (sp.activeJobConst()) |job| job.shared_prefix else false;
         }
 
         pub fn isPrefixDone(sp: *const Self) bool {
@@ -1570,12 +1619,17 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 try job.repriceWidth(p);
                 job.confirmWiden(p);
             }
+            job.readers = host.readers;
             const pos_before = job.pos;
             const stepped = try job.step(interleaveCap(host, slot));
             const ran_chunk = job.pos > pos_before;
+            const handoff = job.shared_prefix and ran_chunk;
+            if (handoff and !sp.write_through_on) {
+                prefix_ops.publishSharedTip(&sp.write_through, job.ssm_cp_offset + job.pos, job.ssm_checkpoints.items, stepped == .done);
+            }
             const final_span_tokens = job.prompt_ids.len -| job.loop_end;
             const experts_resident = if (slot.model.config) |cfg| (!cfg.expert_streaming or cfg.expert_resident) else true;
-            if (stepped == .more or shouldYieldBeforeFinish(
+            if (stepped == .more or handoff or shouldYieldBeforeFinish(
                 prefillInterleaveEnabled(),
                 ran_chunk,
                 host.hooks.has_active_decoders(host.raw),
@@ -1591,6 +1645,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 host.hooks.publish_live_kv_residency(host.raw);
                 return .more;
             }
+            if (job.shared_prefix) log.debug("[prefix] producer resuming after shared prefill req={d}\n", .{slot.request_id});
             var gen = try job.finish();
             job.deinit();
             sp.state = .plan;
@@ -1649,6 +1704,22 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
 // ============================================================================
 
 const testing = std.testing;
+
+test "shared prefill: a TP fork keeps the state and row snapshot IDs paired" {
+    var points = [_]trunk.SSMCheckpoint{
+        .{ .pos = 4096, .layers = &.{}, .tp_snap_id = 1, .tp_snap_epoch = 7, .lean = true },
+        .{ .pos = 8192, .layers = &.{}, .tp_snap_id = 2, .tp_snap_epoch = 7 },
+    };
+    var job: prefill_job.PrefillJob = undefined;
+    job.ssm_checkpoints = .initBuffer(&points);
+    job.ssm_checkpoints.items.len = points.len;
+    const src: PrefillSource = .{ .job = &job, .tokens = &.{}, .point = &points[0] };
+    var scratch: [1]trunk.SSMCheckpoint = undefined;
+    const pair = (try src.checkpoints(testing.allocator, &scratch)).?;
+    try testing.expectEqual(@as(usize, 2), pair.len);
+    try testing.expect(pair[0].lean and pair[0].tp_snap_id == 1);
+    try testing.expect(!pair[1].lean and pair[1].tp_snap_id == 2);
+}
 
 test "prefill_driver: prefillComputeNs, interleave kill-switch, and takeOwned" {
     try testing.expectEqual(@as(u64, 700), prefillComputeNs(1000, 300));

@@ -211,6 +211,12 @@ fn entryDeliverableShare(e: *const Entry, hybrid: bool, shared: usize, prompt_le
     return if (ringRestore(e, shared, prompt_len)) |rr| rr.len else 0;
 }
 
+/// A loan is a fallback, not a retained session. Let an equal SSD point win without losing the loan on read failure.
+fn hybridRamFloor(e: *const Entry, shared: usize, prompt_len: usize) usize {
+    const pos = entryDeliverableShare(e, true, shared, prompt_len);
+    return if (e.id == 0) pos -| kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS else pos;
+}
+
 /// Latest checkpoint that carries the pooled indexer bank, unless it IS `restored`
 /// (restoreSsmCheckpoint already installed that bank at full length). Every checkpoint
 /// carries its own leftover; only one carries the bank.
@@ -582,11 +588,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (self.disk) |*d| disk: {
                 if (disk_arm == .off) break :disk;
                 if (rec == .arch) {
-                    const ram_eff: usize = if (match) |m| blk: {
-                        const cps = self.entries.items[m.idx].ssm_checkpoints orelse break :blk 0;
-                        const cp = highestCoveringCheckpoint(cps, clampLen(m.shared, prompt_ids.len)) orelse break :blk 0;
-                        break :blk cp.pos;
-                    } else 0;
+                    const ram_eff = if (match) |m| hybridRamFloor(&self.entries.items[m.idx], m.shared, prompt_ids.len) else 0;
                     const pv = prefix_vtable.get(rec.arch.tag);
                     const disk_res = if (disk_arm == .stepped and pv.plan_disk_restore != null)
                         pv.plan_disk_restore.?(self.toOpaque(), d.toOpaque(), rec.arch.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits)
@@ -646,12 +648,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     // RAM lesson: a longer raw match whose checkpoints sit past
                     // the divergence restores nothing — and it must not shadow a
                     // shorter entry with a higher restorable position).
-                    const ram_eff: usize = if (match) |m| blk: {
-                        const e = &self.entries.items[m.idx];
-                        const cps = e.ssm_checkpoints orelse break :blk 0;
-                        const cp = highestCoveringCheckpoint(cps, clampLen(m.shared, prompt_ids.len)) orelse break :blk 0;
-                        break :blk cp.pos;
-                    } else 0;
+                    const ram_eff = if (match) |m| hybridRamFloor(&self.entries.items[m.idx], m.shared, prompt_ids.len) else 0;
                     const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, disk_limit, media_limits) orelse break :disk;
                     const disk_cp = hm.cp;
                     if (@as(usize, disk_cp) < ram_eff +| kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;

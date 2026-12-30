@@ -1267,7 +1267,7 @@ pub fn restoreKvOffloadSidecar(
 
 /// DeepSeek's write-through: the request's restore points on the tier's row-segment grid go to the SSD tier and every
 /// point leaves RAM at once, the newest too: the writer has copied each into its own bounded host buffers when the
-/// commit returns. A point off the grid is kept live only (`Live`); a request with no record writes one, its tip
+/// commit returns. A point off the grid is kept live only (`Live`) except for a shared prompt or an unseated tip
 /// (`live_points.Stage.tip` of `stage`). Below the tier's floor nothing is written: the points stay for the commit
 /// and are kept live, so the next turn rolls back to them as above it.
 pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, cps: []SSMCheckpoint, stage: live_points.Stage) void {

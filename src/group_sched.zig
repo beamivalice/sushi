@@ -1183,7 +1183,8 @@ pub fn SeatedPrefix(comptime H: type) type {
             const m = H.modelOf(slot.model.trunk orelse return false) orelse return false;
             const lent = lendSlot(slot);
             defer if (lent) |l| l.end();
-            H.prefix.writeThrough(hc, m, slot.cache, prompt, slot.has_tools, media, slot.media_chain, slot.restored_disk, cps, if (prompt_end) .prompt_end else .chunk, s);
+            const stage = @import("live_points.zig").Stage.prefill(prompt_end, slot.share_prefill);
+            H.prefix.writeThrough(hc, m, slot.cache, prompt, slot.has_tools, media, slot.media_chain, slot.restored_disk, cps, stage, s);
             return true;
         }
 
