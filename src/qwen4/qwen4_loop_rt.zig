@@ -980,7 +980,12 @@ pub fn loadForConfigLayers(
         return error.LoopRefused;
     }
     if (!spec.isRequested()) return null;
-    if ((config.tp.size orelse 1) > 1) return error.Qwen4LoopTpUnsupported;
+    const tp_active = blk_tp: {
+        const rs = @import("../tp/slice_plan.zig").resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices) catch
+            break :blk_tp (config.tp.size orelse 1) > 1 or config.tp.ibv_devices != null;
+        break :blk_tp rs.size > 1 or config.tp.ibv_devices != null;
+    };
+    if (tp_active) return error.Qwen4LoopTpUnsupported;
 
     const dir_opt = qwen4_loop.resolveDirForSpec(gpa, io, model_dir, spec) catch |e| {
         log.err("[qwen4] --loop: {s}\n", .{qwen4_loop.describe(e)});
@@ -1043,7 +1048,7 @@ pub fn loadForConfigLayers(
             if (owned_opt) |owned| {
                 if (qwen4_loop.liveOverrideOn()) {
                     log.info("[qwen4] loop: SUSHI_LOOP_LIVE=1 set, bypassing folded_trunk.safetensors (live LoRA)\n", .{});
-                } else if ((config.tp.size orelse 1) <= 1) {
+                } else if (!tp_active) {
                     var rctx: RepCtx = .{ .layers = layers };
                     const projs = try qwen4_loop.foldedProjList(gpa, loaded.meta, geom, RepCtx.rep, @ptrCast(&rctx));
                     defer gpa.free(projs);

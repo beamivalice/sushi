@@ -801,3 +801,123 @@ test "loopback pair: LeaderGateway.prefill round-trips reserve_tokens to CoolerF
     // Verify still routes through run_tokens (2 tokens) without touching prefill_tokens.
     try t.expectEqual(@as(usize, 2), mock.run_tokens_n);
 }
+
+test "loopback pair: GroupVerifyGuard.finish stays in lockstep after mid-round dropGroup" {
+    const t = std.testing;
+    var pipe = LoopbackPipe.init(t.allocator);
+    defer pipe.deinit();
+    var leader = LeaderGateway.init(pipe.leadSink());
+
+    const r1 = TpReqId.fromU64(0xBEEF_0001);
+    const r2 = TpReqId.fromU64(0xBEEF_0002);
+
+    {
+        var g = try leader.beginGroupVerifyBatch(&.{
+            .{ .rid = r1, .width = 4 },
+            .{ .rid = r2, .width = 3 },
+        }, &.{
+            &.{ 1, 2, 3, 4 },
+            &.{ 5, 6, 7 },
+        });
+        defer g.abortIfUnfinished();
+
+        try leader.dropGroup(r2);
+
+        const entries = [_]FinishGroupEntry{
+            try FinishGroupEntry.initHandle(r1, 2),
+        };
+        try g.finish(t.allocator, &entries, 0);
+    }
+    try leader.shutdown();
+
+    var rec: RecordingFollower = .{};
+    try pipe.runFollower(FollowerContract.from(RecordingFollower, &rec), false);
+    try t.expectEqual(@as(usize, 2), rec.begin_group_n);
+    try t.expectEqual(@as(usize, 1), rec.drop_group_n);
+    try t.expectEqual(@as(usize, 1), rec.finish_group_n);
+    try t.expectEqual(r1.toU64(), rec.last_fg_rids[0]);
+    try t.expectEqual(@as(u32, 2), rec.last_fg_accs[0]);
+}
+
+test "loopback pair: GroupVerifyGuard.finish stays in lockstep after mid-round dropReq" {
+    const t = std.testing;
+    var pipe = LoopbackPipe.init(t.allocator);
+    defer pipe.deinit();
+    var leader = LeaderGateway.init(pipe.leadSink());
+
+    const r1 = TpReqId.fromU64(0xBEEF_0011);
+    const r2 = TpReqId.fromU64(0xBEEF_0012);
+
+    {
+        var g = try leader.beginGroupVerifyBatch(&.{
+            .{ .rid = r1, .width = 4 },
+            .{ .rid = r2, .width = 3 },
+        }, &.{
+            &.{ 1, 2, 3, 4 },
+            &.{ 5, 6, 7 },
+        });
+        defer g.abortIfUnfinished();
+
+        leader.dropReq(r2);
+
+        const entries = [_]FinishGroupEntry{
+            try FinishGroupEntry.initHandle(r1, 3),
+        };
+        try g.finish(t.allocator, &entries, 0);
+    }
+    try leader.shutdown();
+
+    var rec: RecordingFollower = .{};
+    try pipe.runFollower(FollowerContract.from(RecordingFollower, &rec), false);
+    try t.expectEqual(@as(usize, 2), rec.begin_group_n);
+    try t.expectEqual(@as(usize, 1), rec.drop_req_n);
+    try t.expectEqual(@as(usize, 1), rec.finish_group_n);
+    try t.expectEqual(r1.toU64(), rec.last_fg_rids[0]);
+    try t.expectEqual(@as(u32, 3), rec.last_fg_accs[0]);
+}
+
+test "loopback pair: GroupVerifyGuard.finish rejects closed or stale round with SushiTpRoundMismatch" {
+    const t = std.testing;
+    var pipe = LoopbackPipe.init(t.allocator);
+    defer pipe.deinit();
+    var leader = LeaderGateway.init(pipe.leadSink());
+
+    const r1 = TpReqId.fromU64(0xBEEF_0021);
+    const r2 = TpReqId.fromU64(0xBEEF_0022);
+
+    // Closed round: all slots dropped before finish -> live stamp is unstamped.
+    {
+        var g = try leader.beginGroupVerify(r1, 2, &.{ 1, 2 });
+        defer g.abortIfUnfinished();
+        try leader.dropGroup(r1);
+        const entries = [_]FinishGroupEntry{try FinishGroupEntry.initHandle(r1, 1)};
+        try expectError(error.SushiTpRoundMismatch, g.finish(t.allocator, &entries, 0));
+        g.disown();
+    }
+
+    // Stale round: original round closed and a new round opened with a different round_seq.
+    {
+        var g_stale = try leader.beginGroupVerify(r1, 2, &.{ 3, 4 });
+        defer g_stale.abortIfUnfinished();
+        try leader.dropGroup(r1);
+
+        var g_new = try leader.beginGroupVerify(r2, 2, &.{ 5, 6 });
+        defer g_new.abortIfUnfinished();
+
+        const entries_stale = [_]FinishGroupEntry{try FinishGroupEntry.initHandle(r1, 1)};
+        try expectError(error.SushiTpRoundMismatch, g_stale.finish(t.allocator, &entries_stale, 0));
+        g_stale.disown();
+
+        const entries_new = [_]FinishGroupEntry{try FinishGroupEntry.initHandle(r2, 1)};
+        try g_new.finish(t.allocator, &entries_new, 0);
+    }
+    try leader.shutdown();
+
+    var rec: RecordingFollower = .{};
+    try pipe.runFollower(FollowerContract.from(RecordingFollower, &rec), false);
+    try t.expectEqual(@as(usize, 3), rec.begin_group_n);
+    try t.expectEqual(@as(usize, 2), rec.drop_group_n);
+    try t.expectEqual(@as(usize, 1), rec.finish_group_n);
+    try t.expectEqual(r2.toU64(), rec.last_fg_rids[0]);
+    try t.expectEqual(@as(u32, 1), rec.last_fg_accs[0]);
+}

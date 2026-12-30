@@ -571,10 +571,17 @@ pub fn forwardWithWidth(xfm: *Trunk, m: *model.Model, r: *state.Request, ctx: *F
     });
     defer _ = mlx.engine.setPassPhase(prev_pp);
 
+    const saved_points: usize = if (ctx.macro_capture) |cap| cap.points.items.len else 0;
     errdefer {
         // Retire any in-flight GPU work referencing `r.cache` or `StreamEngine` slabs before reset.
         api.synchronize(m.s) catch {};
         if (r.verify == null) r.reset();
+        ctx.cache.step = 0;
+        ctx.moe_seq_offset.* = 0;
+        if (ctx.macro_capture) |cap| {
+            for (cap.points.items[saved_points..]) |*pt| pt.deinit(cap.allocator);
+            cap.points.shrinkRetainingCapacity(saved_points);
+        }
     }
     try Driver.run(.{ .m = m, .r = r, .rest = model.primeRest(ctx) }, ctx, ids, width);
     ctx.cache.step = r.cache.pos;

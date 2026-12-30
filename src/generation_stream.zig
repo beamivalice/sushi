@@ -422,6 +422,8 @@ const StopSpec = struct {
     top_logprobs: ?u32 = null,
     /// Per-request prefix-cache policy override (null = inherit `conn.prefix_cache_mode` or `.read_write`).
     prefix_cache_mode: ?prefix_policy.PrefixCacheMode = null,
+    /// Optional tokenized OpenAI `prediction` content for lossless BurstEdit lookup drafting.
+    prediction_ids: []const u32 = &.{},
 };
 
 /// Feeds the stream path's `Gate` token by token. The answer is still cut by `stop_sequences.earliest`
@@ -540,7 +542,7 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
     next.cached_tokens = 0;
     next.max_tokens = left;
     next.sampling = continuationSampling(allocator, tok, r, prompt, params.sampling, force);
-    const bridge = if (think_tags.indexOfThinkCloseTag(reading, text, 0) == null) try tok.encode(allocator, think_tags.BARE_THINK_CLOSER) else try allocator.alloc(u32, 0);
+    const bridge = if (think_tags.indexOfThinkCloseTag(reading, text, 0) == null) try request_arm.encodeThinkCloseBridge(allocator, tok) else try allocator.alloc(u32, 0);
     errdefer allocator.free(bridge);
     const cont = try sch.replaceForContinuation(slot, next);
     log.info("  [thought] ended its turn inside its thought: continued once after its closed think block ({d} prompt tokens, {d} max_tokens left) req={d}\n", .{ prompt.len, left, cont.request_id });
@@ -731,6 +733,7 @@ pub fn nonStreamingViaScheduler(
         .kv_quant_config = kv_quant_override,
         .may_continue = thought != null and server_state.continueAfterThought(),
         .top_logprobs = stop.top_logprobs,
+        .prediction_ids = stop.prediction_ids,
     };
     // The continuation's forced call (if any) outlives `active_slot` (`defer` runs LIFO, so
     // `sch.complete(active_slot)` always runs before `force.deinit`).
@@ -3482,5 +3485,215 @@ test "takeSpecBatchTokens: stops at index-0 EOS without leaking post-EOS tokens"
         try std.testing.expect(!taken.hit_eos);
         try std.testing.expectEqual(@as(?u32, 10), taken.first);
         try std.testing.expectEqualSlices(u32, &.{ 20, 30 }, pending.items);
+    }
+}
+
+test "nonStreamingViaScheduler forwards StopSpec.prediction_ids onto the submitted Slot" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const eos = [_]u32{eos_id};
+
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const prompt = [_]u32{ 'h', 'i' };
+    const pred = [_]u32{ '4', '2', '!' };
+    var captured_len: usize = 0;
+    var captured_buf: [8]u32 = undefined;
+    var saw_slot: bool = false;
+
+    const Feeder = struct {
+        sch: *scheduler_mod.Scheduler,
+        captured_len: *usize,
+        captured_buf: *[8]u32,
+        saw_slot: *bool,
+        stop: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0 and !self.stop.load(.acquire)) {
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const found: ?*scheduler_mod.Slot = if (self.sch.pending.items.len > 0) self.sch.pending.items[0] else null;
+            self.sch.queue_mu.unlock(self.sch.io);
+            if (found) |s| {
+                const n = @min(s.prediction_ids.len, self.captured_buf.len);
+                @memcpy(self.captured_buf[0..n], s.prediction_ids[0..n]);
+                self.captured_len.* = s.prediction_ids.len;
+                self.saw_slot.* = true;
+                s.pushToken('o');
+                s.completion_tokens = 1;
+                s.markFinished("stop");
+            }
+        }
+    };
+
+    var feeder = Feeder{
+        .sch = &sch,
+        .captured_len = &captured_len,
+        .captured_buf = &captured_buf,
+        .saw_slot = &saw_slot,
+    };
+    const t = try std.Thread.spawn(.{}, Feeder.run, .{&feeder});
+    var joined = false;
+    errdefer if (!joined) {
+        feeder.stop.store(true, .release);
+        sch.queue_mu.lockUncancelable(sch.io);
+        sch.queue_cond.broadcast(sch.io);
+        sch.queue_mu.unlock(sch.io);
+        t.join();
+    };
+
+    var res = try nonStreamingViaScheduler(
+        a,
+        &sch,
+        &lm,
+        &tok,
+        &prompt,
+        &prompt,
+        8,
+        .{},
+        &eos,
+        0,
+        false,
+        false,
+        false,
+        false,
+        false,
+        5_000_000_000,
+        null,
+        &.{},
+        0,
+        null,
+        null,
+        .{ .prediction_ids = &pred },
+        null,
+        null,
+    );
+    defer res.deinit(a);
+
+    joined = true;
+    t.join();
+
+    try std.testing.expect(saw_slot);
+    try std.testing.expectEqual(pred.len, captured_len);
+    try std.testing.expectEqualSlices(u32, &pred, captured_buf[0..pred.len]);
+}
+
+test "continueAfterThought emits bracket closer token on [THINK]/[/THINK] tokenizer" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{
+        "[THINK]", "[/THINK]", "[TOOL_CALLS]", "<|im_end|>",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const open_id = tok.specialTokenId("[THINK]").?;
+    const close_id = tok.specialTokenId("[/THINK]").?;
+
+    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}[THINK]{{ m.reasoning_content }}[/THINK]{% endif %}{{ m.content }}{% endfor %}";
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = tpl,
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = a,
+        .model_type = "mistral5",
+    };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
+    const head_prompt = try tok.encode(a, "user:hi");
+    defer a.free(head_prompt);
+    const eos = [_]u32{eos_id};
+    const params: scheduler_mod.SubmitParams = .{
+        .request_id = null,
+        .model = &lm,
+        .prompt_ids = head_prompt,
+        .full_prompt = head_prompt,
+        .sampling = .{},
+        .eos_token_ids = &eos,
+        .max_tokens = 64,
+    };
+    var active_slot = try sch.submit(params);
+    defer sch.complete(active_slot);
+    const slot = active_slot;
+    var gen: generate_mod.Generator = undefined;
+    gen.stop_token = eos_id;
+    slot.legacy_gen = gen;
+    defer slot.legacy_gen = null;
+    slot.finish_reason = "stop";
+    slot.prompt_tokens = @intCast(head_prompt.len);
+    slot.completion_tokens = 4;
+
+    // Unclosed `[THINK]hmm` thought ended by EOS.
+    const generated = [_]u32{ open_id, 'h', 'm', 'm' };
+    const r: ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{user},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    const saved_cont = server_state.continueAfterThought();
+    server_state.setContinueAfterThought(true);
+    defer server_state.setContinueAfterThought(saved_cont);
+
+    var force: ?decode_constraints.CallForce = null;
+    defer if (force) |*f| f.deinit(a);
+    const step = try continueAfterThought(a, &sch, &tok, &r, slot, &generated, params, &force);
+    switch (step) {
+        .continued => |c| {
+            defer a.free(c.bridge);
+            active_slot = c.slot;
+            try std.testing.expectEqualSlices(u32, &.{close_id}, c.bridge);
+        },
+        else => return error.TestExpectedContinued,
     }
 }

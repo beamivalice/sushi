@@ -51,8 +51,12 @@ pub const Hooks = struct {
     /// seeded, greedy-equivalent, streamed, or TP loads.
     pub fn burstArm(xfm: *Trunk, sampling: sampler.SamplingParams) ?dr.BurstArm {
         const exact_rows = exactVerifyRows(xfm);
-        const resident_local = !types.isStreamingActive(&xfm.config) and !tp.on() and
-            (if (xfm.config.tp.size) |sz| sz <= 1 else true) and xfm.config.tp.ibv_devices == null;
+        const tp_active = blk_tp: {
+            const rs = @import("../tp/slice_plan.zig").resolveRankSize(xfm.config.tp.rank, xfm.config.tp.size, xfm.config.tp.ibv_devices) catch
+                break :blk_tp (xfm.config.tp.size orelse 1) > 1 or xfm.config.tp.ibv_devices != null;
+            break :blk_tp rs.size > 1 or xfm.config.tp.ibv_devices != null;
+        };
+        const resident_local = !types.isStreamingActive(&xfm.config) and !tp.on() and !tp_active;
         return dr.resolveBurstArm(
             sampling,
             exact_rows >= 2,

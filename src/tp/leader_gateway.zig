@@ -262,7 +262,11 @@ pub const LeaderGateway = struct {
         stamp: GroupRoundStamp,
     ) anyerror!void {
         const self: *LeaderGateway = @ptrCast(@alignCast(raw.?));
-        return self.finishGroupWithStamp(allocator, entries, flags, stamp);
+        if (!self.sinkActive()) return;
+        if (!stamp.isStamped()) return self.finishGroupWithStamp(allocator, entries, flags, stamp);
+        const live_stamp = self.round_state.peekStamp();
+        if (!live_stamp.isStamped() or live_stamp.round_seq != stamp.round_seq) return error.SushiTpRoundMismatch;
+        return self.finishGroupWithStamp(allocator, entries, flags, live_stamp);
     }
 
     /// Opens a slot in the current grouped verify round and returns an armed `GroupVerifyGuard`

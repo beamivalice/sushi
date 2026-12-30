@@ -1432,7 +1432,11 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         qwen4_plan.abortExec(&ex);
     }
     const out = blk: {
+        var finished_forward = false;
         if (self.expert_stream) |engine| engine.beginForward();
+        errdefer if (!finished_forward) {
+            if (self.expert_stream) |engine| engine.finishForward(0);
+        };
 
         self.spec_capture_ssm = ctx.capture_ssm_seq;
         defer self.spec_capture_ssm = false;
@@ -1807,6 +1811,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             var final = mix.mixed;
             if (ctx.skip_lm_head) {
                 if (self.expert_stream) |engine| engine.finishForward(@intCast(batch * seq_len));
+                finished_forward = true;
                 errdefer _ = mlx.mlx_array_free(final);
                 if (ex.plans) |p| {
                     try qwen4_plan.keepInFixedOne(&p.wide_final_fixed, &final, 1, self.s);
@@ -1832,6 +1837,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             break :blk_head lgs;
         };
         if (self.expert_stream) |engine| engine.finishForward(@intCast(batch * seq_len));
+        finished_forward = true;
         errdefer _ = mlx.mlx_array_free(logits);
         if (ex.plans) |p| {
             if (mlx.mlx_array_dtype(logits) != .bfloat16) {

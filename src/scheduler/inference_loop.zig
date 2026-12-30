@@ -458,7 +458,29 @@ fn staticTpLossDue() bool {
 
 const post_reconnect_reset_timeout_ns: u64 = 5 * std.time.ns_per_s;
 
+const DefaultReconnectResetHooks = struct {
+    fn parkedStateBytes(lm: *LoadedModel) u64 {
+        return sched.parkedStateBytes(lm);
+    }
+    fn releaseParked(lm: *LoadedModel, ask: sched.ParkedAsk) void {
+        sched.releaseParked(lm, ask);
+    }
+    fn syncParkedModel(lm: *LoadedModel) void {
+        scheduler_mod.syncParkedModel(lm);
+    }
+    fn publishResidency(sch: *Scheduler) void {
+        scheduler_mod.publishHotCacheResidency(sch);
+    }
+    fn resetCache(h: arch_handle.Handle) !void {
+        return arch_handle.resetCache(h);
+    }
+};
+
 fn resetLeaderModelsAfterTpReconnect(sch: *Scheduler) !void {
+    return resetLeaderModelsAfterTpReconnectWith(sch, DefaultReconnectResetHooks);
+}
+
+pub fn resetLeaderModelsAfterTpReconnectWith(sch: *Scheduler, comptime Hooks: type) !void {
     var ready_models: [16]*LoadedModel = undefined;
     var n_models: usize = 0;
     sch.registry.mutex.lockUncancelable(sch.io);
@@ -475,18 +497,33 @@ fn resetLeaderModelsAfterTpReconnect(sch: *Scheduler) !void {
     const prev_timeout_ns = tp.setCollectiveTimeoutNs(post_reconnect_reset_timeout_ns, true);
     defer _ = tp.setCollectiveTimeoutNs(prev_timeout_ns, false);
     var cleared_ram = false;
-    defer if (cleared_ram) scheduler_mod.publishHotCacheResidency(sch);
+    defer if (cleared_ram) Hooks.publishResidency(sch);
     for (ready_models[0..n_models]) |lm| {
         const turn = arch_handle.turnFor(lm.handle, lm.config);
         defer turn.end();
+        var released_parked = false;
+        if (lm.handle != null) {
+            const parked_before = Hooks.parkedStateBytes(lm);
+            {
+                const prev_sup = tp.leadSuppressed();
+                tp.setSuppressLead(true);
+                defer tp.setSuppressLead(prev_sup);
+                Hooks.releaseParked(lm, .{ .bytes = std.math.maxInt(u64), .flush_to_disk = false });
+            }
+            released_parked = parked_before > 0 or Hooks.parkedStateBytes(lm) != parked_before;
+        }
+        var had_ram_entries = false;
         if (lm.prefix_cache) |*hc| {
             if (hc.entries.items.len > 0) {
                 hc.clearRamEntries("tp_reconnect");
-                scheduler_mod.syncParkedModel(lm);
-                cleared_ram = true;
+                had_ram_entries = true;
             }
         }
-        if (lm.handle) |h| try arch_handle.resetCache(h);
+        if (released_parked or had_ram_entries) {
+            Hooks.syncParkedModel(lm);
+            cleared_ram = true;
+        }
+        if (lm.handle) |h| try Hooks.resetCache(h);
     }
 }
 

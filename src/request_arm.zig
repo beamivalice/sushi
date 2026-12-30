@@ -78,6 +78,18 @@ pub fn atomicTokenId(allocator: std.mem.Allocator, tok: *const Tokenizer, text: 
     return if (ids.len == 1) ids[0] else null;
 }
 
+/// True when `tok` represents the thought-close marker as one atomic token (`<think>`/`</think>`,
+/// `[THINK]`/`[/THINK]`, or a bare atomic `</think>` / aliased `</think:opensource>`).
+pub fn hasAtomicThinkCloser(allocator: std.mem.Allocator, tok: *const Tokenizer) bool {
+    return reply_tags.thinkTokens(tok) != null or atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) != null;
+}
+
+/// Encode the thought-close bridge emitted when `continueAfterThought` closes an unclosed thought.
+pub fn encodeThinkCloseBridge(allocator: std.mem.Allocator, tok: *const Tokenizer) ![]u32 {
+    if (reply_tags.thinkTokens(tok)) |tt| return allocator.dupe(u32, &.{tt.close});
+    return tok.encode(allocator, think_tags.BARE_THINK_CLOSER);
+}
+
 /// Qwen's own thinking-budget recipe: the model is told time is up, then the
 /// closer is committed and the answer follows.
 pub const THINK_BOUND_EARLY_STOP = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
@@ -1202,5 +1214,154 @@ test "request_arm: clampThinkBoundForCallForce bounds thinking across max_tokens
         var fallback = try nameIds(a, &tok, "req_openai", mixed_tools, &only_closers);
         defer fallback.deinit(a);
         try std.testing.expectEqual(@as(usize, 2), fallback.slices.len);
+    }
+}
+
+test "hasAtomicThinkCloser agrees with armThinkBound across bracket, angle, and non-atomic tokenizers" {
+    const a = std.testing.allocator;
+    const Case = struct {
+        specials: []const []const u8,
+        tpl: []const u8,
+        model_type: []const u8,
+        open_name: ?[]const u8,
+        close_name: ?[]const u8,
+        want_atomic: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .specials = &.{ "[THINK]", "[/THINK]", "[TOOL_CALLS]" },
+            .tpl = "{% for m in messages %}{% if m.role == 'assistant' %}{% if m.reasoning_content %}[THINK]{{ m.reasoning_content }}[/THINK]{% endif %}{{ m.content }}{% else %}{{ m.content }}{% endif %}{% endfor %}",
+            .model_type = "mistral5",
+            .open_name = "[THINK]",
+            .close_name = "[/THINK]",
+            .want_atomic = true,
+        },
+        .{
+            .specials = &.{ "<think>", "</think>" },
+            .tpl = "{% for m in messages %}{% if m.role == 'assistant' %}{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% else %}{{ m.content }}{% endif %}{% endfor %}",
+            .model_type = "qwen4_moe",
+            .open_name = "<think>",
+            .close_name = "</think>",
+            .want_atomic = true,
+        },
+        .{
+            .specials = &.{},
+            .tpl = "{% for m in messages %}{% if m.role == 'assistant' %}{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% else %}{{ m.content }}{% endif %}{% endfor %}",
+            .model_type = "plain",
+            .open_name = null,
+            .close_name = null,
+            .want_atomic = false,
+        },
+    };
+    for (cases) |c| {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), c.specials);
+        defer tokenizer_mod.deinitTestTokenizer(&tok);
+        var cc = chat_mod.ChatConfig{
+            .chat_template = c.tpl,
+            .bos_token = null,
+            .eos_token = null,
+            .add_bos_token = false,
+            .allocator = a,
+            .model_type = c.model_type,
+        };
+        try cc.compile();
+        defer cc.dropCompiled();
+
+        var prompt_buf = [_]u32{ 'H', 'i', 0 };
+        const prompt: []const u32 = if (c.open_name) |o| blk: {
+            prompt_buf[2] = tok.specialTokenId(o).?;
+            break :blk prompt_buf[0..3];
+        } else prompt_buf[0..2];
+        const armed = armThinkBound(a, true, &cc, &tok, prompt, true, 64);
+        defer if (armed) |b| a.free(b.forced);
+        try std.testing.expectEqual(c.want_atomic, armed != null);
+        try std.testing.expectEqual(armed != null, hasAtomicThinkCloser(a, &tok));
+        if (c.close_name) |cn| {
+            try std.testing.expectEqual(tok.specialTokenId(cn).?, armed.?.closer_id);
+        }
+    }
+}
+
+test "encodeThinkCloseBridge closes unclosed thoughts for bracket and angle think tokenizers" {
+    const reply_stream = @import("text_chat.zig").reply_stream;
+    const a = std.testing.allocator;
+    const Case = struct {
+        specials: []const []const u8,
+        open_name: []const u8,
+        close_name: []const u8,
+        want_reading: reply_tags.Reading,
+    };
+    const cases = [_]Case{
+        .{
+            .specials = &.{ "[THINK]", "[/THINK]", "[TOOL_CALLS]" },
+            .open_name = "[THINK]",
+            .close_name = "[/THINK]",
+            .want_reading = .call_token,
+        },
+        .{
+            .specials = &.{ "<think>", "</think>" },
+            .open_name = "<think>",
+            .close_name = "</think>",
+            .want_reading = .token,
+        },
+    };
+    for (cases) |c| {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), c.specials);
+        defer tokenizer_mod.deinitTestTokenizer(&tok);
+        const reading = reply_tags.readingOf(&tok);
+        try std.testing.expectEqual(c.want_reading, reading);
+        const open_id = tok.specialTokenId(c.open_name).?;
+        const close_id = tok.specialTokenId(c.close_name).?;
+
+        const bridge = try encodeThinkCloseBridge(a, &tok);
+        defer a.free(bridge);
+        try std.testing.expectEqualSlices(u32, &.{close_id}, bridge);
+
+        const head_ids = [_]u32{ open_id, 'h', 'm', 'm' };
+        const answer_ids = [_]u32{ '4', '2' };
+        const combined = try std.mem.concat(a, u32, &.{ &head_ids, bridge, &answer_ids });
+        defer a.free(combined);
+
+        // Non-streaming path: decodeReply + splitThinkBlock.
+        const decoded = try reply_tags.decodeReply(a, &tok, reading, combined);
+        defer a.free(decoded);
+        const split = think_tags.splitThinkBlock(reading, decoded, true, false);
+        try std.testing.expect(split.closed);
+        try std.testing.expectEqualStrings("hmm", split.reasoning_content orelse "");
+        try std.testing.expectEqualStrings("42", split.content);
+
+        // Streaming path: ReplyDecoder + ReplyStream.
+        var dec: reply_tags.ReplyDecoder = .{ .reading = reading };
+        var dec_buf: std.ArrayList(u8) = .empty;
+        defer dec_buf.deinit(a);
+        var rs = try reply_stream.ReplyStream.init(a, .{
+            .reading = reading,
+            .prompt_opened_think = false,
+            .has_tools = false,
+        });
+        defer rs.deinit(a);
+        var stream_reasoning: std.ArrayList(u8) = .empty;
+        defer stream_reasoning.deinit(a);
+        var stream_content: std.ArrayList(u8) = .empty;
+        defer stream_content.deinit(a);
+        for (combined) |id| {
+            const piece = try dec.decodeInto(a, &tok, id, &dec_buf);
+            for (try rs.pushChunk(a, null, piece, false)) |ev| switch (ev) {
+                .reasoning_delta => |d| try stream_reasoning.appendSlice(a, d),
+                .content_delta => |d| try stream_content.appendSlice(a, d),
+                else => {},
+            };
+        }
+        for (try rs.pushChunk(a, null, dec.flush(), true)) |ev| switch (ev) {
+            .reasoning_delta => |d| try stream_reasoning.appendSlice(a, d),
+            .content_delta => |d| try stream_content.appendSlice(a, d),
+            else => {},
+        };
+        try std.testing.expectEqualStrings("hmm", stream_reasoning.items);
+        try std.testing.expectEqualStrings("42", stream_content.items);
     }
 }

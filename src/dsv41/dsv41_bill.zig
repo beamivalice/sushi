@@ -185,12 +185,18 @@ pub fn engramHostPlanForConfig(config: *const model_mod.ModelConfig) engram.Host
     return engramPolicy(config).forLoad(c.engram, 0);
 }
 
+/// True when tensor parallelism is active via initialized runtime state, CLI overrides, or TP env vars.
+pub fn tpActiveForConfig(config: *const model_mod.ModelConfig) bool {
+    if (@import("../tp_types.zig").on()) return true;
+    const rs = @import("../tp/slice_plan.zig").resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices) catch {
+        return (config.tp.size orelse 1) > 1 or config.tp.ibv_devices != null;
+    };
+    return rs.size > 1;
+}
+
 /// Active DSv4.1 verify rollback slack for `config` (`64` on resident single-node NAX GPU; `16` otherwise).
 pub fn verifySlackForConfig(config: *const model_mod.ModelConfig) u32 {
-    const tp_active = @import("../tp_types.zig").on() or
-        (if (config.tp.size) |sz| sz > 1 else false) or
-        config.tp.ibv_devices != null;
-    return dsv41_config.verifySlackFor(config.expert_resident, tp_active, @import("sushi_trellis").kernels.gemmNaxOn());
+    return dsv41_config.verifySlackFor(config.expert_resident, tpActiveForConfig(config), @import("sushi_trellis").kernels.gemmNaxOn());
 }
 
 /// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`
