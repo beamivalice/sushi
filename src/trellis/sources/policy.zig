@@ -432,6 +432,11 @@ pub const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 4 } },
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 2, .nsplit = 1 } },
     .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
+    // Hy4.1-Flash 3072-hidden dense trunk on M5 Max Class.s (avoids kph=1 nsplit=27..32 over-splitting; preserves Ultra K5/K6).
+    .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 2, .nsplit = 8, .ultra_k5 = .{ .kph = 4, .nsplit = 8 }, .ultra_k6 = .{ .kph = 4, .nsplit = 8 } },
+    .{ .in_dim = 13824, .out_dim = 3072, .groups = 1, .kph = 2, .nsplit = 9, .ultra_k5 = .{ .kph = 4, .nsplit = 9 }, .ultra_k6 = .{ .kph = 4, .nsplit = 9 } },
+    .{ .in_dim = 3072, .out_dim = 16384, .groups = 1, .kph = 1, .nsplit = 3, .ultra_k5 = .{ .kph = 4, .nsplit = 2 }, .ultra_k6 = .{ .kph = 4, .nsplit = 2 } },
+    .{ .in_dim = 3072, .out_dim = 13824, .groups = 1, .kph = 1, .nsplit = 3, .ultra_k5 = .{ .kph = 4, .nsplit = 2 }, .ultra_k6 = .{ .kph = 4, .nsplit = 2 } },
     .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 4, .nsplit = 6, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
     .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
