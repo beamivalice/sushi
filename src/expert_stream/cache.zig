@@ -573,10 +573,15 @@ pub const GroupCache = struct {
     /// Valid until the scratch's next `begin`. When `write_remapped` is true, populates `remapped` only when
     /// `workspace` is true; when false, skips `union_slots` memset and `remapped` population unconditionally.
     pub fn resolveInto(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, comptime write_remapped: bool) error{ExpertOutOfRange}!GroupResolution {
-        return self.resolveIntoImpl(scratch, occurrences, if (write_remapped) .workspace_only else .none);
+        return self.resolveIntoPinned(scratch, occurrences, &.{}, write_remapped);
     }
 
-    fn resolveIntoImpl(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, comptime remap: RemapMode) error{ExpertOutOfRange}!GroupResolution {
+    /// `resolveInto` additionally protecting every expert in `pinned` (e.g. slots an in-flight GPU wave reads) from eviction.
+    pub fn resolveIntoPinned(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, pinned: []const u16, comptime write_remapped: bool) error{ExpertOutOfRange}!GroupResolution {
+        return self.resolveIntoImpl(scratch, occurrences, pinned, if (write_remapped) .workspace_only else .none);
+    }
+
+    fn resolveIntoImpl(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, pinned: []const u16, comptime remap: RemapMode) error{ExpertOutOfRange}!GroupResolution {
         std.debug.assert(scratch.in_route);
         const expert_count = self.expert_to_slot.len;
         std.debug.assert(scratch.last.len >= expert_count);
@@ -610,8 +615,20 @@ pub const GroupCache = struct {
             last[expert] = std.math.maxInt(usize);
             counts[expert] = 0;
         };
+        var pinned_resident: usize = 0;
+        for (pinned) |expert| {
+            if (expert < expert_count and last[expert] == std.math.maxInt(usize)) {
+                last[expert] = occurrences.len;
+                if (self.expert_to_slot[expert] >= 0) pinned_resident += 1;
+            }
+        }
+        defer for (pinned) |expert| {
+            if (expert < expert_count and last[expert] == occurrences.len) {
+                last[expert] = std.math.maxInt(usize);
+            }
+        };
 
-        const workspace = union_ids.len > self.slot_to_expert.len;
+        const workspace = union_ids.len + pinned_resident > self.slot_to_expert.len;
         const bindings_start = scratch.bindings.items.len;
         var hits: usize = 0;
         var misses: usize = 0;
@@ -630,7 +647,7 @@ pub const GroupCache = struct {
         }
         const bindings = scratch.bindings.items[bindings_start..];
 
-        const admission_cap = self.slot_to_expert.len - hits;
+        const admission_cap = self.slot_to_expert.len -| (hits + pinned_resident);
         const admit_count = @min(admission_cap, misses);
         scratch.order.clearRetainingCapacity();
         for (bindings, 0..) |binding, i| {
@@ -787,7 +804,7 @@ pub const GroupCache = struct {
         defer scratch.deinit(allocator);
         try scratch.begin(allocator, occurrences.len, self.expert_to_slot.len);
         defer scratch.end();
-        const borrowed = try self.resolveIntoImpl(&scratch, occurrences, .always);
+        const borrowed = try self.resolveIntoImpl(&scratch, occurrences, &.{}, .always);
         const union_ids = try allocator.dupe(u16, borrowed.union_ids);
         errdefer allocator.free(union_ids);
         const remapped = try allocator.dupe(u16, borrowed.remapped);
@@ -3004,5 +3021,66 @@ test "SLRU: cold-start demand miss evicts unused prefetch before first demand re
         defer d2.deinit(t.allocator);
         try t.expectEqual(@as(i32, 0), cache.expert_to_slot[0]);
         try t.expectEqual(@as(i32, -1), cache.expert_to_slot[1]);
+    }
+}
+
+test "GroupCache.resolveIntoPinned protects pinned experts from eviction" {
+    const t = std.testing;
+    for ([_]EvictionPolicy{ .lru, .slru }) |policy| {
+        var cache = try GroupCache.initWithPolicy(t.allocator, 4, 16, policy);
+        defer cache.deinit();
+        var first = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3 });
+        defer first.deinit(t.allocator);
+        markResolvedReady(&cache, &first);
+        var scratch: RouteScratch = .{};
+        defer scratch.deinit(t.allocator);
+        try scratch.begin(t.allocator, 4, 16);
+        defer scratch.end();
+        const res = try cache.resolveIntoPinned(&scratch, &.{ 4, 5 }, &.{0}, false);
+        try t.expect(!res.workspace);
+        try t.expectEqual(@as(usize, 0), res.declined);
+        markResolvedReady(&cache, &res);
+        try t.expect(cache.expert_to_slot[0] >= 0);
+        try t.expect(cache.expert_to_slot[4] >= 0);
+        try t.expect(cache.expert_to_slot[5] >= 0);
+        try t.expectEqual(@as(i32, -1), cache.expert_to_slot[1]);
+        try t.expectEqual(@as(i32, -1), cache.expert_to_slot[2]);
+        try t.expect(cache.expert_to_slot[3] >= 0);
+    }
+}
+
+test "GroupCache.resolveIntoPinned caps admission and enters workspace when hits + pinned + misses exceed slots" {
+    const t = std.testing;
+    for ([_]EvictionPolicy{ .lru, .slru }) |policy| {
+        var cache = try GroupCache.initWithPolicy(t.allocator, 4, 16, policy);
+        defer cache.deinit();
+        var first = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3 });
+        defer first.deinit(t.allocator);
+        markResolvedReady(&cache, &first);
+        const slot0 = cache.expert_to_slot[0];
+        const slot1 = cache.expert_to_slot[1];
+        const slot2 = cache.expert_to_slot[2];
+        var scratch: RouteScratch = .{};
+        defer scratch.deinit(t.allocator);
+        try scratch.begin(t.allocator, 3, 16);
+        defer scratch.end();
+        // 1 hit (2) + 2 distinct pinned residents (0, 1; with dup 0 and overlap 2) + 2 misses (4, 5) = 5 > 4 slots.
+        const res = try cache.resolveIntoPinned(&scratch, &.{ 2, 4, 5 }, &.{ 0, 1, 0, 2 }, true);
+        try t.expect(res.workspace);
+        try t.expectEqual(@as(usize, 1), res.hits);
+        try t.expectEqual(@as(usize, 2), res.misses);
+        try t.expectEqual(@as(usize, 1), res.declined);
+        try t.expectEqual(slot0, cache.expert_to_slot[0]);
+        try t.expectEqual(slot1, cache.expert_to_slot[1]);
+        try t.expectEqual(slot2, cache.expert_to_slot[2]);
+        try t.expectEqual(@as(i32, -1), cache.expert_to_slot[3]);
+        var admitted: usize = 0;
+        if (cache.expert_to_slot[4] >= 0) admitted += 1;
+        if (cache.expert_to_slot[5] >= 0) admitted += 1;
+        try t.expectEqual(@as(usize, 1), admitted);
+        // Verify scratch.last was cleanly restored for pinned entries.
+        try t.expectEqual(std.math.maxInt(usize), scratch.last[0]);
+        try t.expectEqual(std.math.maxInt(usize), scratch.last[1]);
+        try t.expectEqual(std.math.maxInt(usize), scratch.last[2]);
     }
 }

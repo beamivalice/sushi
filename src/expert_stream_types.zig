@@ -342,6 +342,12 @@ pub const GroupCacheClient = struct {
         return out;
     }
 
+    pub fn resolveIntoPinned(self: *GroupCacheClient, scratch: *RouteScratchClient, experts: []const u16, pinned: []const u16, comptime write_remapped: bool) !GroupResolution {
+        var out: GroupResolution = undefined;
+        try call_mod.call("es_gcResolveIntoPinned", .{ @as(*anyopaque, @ptrCast(self)), @as(*anyopaque, @ptrCast(scratch)), experts, pinned, write_remapped, @as(*anyopaque, @ptrCast(&out)) });
+        return out;
+    }
+
     pub fn markReady(self: *GroupCacheClient, slot: u16) void {
         call_mod.call("es_gcMarkReady", .{ @as(*anyopaque, @ptrCast(self)), slot });
     }

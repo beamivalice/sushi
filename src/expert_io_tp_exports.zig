@@ -591,6 +591,16 @@ pub const Impl = struct {
             try ptr.resolveInto(sc, experts, false);
     }
 
+    pub fn es_gcResolveIntoPinned(gc: *anyopaque, scratch: *anyopaque, experts: []const u16, pinned: []const u16, write_remapped: bool, out_res: *anyopaque) anyerror!void {
+        const ptr: *es_cache.GroupCache = @ptrCast(@alignCast(gc));
+        const sc: *es_cache.RouteScratch = @ptrCast(@alignCast(scratch));
+        const dst: *es_cache.GroupResolution = @ptrCast(@alignCast(out_res));
+        dst.* = if (write_remapped)
+            try ptr.resolveIntoPinned(sc, experts, pinned, true)
+        else
+            try ptr.resolveIntoPinned(sc, experts, pinned, false);
+    }
+
     pub fn es_gcMarkReady(gc: *anyopaque, slot: u16) void {
         const ptr: *es_cache.GroupCache = @ptrCast(@alignCast(gc));
         ptr.markReady(slot);
