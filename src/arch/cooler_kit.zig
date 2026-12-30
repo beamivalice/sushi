@@ -1055,6 +1055,11 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 return plan_mod.runDraftLimit(m, d, t1, lim);
             }
 
+            pub fn pushSampledVerify(xfm: *Trunk, sampling: sampler.SamplingParams) ?@import("prefix_controller.zig").ScopedOptBool {
+                if (comptime @hasDecl(Spec, "pushSampledVerify")) return Spec.pushSampledVerify(xfm, sampling);
+                return null;
+            }
+
             pub fn verify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.mlx_array {
                 const st = xfm.arch_state.get(StateT) orelse return Spec.ModelMissingErr;
                 const m = st.model orelse return Spec.ModelMissingErr;
@@ -1243,6 +1248,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
             }
 
             pub const has_burst_arm: bool = @hasDecl(Spec, "burstArm");
+            pub const SoloVerify = if (@hasDecl(Spec, "SoloVerify")) Spec.SoloVerify else void;
 
             pub fn burstArm(xfm: *Trunk, sampling: sampler.SamplingParams) ?drafter_round.BurstArm {
                 if (comptime has_burst_arm) return Spec.burstArm(xfm, sampling);
