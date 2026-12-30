@@ -425,8 +425,8 @@ pub const NaxTuned = struct {
 /// Shared-expert shapes (`2560 -> 1280`, `640 -> 2560`) stay off this table so `shared_trellis`
 /// always receives `kph == 1` and `nsplit >= 2`.
 pub const NAX_TUNED = [_]NaxTuned{
-    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 5, .ultra_all = .{ .kph = 4, .nsplit = 10 }, .ultra_k5 = .{ .kph = 4, .nsplit = 10 } },
-    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1, .ultra_all = .{ .kph = 2, .nsplit = 2 }, .ultra_k5 = .{ .kph = 2, .nsplit = 2 } },
+    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 5, .ultra_all = .{ .kph = 4, .nsplit = 10 } },
+    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1, .ultra_all = .{ .kph = 2, .nsplit = 2 } },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 2, .nsplit = 8, .ultra_k5 = .{ .kph = 4, .nsplit = 2 } },
     .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_all = .{ .kph = 4, .nsplit = 8 }, .ultra_k5 = .{ .kph = 1, .nsplit = 8 } },
     .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 4 } },
@@ -1854,12 +1854,32 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
             const lm_u_all = rowsGeometry(5120, 129280, rows, 1, 96, .{ .exact = true, .wide = true, .lm_head_nax_all = true }, p, null, null, .{});
             try t.expect(lm_u_all.nax and lm_u_all.kph == 2 and lm_u_all.nsplit == 1 and rowsFolds(lm_u_all));
         }
-        // Every NAX table must keep `(in_dim, out_dim, groups)` keys strictly unique.
+        // Every NAX table must keep `(in_dim, out_dim, groups)` keys strictly unique, and no NAX_ULTRA_K4/K5/K6
+        // row may be shadowed by a non-skip_ultra NAX_TUNED entry or by NAX_ULTRA_K6_WIDE.
         for ([_][]const NaxTuned{ &NAX_TUNED, &NAX_ULTRA_K4, &NAX_ULTRA_K5, &NAX_ULTRA_K6, &NAX_ULTRA_K6_WIDE }) |tbl| {
             for (tbl, 0..) |a, i| {
                 for (tbl[i + 1 ..]) |b| {
                     try t.expect(!(a.in_dim == b.in_dim and a.out_dim == b.out_dim and a.groups == b.groups));
                 }
+            }
+        }
+        for (NAX_ULTRA_SCALAR_R1, 0..) |a, i| {
+            for (NAX_ULTRA_SCALAR_R1[i + 1 ..]) |b| {
+                try t.expect(!(a.in_dim == b.in_dim and a.out_dim == b.out_dim));
+            }
+        }
+        for ([_][]const NaxTuned{ &NAX_ULTRA_K4, &NAX_ULTRA_K5, &NAX_ULTRA_K6 }) |tbl| {
+            for (tbl) |u| {
+                for (NAX_TUNED) |nt| {
+                    if (nt.in_dim == u.in_dim and nt.out_dim == u.out_dim and nt.groups == u.groups) {
+                        try t.expect(nt.skip_ultra);
+                    }
+                }
+            }
+        }
+        for (NAX_ULTRA_K6) |u| {
+            for (NAX_ULTRA_K6_WIDE) |w| {
+                try t.expect(!(w.in_dim == u.in_dim and w.out_dim == u.out_dim and w.groups == u.groups));
             }
         }
         const k4_in = rowsGeometry(5120, 1792, 4, 1, 64, exact_wide, p, null, null, .{});

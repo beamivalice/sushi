@@ -2249,17 +2249,34 @@ test "exl3 linear: the GEMM inputs of one groups, rows and window are built once
 }
 
 test "exl3 Ultra pins the K5 query projection geometry at every decode width" {
-    const scope = device.withProfile(device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
-    defer scope.end();
-    inline for (.{ 80, 64 }) |n| {
-        var weight = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(weight);
-        try mlx.check(mlx.mlx_zeros(&weight, &[_]c_int{ 1, 80, 2048, n }, 4, .uint16, mlx.gpuStream()));
-        const geo = try Geo.init(weight, null, .{ .exact = true });
-        for (geo.rows) |slot| {
-            const g = slot.?.g;
-            try std.testing.expectEqual(@as(c_int, 2), g.kph);
-            try std.testing.expectEqual(@as(c_int, 1), g.nsplit);
+    {
+        const scope = device.withProfile(device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
+        defer scope.end();
+        inline for (.{ 80, 64 }) |n| {
+            var weight = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(weight);
+            try mlx.check(mlx.mlx_zeros(&weight, &[_]c_int{ 1, 80, 2048, n }, 4, .uint16, mlx.gpuStream()));
+            const geo = try Geo.init(weight, null, .{ .exact = true });
+            for (geo.rows) |slot| {
+                const g = slot.?.g;
+                try std.testing.expectEqual(@as(c_int, 2), g.kph);
+                try std.testing.expectEqual(@as(c_int, 2), g.nsplit);
+            }
+        }
+    }
+    {
+        const scope = device.withProfile(device.Profile.from("g17s", .{ .major = 26, .minor = 2 }, false));
+        defer scope.end();
+        inline for (.{ 80, 64 }) |n| {
+            var weight = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(weight);
+            try mlx.check(mlx.mlx_zeros(&weight, &[_]c_int{ 1, 80, 2048, n }, 4, .uint16, mlx.gpuStream()));
+            const geo = try Geo.init(weight, null, .{ .exact = true });
+            for (geo.rows) |slot| {
+                const g = slot.?.g;
+                try std.testing.expectEqual(@as(c_int, 2), g.kph);
+                try std.testing.expectEqual(@as(c_int, 1), g.nsplit);
+            }
         }
     }
 }
