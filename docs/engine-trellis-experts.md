@@ -130,7 +130,9 @@ Key policy constants and rules:
   `16×32×32` FP16 NAX (`GEMM_NAX[_TM]_SOURCE`, plus lossless F16 `KPAR=8/4` `GEMM_NAX_KPAR[_TM]_SOURCE` on `Class.d`
   PAIR1 `tile_major` when `nslots <= 16 * E`, overridable via `SUSHI_TRELLIS_M16_F16`), `uint4` 8 KiB TG + `grid_yx`
   `16×32×32` INT8 NAX (`GEMM_NAX_I8[_TM]_SOURCE`), and shared-B `2× 16×32×32` dense INT8 NAX (`denseI8FastBody`); one
-  compiled GEMM config is reused across window counts. On `gpuWindowPrefillOn` geometries (`4096×2048` E≤256 k=8;
+  compiled GEMM config is reused across window counts. Dense INT8 NAX picks its grid order per shape and row regime
+  (`denseI8GridRowsX`): row blocks on `grid.x` for narrow small-row outputs and large wide-output chunks, column tiles
+  on `grid.x` for wide-K and very wide outputs. On `gpuWindowPrefillOn` geometries (`4096×2048` E≤256 k=8;
   `2560×640` E≤512 k=10), a single threadgroup builds the window table and inverse sort map on GPU and finish-reduce
   reads through that inverse; other geometries build the table on host.
 - **NAX body invariants:** `x` pointers clamp into the valid range once per run (branch-free loads), k-loop is

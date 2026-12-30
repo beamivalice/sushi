@@ -966,7 +966,7 @@ pub const dense_i8_nax_static_specs = [_]KernelSpec{
             common.inSlot("w", common.fix(.int8)),
         },
         .outputs = &.{common.outSlot("y", common.fix(.float16))},
-        .params = &.{ common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("INV_SW_H") },
+        .params = &.{ common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("INV_SW_H"), common.fcIntDefault("ROWS_X", 0) },
     },
     .{
         .name = "sushi_trellis_dense_i8_gemm_fused",
@@ -986,6 +986,7 @@ pub const dense_i8_nax_static_specs = [_]KernelSpec{
             common.fcInt("ODIM"),
             common.fcInt("INV_SW_H"),
             common.fcIntDefault("ROW_MAJOR_OUT", 0),
+            common.fcIntDefault("ROWS_X", 0),
         },
     },
 };

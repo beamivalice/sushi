@@ -6,6 +6,7 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- Trellis dense INT8 NAX GEMMs pick the grid order by shape and row regime, keeping row blocks adjacent only where the measured prefill wins and column tiles where activation reuse wins.
 - Accepted HTTP connections disable Nagle (`TCP_NODELAY`), so small SSE token frames are no longer delayed by the kernel.
 - Mistral 5 Tekken v15 tokenizers reuse verified special-token boundaries across growing multi-turn prompts instead of re-encoding the whole prompt each turn.
 - DeepSeek-V4.1 lookup-only drafting scans long prompt 3-gram/2-gram consensus windows directly in 8-lane chunks instead of token-by-token history access.

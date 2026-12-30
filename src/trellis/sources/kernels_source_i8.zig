@@ -1066,8 +1066,9 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\const uint grp = uint(threadgroup_position_in_grid.z);
         \\const uint groups = uint(threadgroups_per_grid.z);
         \\const uint rows = uint(x_shape[0]) / groups;
-        \\const uint output_base = uint(threadgroup_position_in_grid.x) * BN;
-        \\const uint row_in_grp = uint(threadgroup_position_in_grid.y) * BM;
+        \\const bool row_x = ROWS_X != 0;
+        \\const uint output_base = uint(row_x ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x) * BN;
+        \\const uint row_in_grp = uint(row_x ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y) * BM;
         \\const uint sg_m = sg / SGN;
         \\const uint sg_n = sg % SGN;
         \\const uint sg_row_in_grp = row_in_grp + sg_m * RPS;
@@ -1200,7 +1201,7 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\const uint grp = uint(threadgroup_position_in_grid.z);
         \\const uint groups = uint(threadgroups_per_grid.z);
         \\const uint rows = uint(x_shape[0]) / groups;
-        \\const uint row_in_grp = uint(threadgroup_position_in_grid.y) * BM;
+        \\const uint row_in_grp = uint((ROWS_X != 0) ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y) * BM;
         \\const uint sg_m = sg / SGN;
         \\const uint sg_n = sg % SGN;
         \\const uint sg_row_in_grp = row_in_grp + sg_m * RPS;
@@ -1212,7 +1213,7 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\float4 acc[4u * NP] = {};
         \\if (active) {
         \\  const short2 origin = nax_origin(lane);
-        \\  const uint output_base = uint(threadgroup_position_in_grid.x) * BN;
+        \\  const uint output_base = uint((ROWS_X != 0) ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x) * BN;
         \\  const uint row0 = grp * rows + sg_row_in_grp;
         \\  const uint rem_rows = rows - 1u - sg_row_in_grp;
         \\  const device int8_t *wb = w + (((size_t)grp * ((size_t)ODIM / 32u) + (size_t)(output_base / 32u + sg_n)) * ((size_t)IDIM / 32u)) * 1024u + (size_t)lane * 32u;
@@ -1351,7 +1352,7 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\#pragma clang loop unroll(full)
         \\for (uint i = 0u; i < 4u * NP; i++) hacc[i] = half4(acc[i] * sw_f32);
         \\const short2 origin = nax_origin(lane);
-        \\const uint output_base = uint(threadgroup_position_in_grid.x) * BN;
+        \\const uint output_base = uint((ROWS_X != 0) ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x) * BN;
         \\const float sc = 0.08838834764831845f;
         \\const uint row_sub = lane >> 4u;
         \\const uint sub_lane = lane & 15u;

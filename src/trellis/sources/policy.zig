@@ -67,6 +67,18 @@ pub fn moeI8ScheduleFor(rows: c_int, experts: u32, topk: c_int, tile_major: bool
     return .bm64_bn64_8sg;
 }
 
+/// Dense INT8 NAX GEMM grid order: row blocks on `grid.x` (`true`) so one column tile's row blocks
+/// run adjacent, or column tiles on `grid.x` (`false`) so one row block's column tiles share activations.
+/// Measured on M5 Max (`shared.exl3_dense_i8_prefill`): narrow outputs win at small rows, wide outputs
+/// and the largest chunks win with row blocks; wide-K and very wide outputs keep column tiles.
+pub fn denseI8GridRowsX(rows: c_int, in_dim: c_int, out_dim: c_int) bool {
+    if (rows <= 0 or in_dim <= 0 or out_dim <= 0) return false;
+    if (out_dim <= 1024) return rows <= 1024;
+    if (out_dim >= 8192 and out_dim <= 16384) return rows >= 4096;
+    if (in_dim >= 4096 and in_dim <= 6144 and out_dim <= 4096) return rows >= 8192;
+    return false;
+}
+
 pub fn gemmWindowsFirst(in_dim: c_int, out_dim: c_int, nwin: c_int, win: c_int, min_rows: c_int, class: device.Class) bool {
     // A 64-row activation tile spans 96 KiB at width 1536 and feeds 24 adjacent BN64 groups.
     const square = class == .d and win == 64 and in_dim == 1536 and out_dim == in_dim;
@@ -2365,6 +2377,32 @@ test "exl3 policy: square routed GEMM reuses activations across columns on wide 
     try t.expect(gemmWindowsFirst(3072, 3072, 512, 64, 32768, .d));
     try t.expect(gemmWindowsFirst(1536, 3072, 512, 64, 32768, .d));
     try t.expect(!gemmWindowsFirst(3072, 1536, 512, 64, 32768, .s));
+}
+
+test "exl3 policy: dense INT8 NAX grid order gates row blocks to narrow small-row outputs and large wide-output chunks" {
+    const t = std.testing;
+    // narrow_ffn [640x2560]: rows-first only for small M.
+    try t.expect(denseI8GridRowsX(256, 2560, 640));
+    try t.expect(denseI8GridRowsX(1024, 2560, 640));
+    try t.expect(!denseI8GridRowsX(2048, 2560, 640));
+    try t.expect(!denseI8GridRowsX(8192, 2560, 640));
+    // qwen_qkv [10240x2560]: rows-first once M fills the wide-output grid.
+    try t.expect(!denseI8GridRowsX(256, 2560, 10240));
+    try t.expect(!denseI8GridRowsX(2048, 2560, 10240));
+    try t.expect(denseI8GridRowsX(4096, 2560, 10240));
+    try t.expect(denseI8GridRowsX(8192, 2560, 10240));
+    // dsv41_shared [2304x5120]: rows-first only at the largest chunk.
+    try t.expect(!denseI8GridRowsX(256, 5120, 2304));
+    try t.expect(!denseI8GridRowsX(4096, 5120, 2304));
+    try t.expect(denseI8GridRowsX(8192, 5120, 2304));
+    // dsv41_wo_b [5120x8192] (wide K) and dsv41_wq_b [32768x1280] (very wide output) keep column tiles.
+    for ([_]c_int{ 256, 1024, 4096, 8192 }) |rows| {
+        try t.expect(!denseI8GridRowsX(rows, 8192, 5120));
+        try t.expect(!denseI8GridRowsX(rows, 1280, 32768));
+    }
+    try t.expect(!denseI8GridRowsX(0, 2560, 640));
+    try t.expect(!denseI8GridRowsX(256, 0, 640));
+    try t.expect(!denseI8GridRowsX(256, 2560, 0));
 }
 
 test "exl3 policy: moeI8Schedule 3-tier M crossovers (BM=16, BM=32, 8-SG 64x64) are strictly monotonic and moeI8Bm32WarmRows covers sealed prefill" {
