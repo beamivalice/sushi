@@ -3906,7 +3906,7 @@ test "group_sched: restoreEndWith queries heldBytes before reset, defers while a
         S.parked_syncs = 0;
         var box: TestSlotBox = .{};
         var slot = box.view();
-        slot.model = .{ .raw = @ptrCast(&m), .sync_parked = S.syncParkedCb };
+        slot.model = .{ .raw = @ptrCast(&m), .sync_parked_fn = S.syncParkedCb };
         restoreEndWith(S.Hooks, &slot, &xfm, 4 << 20, S.onSync);
         try testing.expect(m.held_read_before_clear);
         try testing.expectEqual(@as(usize, 1), m.clears);
