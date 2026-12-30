@@ -348,6 +348,10 @@ pub fn parkStateShouldSync(other_active: bool, released_seats: bool, need_trim: 
     return (released_seats or !other_active) and (need_trim or pool_free > 0);
 }
 
+fn restoreEndShouldSync(other_active: bool, dropped: bool, pool_free: u64) bool {
+    return parkStateShouldSync(other_active, false, dropped, pool_free);
+}
+
 /// Speculative rows past `prompt + max_tokens` billed for `slot` on `xfm`.
 pub fn slotPastEnd(slot: *const Slot, xfm: *const Trunk) u64 {
     return bills_policy.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.has_mtp });
@@ -1097,7 +1101,7 @@ pub fn restoreEnd(comptime H: type, slot: *Slot, xfm: *Trunk) void {
             }
         };
     }
-    if (dropped or mlx.engine.poolFree() > 0) syncAndTrim();
+    if (restoreEndShouldSync(H.otherActive(m, slot), dropped, mlx.engine.poolFree())) syncAndTrim();
     if (H.servesMulti(m)) H.unbind(m);
     slot.model.syncParked();
 }
@@ -1138,6 +1142,13 @@ pub fn SeatedPrefix(comptime H: type) type {
             }
             pub fn unbind(m: H.Model) void {
                 m.unbind(null);
+            }
+            pub fn otherActive(m: H.Model, slot: *Slot) bool {
+                const ModelT = @typeInfo(H.Model).pointer.child;
+                if (comptime !@hasField(ModelT, "seats")) return false;
+                const cur = H.slotRequest(slot);
+                for (m.seats) |*seat| if (seat.holder != null and seat.holder != cur) return true;
+                return false;
             }
         };
 
@@ -3802,6 +3813,14 @@ test "group_sched: parkStateShouldSync defers GPU drain while other seats decode
     try testing.expect(parkStateShouldSync(false, false, true, 0));
     try testing.expect(parkStateShouldSync(false, false, false, 4096));
     try testing.expect(!parkStateShouldSync(false, false, false, 0));
+}
+
+test "group_sched: restoreEnd defers its GPU drain and trim while another seat decodes" {
+    try testing.expect(!restoreEndShouldSync(true, true, 8 << 20));
+    try testing.expect(!restoreEndShouldSync(true, false, 8 << 20));
+    try testing.expect(restoreEndShouldSync(false, true, 0));
+    try testing.expect(restoreEndShouldSync(false, false, 4096));
+    try testing.expect(!restoreEndShouldSync(false, false, 0));
 }
 
 test "group_sched: fillTemplateSlotBounds converts raw confidence logits via sigmoid into (0, 1) probabilities" {

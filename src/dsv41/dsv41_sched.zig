@@ -1288,6 +1288,11 @@ const RestoreHooks = struct {
     pub fn unbind(dsv: *dsv41_model.Model) void {
         dsv41_model.unbindRows(dsv, null);
     }
+    pub fn otherActive(dsv: *dsv41_model.Model, slot: *Slot) bool {
+        const cur = slotRequest(slot);
+        for (dsv.seats) |*seat| if (seat.holder != null and seat.holder != cur) return true;
+        return false;
+    }
 };
 
 /// The lookup runs off any forward, where nothing is lent: the lend `restoreTarget` opened is the only one to end.
