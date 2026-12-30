@@ -1964,6 +1964,9 @@ pub fn visionAttachBytes(catalog: *const catalog_mod.CheckpointCatalog, config: 
     var kept: SlabAcc = .{};
     var quant: SlabAcc = .{};
     var max_transient: u64 = 0;
+    var chunk_raw: u64 = 0;
+    var chunk_paged: u64 = 0;
+    var has_chunk = false;
     var found: usize = 0;
     for (catalog.tensors) |*entry| {
         if (catalog.get(entry.name) != entry) continue;
@@ -1977,7 +1980,17 @@ pub fn visionAttachBytes(catalog: *const catalog_mod.CheckpointCatalog, config: 
                 quant.add(w_bytes, page);
                 quant.add(side_bytes, page);
                 quant.add(side_bytes, page);
-                max_transient = @max(max_transient, expert_io.pageRoundUp(entry.nbytes));
+                if (std.mem.endsWith(u8, entry.name, "merger.linear_fc1.weight")) {
+                    if (has_chunk and chunk_raw +| entry.nbytes > DYNAMIC_REQUANT_CHUNK_BYTES) {
+                        max_transient = @max(max_transient, chunk_paged);
+                        chunk_raw = 0;
+                        chunk_paged = 0;
+                        has_chunk = false;
+                    }
+                    chunk_raw +|= entry.nbytes;
+                    chunk_paged +|= expert_io.pageRoundUp(entry.nbytes);
+                    has_chunk = true;
+                }
                 continue;
             }
         }
@@ -1990,6 +2003,27 @@ pub fn visionAttachBytes(catalog: *const catalog_mod.CheckpointCatalog, config: 
         }
     }
     if (found == 0) return null;
+    if (!vision_bf16) {
+        // Mirror attachDynamic's greedy DYNAMIC_REQUANT_CHUNK_BYTES batching (merger.linear_fc1.weight first).
+        for (catalog.tensors) |*entry| {
+            if (catalog.get(entry.name) != entry) continue;
+            if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
+            if (entry.ndim != 2) continue;
+            if (std.mem.endsWith(u8, entry.name, "merger.linear_fc1.weight")) continue;
+            if (quantGroupAtLoad(entry.name, entry.wire_dtype == .bf16, entry.shapeSlice()) == null) continue;
+            const b = entry.nbytes;
+            if (has_chunk and chunk_raw +| b > DYNAMIC_REQUANT_CHUNK_BYTES) {
+                max_transient = @max(max_transient, chunk_paged);
+                chunk_raw = 0;
+                chunk_paged = 0;
+                has_chunk = false;
+            }
+            chunk_raw +|= b;
+            chunk_paged +|= expert_io.pageRoundUp(b);
+            has_chunk = true;
+        }
+        if (has_chunk) max_transient = @max(max_transient, chunk_paged);
+    }
     return kept.finish(page) +| quant.finish(page) +| max_transient;
 }
 

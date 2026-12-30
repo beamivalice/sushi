@@ -43,7 +43,7 @@ pub fn eligible(self: *const Trunk, ctx: *const ForwardCtx) bool {
     if (trunk_mod.diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) return false;
     if (eng.plan.resident or eng.geometry.drop != null or eng.geometry.union_within_cache or self.imatrix != null) return false;
     const cfg = &self.config;
-    if (cfg.expert_layout != .trellis_k4 or st.loop != null) return false;
+    if (cfg.expert_layout != .trellis_k4 or st.loop != null or st.lora != null) return false;
     if (cfg.hidden_size == 0 or cfg.hc_count == 0 or cfg.num_experts_per_tok == 0 or cfg.num_hidden_layers == 0) return false;
     const qctx = qwen4_state.ctxOfConst(ctx);
     if (ctx.vision_embeddings != null or qctx.mrope() != null or qctx.skip_ple or qctx.stream_in != null or qctx.capture_stream_all != null) return false;
@@ -162,6 +162,7 @@ const Qwen4Hooks = struct {
         top_k: usize,
         n: usize,
         final_gen: ?u64 = null,
+        began_forward: bool = false,
         chunks: [MAX_CHUNKS]Chunk = @splat(.{ .off = 0, .rows = 0, .gen = 0 }),
         spare: RingBuf = .{},
         picks: []u16 = &.{},
@@ -200,6 +201,7 @@ const Qwen4Hooks = struct {
             .dim = dim,
             .top_k = top_k,
             .n = spans.len,
+            .began_forward = true,
         };
         errdefer endGroup(&st);
 
@@ -256,6 +258,10 @@ const Qwen4Hooks = struct {
     }
 
     pub fn endGroup(st: *GroupState) void {
+        if (st.began_forward) {
+            st.engine.finishForward(0);
+            st.began_forward = false;
+        }
         const gpa = st.self.allocator;
         if (st.slots.len > 0) gpa.free(st.slots);
         if (st.picks.len > 0) gpa.free(st.picks);
@@ -361,7 +367,10 @@ const Qwen4Hooks = struct {
     }
 
     pub fn finishGroup(st: *GroupState, capture: ?*trunk_mod.MacroCapture) !void {
-        st.engine.finishForward(@intCast(st.ids.len));
+        if (st.began_forward) {
+            st.engine.finishForward(@intCast(st.ids.len));
+            st.began_forward = false;
+        }
         const cap = capture orelse return;
         if (cap.want_hidden) for (st.chunks[0..st.n]) |*c| {
             try cap.hidden.ensureUnusedCapacity(cap.allocator, 1);
@@ -375,6 +384,11 @@ const Driver = macro_prefill.MacroPrefill(Qwen4Hooks);
 /// Runs `ids` (more rows than the wide region holds) as one group. No logits: every row is a prefill row.
 pub fn forward(self: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
     const width: usize = @intCast(qwen4_state.ofConst(self).plans.?.region_rows);
+    const saved_points: usize = if (ctx.macro_capture) |cap| cap.points.items.len else 0;
+    errdefer if (ctx.macro_capture) |cap| {
+        for (cap.points.items[saved_points..]) |*pt| pt.deinit(cap.allocator);
+        cap.points.shrinkRetainingCapacity(saved_points);
+    };
     return Driver.run(self, ctx, ids, width);
 }
 

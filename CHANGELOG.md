@@ -6,6 +6,12 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- Fixed Qwen4 macro-command eligibility to require `st.lora == null` (matching the macro forward path) and restored forward-counter/checkpoint rollback on error unwind across Qwen4, Mistral 5, and Hy4.1-Flash macro prefill.
+- Fixed Mistral 5 `routedLatentPartial` and speculative `asyncEval` unwind paths to synchronize pending GPU work before freeing scratch buffers.
+- Fixed Qwen4 and DeepSeek-V4.1 vision-tower staging to bound chunk peak allocation and aligner-first batching, and guarded DeepSeek-V4.1 image patch/RGB decode against integer underflow and OOB buffer writes.
+- Fixed env-var tensor-parallel detection (`resolveRankSize` / `MLX_WORLD_SIZE`) across DeepSeek-V4.1, Mistral 5, and Qwen4 billing, pipeline, drafter, and flag paths so TP sizing stays active without explicit CLI flags.
+- Fixed `group_sched.restoreEnd` to evaluate pool free bytes after shrinking held state, `LeaderGateway` `GroupVerifyGuard` to forward live round stamps on finish, and static-TP reconnect to reset parked seats even with empty prefix-cache entries.
+- Fixed bracket-style `[THINK]`/`[/THINK]` closing in `request_policy.thinkMarkersAtomic` and `generation_stream.continueAfterThought`, and forwarded `prediction_ids` on non-streaming requests.
 - Accepted HTTP connections disable Nagle (`TCP_NODELAY`), so small SSE token frames are no longer delayed by the kernel.
 - Mistral 5 Tekken v15 tokenizers reuse verified special-token boundaries across growing multi-turn prompts instead of re-encoding the whole prompt each turn.
 - DeepSeek-V4.1 lookup-only drafting scans long prompt 3-gram/2-gram consensus windows directly in 8-lane chunks instead of token-by-token history access.

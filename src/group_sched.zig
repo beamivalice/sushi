@@ -1081,10 +1081,10 @@ pub fn restoreResume(comptime H: type, slot: *Slot, xfm: *Trunk) void {
 /// the engine pool when releasing held state or when no other seat is active, unbinds multi-row seat lend,
 /// and syncs static-ledger `.parked`.
 pub fn restoreEnd(comptime H: type, slot: *Slot, xfm: *Trunk) void {
-    restoreEndWith(H, slot, xfm, mlx.engine.poolFree(), syncAndTrim);
+    restoreEndWith(H, slot, xfm, mlx.engine.poolFree, syncAndTrim);
 }
 
-fn restoreEndWith(comptime H: type, slot: *Slot, xfm: *Trunk, pool_free: u64, comptime onSync: fn () void) void {
+fn restoreEndWith(comptime H: type, slot: *Slot, xfm: *Trunk, comptime poolFreeFn: fn () u64, comptime onSync: fn () void) void {
     const m = H.modelOf(xfm) orelse return;
     if (H.servesMulti(m)) H.assertBound(m, slot);
     const had = mlx.errorPending();
@@ -1096,7 +1096,10 @@ fn restoreEndWith(comptime H: type, slot: *Slot, xfm: *Trunk, pool_free: u64, co
         H.clearLiveAndReset(slot, m);
         dropped = true;
     } else {
-        H.reserveSlot(m, slot, xfm) catch |e| {
+        const held_before = H.heldBytes(m);
+        if (H.reserveSlot(m, slot, xfm)) |_| {
+            if (H.heldBytes(m) < held_before) released_state = true;
+        } else |e| {
             log.warn("{s} the request's state keeps the reserve its seat parked ({t}): its first forward cuts it req={d}\n", .{ H.log_tag, e, slot.request_id });
             const bill = slot.ledger_state_bytes;
             const held = H.heldBytes(m);
@@ -1107,10 +1110,10 @@ fn restoreEndWith(comptime H: type, slot: *Slot, xfm: *Trunk, pool_free: u64, co
                 dropped = true;
                 released_state = true;
             }
-        };
+        }
     }
     const other_active = H.servesMulti(m) and H.otherActive(m, slot);
-    if (restoreEndShouldSync(other_active, released_state, dropped, pool_free)) onSync();
+    if (restoreEndShouldSync(other_active, released_state, dropped, poolFreeFn())) onSync();
     if (H.servesMulti(m)) H.unbind(m);
     slot.model.syncParked();
 }
@@ -3851,9 +3854,13 @@ test "group_sched: restoreEndWith queries heldBytes before reset, defers while a
     };
     const S = struct {
         var model_ptr: ?*MockModel = null;
+        var test_pool_free: u64 = 0;
         var syncs: usize = 0;
         var parked_syncs: usize = 0;
 
+        fn poolFree() u64 {
+            return test_pool_free;
+        }
         fn onSync() void {
             syncs += 1;
         }
@@ -3907,7 +3914,8 @@ test "group_sched: restoreEndWith queries heldBytes before reset, defers while a
         var box: TestSlotBox = .{};
         var slot = box.view();
         slot.model = .{ .raw = @ptrCast(&m), .sync_parked_fn = S.syncParkedCb };
-        restoreEndWith(S.Hooks, &slot, &xfm, 4 << 20, S.onSync);
+        S.test_pool_free = 4 << 20;
+        restoreEndWith(S.Hooks, &slot, &xfm, S.poolFree, S.onSync);
         try testing.expect(m.held_read_before_clear);
         try testing.expectEqual(@as(usize, 1), m.clears);
         try testing.expectEqual(@as(usize, 0), S.syncs);
@@ -3922,7 +3930,8 @@ test "group_sched: restoreEndWith queries heldBytes before reset, defers while a
         S.syncs = 0;
         var box: TestSlotBox = .{};
         var slot = box.view();
-        restoreEndWith(S.Hooks, &slot, &xfm, 0, S.onSync);
+        S.test_pool_free = 0;
+        restoreEndWith(S.Hooks, &slot, &xfm, S.poolFree, S.onSync);
         try testing.expect(m.held_read_before_clear);
         try testing.expectEqual(@as(usize, 1), m.clears);
         try testing.expectEqual(@as(u64, 0), m.held_bytes);
@@ -3936,7 +3945,8 @@ test "group_sched: restoreEndWith queries heldBytes before reset, defers while a
         S.syncs = 0;
         var box: TestSlotBox = .{};
         var slot = box.view();
-        restoreEndWith(S.Hooks, &slot, &xfm, 0, S.onSync);
+        S.test_pool_free = 0;
+        restoreEndWith(S.Hooks, &slot, &xfm, S.poolFree, S.onSync);
         try testing.expectEqual(@as(usize, 1), S.syncs);
     }
 
@@ -3947,7 +3957,8 @@ test "group_sched: restoreEndWith queries heldBytes before reset, defers while a
         S.syncs = 0;
         var box: TestSlotBox = .{};
         var slot = box.view();
-        restoreEndWith(S.Hooks, &slot, &xfm, 4096, S.onSync);
+        S.test_pool_free = 4096;
+        restoreEndWith(S.Hooks, &slot, &xfm, S.poolFree, S.onSync);
         try testing.expectEqual(@as(usize, 1), S.syncs);
         try testing.expectEqual(@as(usize, 0), m.unbinds);
     }
@@ -3961,7 +3972,8 @@ test "group_sched: restoreEndWith queries heldBytes before reset, defers while a
         box.cache.step = 128;
         box.moe_seq_offset = 128;
         var slot = box.view();
-        restoreEndWith(S.Hooks, &slot, &xfm, 8 << 20, S.onSync);
+        S.test_pool_free = 8 << 20;
+        restoreEndWith(S.Hooks, &slot, &xfm, S.poolFree, S.onSync);
         try testing.expectEqual(@as(usize, 0), m.clears);
         try testing.expectEqual(@as(usize, 128), box.cache.step);
         try testing.expectEqual(@as(usize, 0), S.syncs);
@@ -3977,7 +3989,8 @@ test "group_sched: restoreEndWith queries heldBytes before reset, defers while a
         box.cache.step = 128;
         box.moe_seq_offset = 128;
         var slot = box.view();
-        restoreEndWith(S.Hooks, &slot, &xfm, 0, S.onSync);
+        S.test_pool_free = 0;
+        restoreEndWith(S.Hooks, &slot, &xfm, S.poolFree, S.onSync);
         try testing.expectEqual(@as(usize, 1), m.clears);
         try testing.expectEqual(@as(usize, 0), box.cache.step);
         try testing.expectEqual(@as(usize, 0), box.moe_seq_offset);
@@ -3994,7 +4007,8 @@ test "group_sched: restoreEndWith queries heldBytes before reset, defers while a
         box.moe_seq_offset = 128;
         var slot = box.view();
         slot.ledger_state_bytes = 4096;
-        restoreEndWith(S.Hooks, &slot, &xfm, 8 << 20, S.onSync);
+        S.test_pool_free = 8 << 20;
+        restoreEndWith(S.Hooks, &slot, &xfm, S.poolFree, S.onSync);
         try testing.expectEqual(@as(usize, 0), m.clears);
         try testing.expectEqual(@as(usize, 128), box.cache.step);
         try testing.expectEqual(@as(usize, 0), S.syncs);
@@ -4495,5 +4509,110 @@ test "group_sched: SplitVerifyModel stops false plain_gain aborts on 65% accepta
         var census8: group_policy.AllocCensus = .{};
         allocateFreeWidths(&nan_cost, 8, 64, &mins8, &maxs8, &probs_lo, &rows8, &census8, curve8);
         try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, rows8);
+    }
+}
+
+test "group_sched: restoreEndWith drains and trims when reserveSlot shrinks oversized parked state" {
+    const MockModel = struct {
+        serves_multi: bool = true,
+        other_active: bool = false,
+        held_bytes: u64 = 256 << 20,
+        shrink_to: u64 = 32 << 20,
+        bound: bool = true,
+    };
+    const S = struct {
+        var model_ptr: ?*MockModel = null;
+        var simulated_pool_free: u64 = 0;
+        var syncs: usize = 0;
+
+        fn poolFree() u64 {
+            return simulated_pool_free;
+        }
+        fn onSync() void {
+            syncs += 1;
+            simulated_pool_free = 0;
+        }
+        const Hooks = struct {
+            pub const log_tag = "[test-h3-1]";
+            pub fn modelOf(_: *Trunk) ?*MockModel {
+                return model_ptr;
+            }
+            pub fn servesMulti(m: *MockModel) bool {
+                return m.serves_multi;
+            }
+            pub fn assertBound(m: *MockModel, _: *Slot) void {
+                std.debug.assert(m.bound);
+            }
+            pub fn clearLiveAndReset(_: *Slot, m: *MockModel) void {
+                simulated_pool_free += m.held_bytes;
+                m.held_bytes = 0;
+            }
+            pub fn reserveSlot(m: *MockModel, _: *Slot, _: *Trunk) !void {
+                if (m.held_bytes > m.shrink_to) {
+                    simulated_pool_free += m.held_bytes - m.shrink_to;
+                    m.held_bytes = m.shrink_to;
+                }
+            }
+            pub fn heldBytes(m: *MockModel) u64 {
+                return m.held_bytes;
+            }
+            pub fn storesExceed(_: *MockModel, _: usize) bool {
+                return false;
+            }
+            pub fn unbind(m: *MockModel) void {
+                m.bound = false;
+            }
+            pub fn otherActive(m: *MockModel, _: *Slot) bool {
+                return m.other_active;
+            }
+        };
+    };
+
+    var xfm = @import("test_support.zig").testTrunk("test");
+    xfm.config = .{ .model_type = "test" };
+
+    // Case A (sole active seat): poolFreeFn() is read AFTER reserveSlot frees 224 MiB, so sync fires.
+    {
+        var m: MockModel = .{ .other_active = false, .held_bytes = 256 << 20, .shrink_to = 32 << 20 };
+        S.model_ptr = &m;
+        S.simulated_pool_free = 0;
+        S.syncs = 0;
+        var box: TestSlotBox = .{};
+        box.cache.step = 128;
+        var slot = box.view();
+        restoreEndWith(S.Hooks, &slot, &xfm, S.poolFree, S.onSync);
+        try testing.expectEqual(@as(u64, 32 << 20), m.held_bytes);
+        try testing.expectEqual(@as(usize, 1), S.syncs);
+        try testing.expectEqual(@as(u64, 0), S.simulated_pool_free);
+    }
+
+    // Case B (another seat active): held_after < held_before sets released_state = true, so sync fires.
+    {
+        var m: MockModel = .{ .other_active = true, .held_bytes = 256 << 20, .shrink_to = 32 << 20 };
+        S.model_ptr = &m;
+        S.simulated_pool_free = 0;
+        S.syncs = 0;
+        var box: TestSlotBox = .{};
+        box.cache.step = 128;
+        var slot = box.view();
+        restoreEndWith(S.Hooks, &slot, &xfm, S.poolFree, S.onSync);
+        try testing.expectEqual(@as(u64, 32 << 20), m.held_bytes);
+        try testing.expectEqual(@as(usize, 1), S.syncs);
+        try testing.expectEqual(@as(u64, 0), S.simulated_pool_free);
+    }
+
+    // Case C (no-op hit with another seat active and pre-existing pool_free > 0): does NOT sync.
+    {
+        var m: MockModel = .{ .other_active = true, .held_bytes = 32 << 20, .shrink_to = 32 << 20 };
+        S.model_ptr = &m;
+        S.simulated_pool_free = 16 << 20;
+        S.syncs = 0;
+        var box: TestSlotBox = .{};
+        box.cache.step = 128;
+        var slot = box.view();
+        restoreEndWith(S.Hooks, &slot, &xfm, S.poolFree, S.onSync);
+        try testing.expectEqual(@as(u64, 32 << 20), m.held_bytes);
+        try testing.expectEqual(@as(usize, 0), S.syncs);
+        try testing.expectEqual(@as(u64, 16 << 20), S.simulated_pool_free);
     }
 }

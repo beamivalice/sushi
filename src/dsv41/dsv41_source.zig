@@ -87,19 +87,47 @@ pub fn hasVisionWeightsFromCatalog(catalog: *const CheckpointCatalog) bool {
 
 /// Zero-I/O peak dynamic attach footprint `B_attach` computed purely from `catalog`:
 /// - `keep_bf16 == true`: unpinned slab-packed + page-rounded BF16 `.vision_tower` weights (~970 MB on release).
-/// - `keep_bf16 == false`: held affine-8 g128 + unquantized `.vision_tower` weights plus the largest single
-///   transient BF16 source matrix (`aligner.w1.weight`, ~94 MB -> ~595 MB peak on release).
+/// - `keep_bf16 == false`: held affine-8 g128 + unquantized `.vision_tower` weights plus the peak
+///   64 MiB-batched transient BF16 load (`aligner.w1.weight`, `aligner.w2.weight` first, mirroring `dsv41_vision.zig`; ~595 MB peak on release).
 /// Returns `null` when the pack does not ship vision tower weights.
 pub fn visionAttachBytesFromCatalog(catalog: *const CheckpointCatalog, keep_bf16: bool) ?u64 {
     if (!hasVisionWeightsFromCatalog(catalog)) return null;
     const suballoc_align: u64 = model_weights.WeightArena.suballoc_align;
     const max_slab: u64 = model_weights.WeightArena.max_slab_bytes;
     const large_thresh: u64 = model_weights.WeightArena.large_threshold;
+    const max_batch_bf16: u64 = 64 << 20;
 
     var slab_cur: u64 = 0;
     var held_total: u64 = 0;
     var max_transient_bf16: u64 = 0;
+    var batch_raw: u64 = 0;
+    var batch_paged: u64 = 0;
+    var batch_nonempty = false;
     var found_any = false;
+
+    const addTransient = struct {
+        fn f(nbytes: u64, raw: *u64, paged: *u64, nonempty: *bool, peak: *u64) void {
+            if (nonempty.* and raw.* +| nbytes > max_batch_bf16) {
+                peak.* = @max(peak.*, paged.*);
+                raw.* = 0;
+                paged.* = 0;
+                nonempty.* = false;
+            }
+            raw.* +|= nbytes;
+            paged.* +|= expert_io.pageRoundUp(nbytes);
+            nonempty.* = true;
+        }
+    }.f;
+
+    if (!keep_bf16) {
+        inline for ([_][]const u8{ "aligner.w1.weight", "aligner.w2.weight" }) |first_name| {
+            if (catalog.get(first_name)) |entry| {
+                if (roleOf(entry.name) == .vision_tower and requantizedShapeEntry(entry) != null) {
+                    addTransient(entry.nbytes, &batch_raw, &batch_paged, &batch_nonempty, &max_transient_bf16);
+                }
+            }
+        }
+    }
 
     for (catalog.shards, 0..) |_, si| {
         for (catalog.shardTensors(@intCast(si))) |*entry| {
@@ -109,7 +137,11 @@ pub fn visionAttachBytesFromCatalog(catalog: *const CheckpointCatalog, keep_bf16
             if (!keep_bf16) {
                 if (requantizedShapeEntry(entry)) |shape| {
                     held_total +|= cfg_mod.visionQuantizedHeldBytes(shape[0], shape[1]);
-                    max_transient_bf16 = @max(max_transient_bf16, expert_io.pageRoundUp(entry.nbytes));
+                    if (!std.mem.eql(u8, entry.name, "aligner.w1.weight") and
+                        !std.mem.eql(u8, entry.name, "aligner.w2.weight"))
+                    {
+                        addTransient(entry.nbytes, &batch_raw, &batch_paged, &batch_nonempty, &max_transient_bf16);
+                    }
                     continue;
                 }
             }
@@ -127,6 +159,7 @@ pub fn visionAttachBytesFromCatalog(catalog: *const CheckpointCatalog, keep_bf16
         }
     }
     if (!found_any) return null;
+    if (batch_nonempty) max_transient_bf16 = @max(max_transient_bf16, batch_paged);
     if (slab_cur > 0) held_total +|= expert_io.pageRoundUp(slab_cur);
     return held_total +| max_transient_bf16;
 }

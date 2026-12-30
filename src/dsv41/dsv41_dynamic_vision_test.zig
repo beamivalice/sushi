@@ -172,7 +172,8 @@ test "dsv41 dynamic vision: has_vision_weights and vision_attach_bytes degrade c
         model_weights.WeightArena.plannedMappedBytes(&.{16 * 588 * 2}) +
         2 * dsv41_config.visionQuantizedHeldBytes(384, 256) +
         dsv41_config.visionQuantizedHeldBytes(256, 512) +
-        expert_io.pageRoundUp(256 * 512 * 2); // transient aligner.w1
+        expert_io.pageRoundUp(256 * 512 * 2) +
+        2 * expert_io.pageRoundUp(384 * 256 * 2); // all 3 tiny matrices share one 64 MiB transient batch
     const want_bf16 = model_weights.WeightArena.plannedMappedBytes(&.{
         16 * 588 * 2,
         384 * 256 * 2,
@@ -416,4 +417,54 @@ test "dsv41 dynamic vision: TP2 rank 1 keeps bias_vl through streamedResidentSpl
     const parts_off = try dsv41_load.partsFor(&rank1_off, false);
     try testing.expect(!parts_off.vision_tower);
     try testing.expect(!parts_off.vision_bias);
+}
+
+test "dsv41 dynamic vision: visionAttachBytes batches sub-64 MiB matrices with aligners first" {
+    const cfg = try makeReleaseConfig();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Place aligners last in the shard to verify they are still scheduled into the first batch.
+    // Batch 1: aligner.w1 (24 MiB) + aligner.w2 (24 MiB) + block 0 (12 MiB) = 60 MiB <= 64 MiB.
+    // Batch 2: block 1 (12 MiB) + block 2 (12 MiB) = 24 MiB.
+    try writeSafetensorsShard(tmp.dir, "model-00001-of-00001.safetensors", &.{
+        .{ .key = "vision.patch_embed.proj.weight", .dtype = "BF16", .shape = &.{ 16, 588 }, .nbytes = 16 * 588 * 2 },
+        .{ .key = "vision.blocks.0.attn.wqkv.weight", .dtype = "BF16", .shape = &.{ 2048, 3072 }, .nbytes = 2048 * 3072 * 2 },
+        .{ .key = "vision.blocks.1.attn.wqkv.weight", .dtype = "BF16", .shape = &.{ 2048, 3072 }, .nbytes = 2048 * 3072 * 2 },
+        .{ .key = "vision.blocks.2.attn.wqkv.weight", .dtype = "BF16", .shape = &.{ 2048, 3072 }, .nbytes = 2048 * 3072 * 2 },
+        .{ .key = "aligner.w1.weight", .dtype = "BF16", .shape = &.{ 4096, 3072 }, .nbytes = 4096 * 3072 * 2 },
+        .{ .key = "aligner.w2.weight", .dtype = "BF16", .shape = &.{ 4096, 3072 }, .nbytes = 4096 * 3072 * 2 },
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+    var cat = try catalog_mod.CheckpointCatalog.open(testing.allocator, testing.io, root);
+    defer cat.deinit();
+
+    const held =
+        model_weights.WeightArena.plannedMappedBytes(&.{16 * 588 * 2}) +
+        3 * dsv41_config.visionQuantizedHeldBytes(2048, 3072) +
+        2 * dsv41_config.visionQuantizedHeldBytes(4096, 3072);
+    const batch1_peak =
+        expert_io.pageRoundUp(4096 * 3072 * 2) +
+        expert_io.pageRoundUp(4096 * 3072 * 2) +
+        expert_io.pageRoundUp(2048 * 3072 * 2);
+    try testing.expectEqual(@as(u64, 60 << 20), batch1_peak);
+    try testing.expectEqual(@as(?u64, held + batch1_peak), arch_media.visionAttachBytes(&cat, &cfg, false));
+}
+
+test "dsv41 media: maxImagePatches saturates when max_tokens < 2" {
+    var text_cfg = try makeReleaseConfig();
+    var own = try dsv41_config.parseText(dsv41_config.release_config);
+    own.vision = null;
+    text_cfg.setOwnConfig(own);
+    const vp = dsv41_media.preproc(&text_cfg);
+    try testing.expectEqual(@as(u32, 0), vp.max_tokens);
+    try testing.expectEqual(@as(u64, 0), dsv41_media.maxImagePatches(vp));
+}
+
+test "dsv41 media: decodeImage returns null on truncated rgb slice or overflowing dims" {
+    const cfg = try makeReleaseConfig();
+    const vp = dsv41_media.preproc(&cfg);
+    const short_rgb = [_]u8{ 0, 128, 255 };
+    try testing.expectEqual(@as(?@import("../text_chat.zig").chat.ImageData, null), dsv41_media.decodeImage(testing.allocator, &short_rgb, 16, 16, vp));
+    try testing.expectEqual(@as(?@import("../text_chat.zig").chat.ImageData, null), dsv41_media.decodeImage(testing.allocator, &short_rgb, std.math.maxInt(u32), std.math.maxInt(u32), vp));
 }

@@ -1606,13 +1606,22 @@ pub const StreamEngine = struct {
                 return out;
             }
             errdefer api.free(out);
+            var spec_in_flight = false;
+            errdefer if (spec_in_flight) {
+                api.synchronize(api.stream()) catch {};
+            };
             try api.asyncEval(&.{out});
+            spec_in_flight = true;
             try api.engine.waitWritten(routes[0]);
             const ids = try api.data(u32, routes[0]);
             if (ids.len != total_pairs) return error.TensorShape;
-            if (self.confirmSpec(lc, ids, false)) return out;
+            if (self.confirmSpec(lc, ids, false)) {
+                spec_in_flight = false;
+                return out;
+            }
             // Even a clamped miss read a real slot. Retire all readers before any SSD overwrite.
             try api.eval(out);
+            spec_in_flight = false;
             api.free(out);
             if (!lc.pinned) self.spec_redos += 1;
             break :blk ids;
@@ -1857,12 +1866,21 @@ pub const StreamEngine = struct {
                 return out;
             }
             errdefer api.free(out);
+            var spec_in_flight = false;
+            errdefer if (spec_in_flight) {
+                api.synchronize(api.stream()) catch {};
+            };
             try api.asyncEval(&.{out});
+            spec_in_flight = true;
             try api.engine.waitWritten(local_ids);
             const ids = try api.data(u32, local_ids);
             if (ids.len != total_pairs) return error.TensorShape;
-            if (self.confirmSpec(lc, ids, true)) return out;
+            if (self.confirmSpec(lc, ids, true)) {
+                spec_in_flight = false;
+                return out;
+            }
             try api.eval(out);
+            spec_in_flight = false;
             api.free(out);
             if (!lc.pinned) self.spec_redos += 1;
             break :blk ids;
@@ -1965,6 +1983,10 @@ pub const StreamEngine = struct {
         const dense_allow_mma = t >= @as(usize, @intCast(moe_mod.mma_min_rows));
         var in_wave: [512]bool = @splat(false);
         var out_cursor: u32 = 0;
+        var hit_wave_in_flight = false;
+        errdefer if (hit_wave_in_flight) {
+            api.synchronize(api.stream()) catch {};
+        };
 
         for (0..num_waves) |w| {
             const hit_wave = split and w == 0;
@@ -2008,8 +2030,10 @@ pub const StreamEngine = struct {
             );
             if (hit_wave) {
                 try api.asyncEval(&.{wave_outs[w]});
+                hit_wave_in_flight = true;
             } else if (w + 1 < num_waves) {
                 try api.eval(wave_outs[w]);
+                hit_wave_in_flight = false;
             }
         }
         std.debug.assert(out_cursor <= total_pairs);

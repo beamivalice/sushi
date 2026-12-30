@@ -209,6 +209,7 @@ pub fn runNonStreaming(
             .keep_ids = stop.keep_ids,
             .top_logprobs = stop.top_logprobs,
             .prefix_cache_mode = job.prefix_cache_mode orelse stream.prefix_cache_mode,
+            .prediction_ids = job.prediction_ids,
         },
         job.thought,
         job.request_id,
