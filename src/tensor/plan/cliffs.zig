@@ -27,20 +27,22 @@ fn appendUnique(out: []usize, len: *usize, value: usize, min_val: usize) void {
     }
 }
 
+/// Append both sides (`min_r - 1` and `min_r`) of a non-default scalar -> `ROWS_SMAT` threshold within
+/// `1..bf16_nax_max`, bounded to `[min_val .. max_rows]`.
+pub fn appendSmatThreshold(out: []usize, len: *usize, max_rows: usize, min_val: usize, r_i: c_int) void {
+    if (r_i <= 0) return;
+    const min_r: usize = @intCast(r_i);
+    if (min_r == project_rows_max + 1 or min_r > bf16_nax_max) return;
+    if (min_r > 1 and min_r - 1 <= max_rows) appendUnique(out, len, min_r - 1, min_val);
+    if (min_r <= max_rows) appendUnique(out, len, min_r, min_val);
+}
+
 /// When `SUSHI_EXL3_SMAT_MIN_ROWS` or `SUSHI_EXL3_SHARED_SMAT_MIN_ROWS` is overridden away from the default
 /// `project_rows_max + 1` (9) within `1..bf16_nax_max`, append both sides (`min_r - 1` and `min_r`) bounded to
 /// `[min_val .. max_rows]` so D97 envelopes and warmups cover the overridden scalar -> `ROWS_SMAT` cliff.
 fn appendSmatOverrideCliffs(out: []usize, len: *usize, max_rows: usize, min_val: usize) void {
-    const thresholds = [_]c_int{
-        trellis_policy.smatMinRows(),
-        trellis_policy.sharedSmatMinRows(),
-    };
-    for (thresholds) |r_i| {
-        if (r_i <= 0) continue;
-        const min_r: usize = @intCast(r_i);
-        if (min_r == project_rows_max + 1 or min_r > bf16_nax_max) continue;
-        if (min_r > 1 and min_r - 1 <= max_rows) appendUnique(out, len, min_r - 1, min_val);
-        if (min_r <= max_rows) appendUnique(out, len, min_r, min_val);
+    for ([_]c_int{ trellis_policy.smatMinRows(), trellis_policy.sharedSmatMinRows() }) |r_i| {
+        appendSmatThreshold(out, len, max_rows, min_val, r_i);
     }
 }
 

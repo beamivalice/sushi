@@ -2425,6 +2425,79 @@ test "metallib_trellis: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_
     };
     try t.expect(resolve("sushi_trellis_rg_down_prepared_pair1_w16_40x0_tm", down_in[0..4], &.{.float16}, &rg_d_args, &res));
 
+    // g0/g2 fz_pair_smat (NSPLIT=1, NSG=8) and fz_down_smat (NSG=4/8); reject indivisible NSG.
+    const smat_pair_in = [_]RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+        .{ .name = "s_xg", .dtype = .float16 },
+        .{ .name = "s_xu", .dtype = .float16 },
+        .{ .name = "s_tg", .dtype = .uint16 },
+        .{ .name = "s_tu", .dtype = .uint16 },
+        .{ .name = "hgrid_raw", .dtype = .uint32 },
+    };
+    const smat_down_in = [_]RuntimeInput{
+        .{ .name = "middle", .dtype = .float16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+        .{ .name = "s_x", .dtype = .float16 },
+        .{ .name = "s_trellis", .dtype = .uint16 },
+        .{ .name = "hgrid_raw", .dtype = .uint32 },
+    };
+    const sp_g0_args = [_]RuntimeTarg{
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "TOPK", .value = .{ .int = 6 } },
+        .{ .name = "IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "NSG", .value = .{ .int = 8 } },
+        .{ .name = "S_IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 4 } },
+        .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+        .{ .name = "S_KPH", .value = .{ .int = 1 } },
+        .{ .name = "S_NSPLIT", .value = .{ .int = 4 } },
+        .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+        .{ .name = "S_NHW", .value = .{ .int = 64 } },
+        .{ .name = "S_UNR", .value = .{ .int = 2 } },
+    };
+    try t.expect(resolve("sushi_trellis_fz_pair_pair1_w16_sspec1_w15_n64_t37f72431_40x40_g0_smat_tm", &smat_pair_in, &pair_outs, &sp_g0_args, &res));
+    const sp_g2_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 2 } }} ++ sp_g0_args;
+    try t.expect(resolve("sushi_trellis_fz_pair_pair1_w16_sspec1_w15_n64_t37f72431_40x40_g2_smat_tm", &smat_pair_in, &pair_outs, &sp_g2_args, &res));
+    var sp_g2_bad = sp_g2_args;
+    sp_g2_bad[7] = .{ .name = "NSG", .value = .{ .int = 6 } };
+    try t.expect(!resolve("sushi_trellis_fz_pair_pair1_w16_sspec1_w15_n64_t37f72431_40x40_g2_smat_tm", &smat_pair_in, &pair_outs, &sp_g2_bad, &res));
+
+    const sd_g0_args = [_]RuntimeTarg{
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "IDIM", .value = .{ .int = 2304 } },
+        .{ .name = "ODIM", .value = .{ .int = 5120 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "NSG", .value = .{ .int = 4 } },
+        .{ .name = "S_IDIM", .value = .{ .int = 2304 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 5120 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 4 } },
+        .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+        .{ .name = "S_KPH", .value = .{ .int = 1 } },
+        .{ .name = "S_NSPLIT", .value = .{ .int = 4 } },
+        .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+        .{ .name = "S_NHW", .value = .{ .int = 64 } },
+        .{ .name = "S_UNR", .value = .{ .int = 2 } },
+    };
+    try t.expect(resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w15_n64_t37f72431_40x0_g0_smat_tm", &smat_down_in, &down_outs, &sd_g0_args, &res));
+    const sd_g2_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 2 } }} ++ sd_g0_args;
+    try t.expect(resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w15_n64_t37f72431_40x0_g2_smat_tm", &smat_down_in, &down_outs, &sd_g2_args, &res));
+    var sd_g2_bad = sd_g2_args;
+    sd_g2_bad[6] = .{ .name = "NSG", .value = .{ .int = 16 } };
+    try t.expect(!resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w15_n64_t37f72431_40x0_g2_smat_tm", &smat_down_in, &down_outs, &sd_g2_bad, &res));
+
     // Lossless F16 KPAR=8/4 resident GEMM resolution (pair-major + pack)
     const kpar_in = [_]RuntimeInput{
         .{ .name = "x", .dtype = .float16 },

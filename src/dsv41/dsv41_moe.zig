@@ -721,6 +721,10 @@ fn sharedNaxOff(rows: exl3.project_rows.Mode) bool {
     return rows.exact and !rows.wide and !exl3.kernels.gemmNaxOn();
 }
 
+fn routedNaxOff(rows: exl3.project_rows.Mode) bool {
+    return rows.exact and !rows.lm_head_nax;
+}
+
 fn loraDownCb(s: mlx.mlx_stream, x: A, a_t: A, out: *A) callconv(.c) exl3.rate_groups.CallbackResult(void) {
     out.* = loop_ops.loraDown(s, x, a_t) catch |err| return .fail(err);
     return .success();
@@ -776,13 +780,12 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
     }
     // `shared_smat` engages at `9..16` rows under `.wide` matching trunk `ROWS_SMAT`, while non-`.wide`
     // `.exact` stays on exact SIMD `SHARED_ROWS_COOP_SOURCE`.
-    // Only `5..16`-row routed NAX changes routed sum order relative to 1-row decode and stays gated on `lm_head_nax`.
-    const allow_routed_nax = sc.rows.lm_head_nax and dim(x, 0) >= @as(usize, @intCast(exl3.policy.ROUTED_NAX_I8_MIN_ROWS));
+    // Non-exact sum-order paths (`5..16`-row routed NAX and `2..8`-row non-NAX wide overrides) stay gated on `!routedNaxOff`.
     const y = try exl3.rate_groups.moeDecodeClampedSharedFusedWith(sc.s, x, rb, flat, scores, k, out_dt, se, limit, .{
         .expand = epi,
         .keep = keep,
         .shared_nax_off = sharedNaxOff(sc.rows),
-        .routed_nax_off = sc.rows.exact and !allow_routed_nax,
+        .routed_nax_off = routedNaxOff(sc.rows),
         .shared_lora = shared_lora,
     }) orelse return null;
     shared().shared_rides += 1;
@@ -2301,16 +2304,34 @@ test "dsv41 sharedNaxOff preserves shared_smat under exact wide and keeps non-wi
         try t.expect(!sharedNaxOff(wide_rows));
         try t.expect(sharedNaxOff(strict_exact));
         for ([_]c_int{ 9, 12, 16 }) |r| {
-            const dp_wide = exl3.policy.decodePolicy(.ungated_fused, geo, r, r * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(wide_rows) });
+            const dp_wide = exl3.policy.decodePolicy(.ungated_fused, geo, r, r * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(wide_rows), .routed_nax_off = routedNaxOff(wide_rows) });
             try t.expect(dp_wide.shared_smat);
             try t.expect(!dp_wide.shared_nax);
-            const dp_exact = exl3.policy.decodePolicy(.ungated_fused, geo, r, r * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(strict_exact) });
+            try t.expectEqual(@as(u32, 8), dp_wide.pair_sgs);
+            try t.expectEqual(@as(u32, 4), dp_wide.down_sgs);
+            const dp_exact = exl3.policy.decodePolicy(.ungated_fused, geo, r, r * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(strict_exact), .routed_nax_off = routedNaxOff(strict_exact) });
             try t.expect(!dp_exact.shared_smat);
             try t.expect(!dp_exact.shared_nax);
         }
-        const dp_8 = exl3.policy.decodePolicy(.ungated_fused, geo, 8, 8 * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(wide_rows) });
+        // Under dspark_exact=true (routedNaxOff=true), rows 1..8 stay bit-exact (!shared_smat, NSPLIT=2).
+        const dp_8 = exl3.policy.decodePolicy(.ungated_fused, geo, 8, 8 * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(wide_rows), .routed_nax_off = routedNaxOff(wide_rows) });
         try t.expect(!dp_8.shared_smat);
+        try t.expectEqual(@as(u32, 2), dp_8.pair_nsplit);
         try t.expectEqual(@as(c_int, 4), dp_8.shared_rows_span);
+        // Under non-exact wide (.verify: exact=false; .rows: exact=true, lm_head_nax=true), both switch at 3<->4.
+        const verify_fast: exl3.project_rows.Mode = .{ .exact = false, .wide = true };
+        const joined_fast: exl3.project_rows.Mode = .{ .exact = true, .wide = true, .lm_head_nax = true };
+        for ([_]exl3.project_rows.Mode{ verify_fast, joined_fast }) |mode| {
+            try t.expect(!routedNaxOff(mode));
+            const dp_3 = exl3.policy.decodePolicy(.ungated_fused, geo, 3, 18, m4, true, .{ .shared_nax_off = sharedNaxOff(mode), .routed_nax_off = routedNaxOff(mode) });
+            try t.expect(!dp_3.shared_smat);
+            try t.expectEqual(@as(u32, 1), dp_3.pair_nsplit);
+            const dp_4 = exl3.policy.decodePolicy(.ungated_fused, geo, 4, 24, m4, true, .{ .shared_nax_off = sharedNaxOff(mode), .routed_nax_off = routedNaxOff(mode) });
+            try t.expect(dp_4.shared_smat);
+            try t.expectEqual(@as(u32, 1), dp_4.pair_nsplit);
+            try t.expectEqual(@as(u32, 8), dp_4.pair_sgs);
+            try t.expectEqual(@as(u32, 4), dp_4.down_sgs);
+        }
     }
     {
         const sc = exl3.device.forceMatrix(true);
