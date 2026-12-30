@@ -573,10 +573,15 @@ pub const GroupCache = struct {
     /// Valid until the scratch's next `begin`. When `write_remapped` is true, populates `remapped` only when
     /// `workspace` is true; when false, skips `union_slots` memset and `remapped` population unconditionally.
     pub fn resolveInto(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, comptime write_remapped: bool) error{ExpertOutOfRange}!GroupResolution {
-        return self.resolveIntoImpl(scratch, occurrences, if (write_remapped) .workspace_only else .none);
+        return self.resolveIntoPinned(scratch, occurrences, &.{}, write_remapped);
     }
 
-    fn resolveIntoImpl(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, comptime remap: RemapMode) error{ExpertOutOfRange}!GroupResolution {
+    /// `resolveInto` additionally protecting every expert in `pinned` (e.g. slots an in-flight GPU wave reads) from eviction.
+    pub fn resolveIntoPinned(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, pinned: []const u16, comptime write_remapped: bool) error{ExpertOutOfRange}!GroupResolution {
+        return self.resolveIntoImpl(scratch, occurrences, pinned, if (write_remapped) .workspace_only else .none);
+    }
+
+    fn resolveIntoImpl(self: *GroupCache, scratch: *RouteScratch, occurrences: []const u16, pinned: []const u16, comptime remap: RemapMode) error{ExpertOutOfRange}!GroupResolution {
         std.debug.assert(scratch.in_route);
         const expert_count = self.expert_to_slot.len;
         std.debug.assert(scratch.last.len >= expert_count);
@@ -609,6 +614,12 @@ pub const GroupCache = struct {
         defer for (union_ids) |expert| {
             last[expert] = std.math.maxInt(usize);
             counts[expert] = 0;
+        };
+        for (pinned) |expert| if (expert < expert_count) {
+            last[expert] = occurrences.len;
+        };
+        defer for (pinned) |expert| if (expert < expert_count) {
+            last[expert] = std.math.maxInt(usize);
         };
 
         const workspace = union_ids.len > self.slot_to_expert.len;
@@ -787,7 +798,7 @@ pub const GroupCache = struct {
         defer scratch.deinit(allocator);
         try scratch.begin(allocator, occurrences.len, self.expert_to_slot.len);
         defer scratch.end();
-        const borrowed = try self.resolveIntoImpl(&scratch, occurrences, .always);
+        const borrowed = try self.resolveIntoImpl(&scratch, occurrences, &.{}, .always);
         const union_ids = try allocator.dupe(u16, borrowed.union_ids);
         errdefer allocator.free(union_ids);
         const remapped = try allocator.dupe(u16, borrowed.remapped);
@@ -3005,4 +3016,25 @@ test "SLRU: cold-start demand miss evicts unused prefetch before first demand re
         try t.expectEqual(@as(i32, 0), cache.expert_to_slot[0]);
         try t.expectEqual(@as(i32, -1), cache.expert_to_slot[1]);
     }
+}
+
+test "GroupCache.resolveIntoPinned protects pinned experts from eviction" {
+    const t = std.testing;
+    var cache = try GroupCache.initWithPolicy(t.allocator, 4, 16, .lru);
+    defer cache.deinit();
+    var first = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3 });
+    defer first.deinit(t.allocator);
+    markResolvedReady(&cache, &first);
+    var scratch: RouteScratch = .{};
+    defer scratch.deinit(t.allocator);
+    try scratch.begin(t.allocator, 2, 16);
+    defer scratch.end();
+    const res = try cache.resolveIntoPinned(&scratch, &.{ 4, 5 }, &.{0}, false);
+    markResolvedReady(&cache, &res);
+    try t.expect(cache.expert_to_slot[0] >= 0);
+    try t.expect(cache.expert_to_slot[4] >= 0);
+    try t.expect(cache.expert_to_slot[5] >= 0);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[1]);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[2]);
+    try t.expect(cache.expert_to_slot[3] >= 0);
 }
