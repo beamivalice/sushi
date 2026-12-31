@@ -665,6 +665,7 @@ pub const ContentStream = struct {
         self.out.clearRetainingCapacity();
         try self.out.appendSlice(allocator, self.unsent.items[0..self.mark.final(self.reading, self.unsent.items)]);
         self.unsent.clearRetainingCapacity();
+        if (self.mark.cut) self.held.clearRetainingCapacity();
         return self.out.items;
     }
 
@@ -1710,6 +1711,19 @@ fn splitTrailingOpenThought(clean: []const u8, open: ?ThinkOpen) struct { vis: [
     return .{ .vis = std.mem.trimStart(u8, clean, "\n "), .open = "" };
 }
 
+/// Raw joined content tail of `norm` produced by `normalizeEmbeddedThinkBlocks`, preserving interior
+/// trailing `\t`/`\r` and tool markup so the caller's `ContentStream` handles part joins and `MarkupCut`.
+fn normalizedContentTail(reading: Reading, norm: []const u8) ?[]const u8 {
+    var tags: Tags = .{ .reading = reading, .opened = false };
+    const close: TagAt = if (reading.readsChannel() and std.mem.startsWith(u8, norm, "<|channel>thought"))
+        tool_reading.firstOutsideCalls(norm, 0, true, &tags, .channel_close) orelse return null
+    else
+        indexOfThinkCloseTagIn(&tags, norm, 0) orelse return null;
+    const after = close.pos + close.len;
+    if (after >= norm.len) return "";
+    return if (norm[after] == '\n') norm[after + 1 ..] else norm[after..];
+}
+
 /// Decompose the slice immediately after a closing think/channel tag in the plain stream's `think_buf`.
 pub fn parseCloseTail(reading: Reading, allocator: std.mem.Allocator, after: []const u8) !CloseTail {
     const start = skipContentChannelTag(reading, after, 0);
@@ -1738,7 +1752,8 @@ pub fn parseCloseTail(reading: Reading, allocator: std.mem.Allocator, after: []c
     const post_head = head[prefix_len..];
     const post_norm = try normalizeEmbeddedThinkBlocks(reading, allocator, post_head, false);
     errdefer if (post_norm) |b| allocator.free(b);
-    const post_split = splitThinkBlock(reading, post_norm orelse post_head, true, false);
+    const post_split = splitThinkBlockKeepingMarkup(reading, post_norm orelse post_head, true, false);
+    const post_content = if (post_norm) |norm| normalizedContentTail(reading, norm) orelse post_split.content else post_split.content;
 
     const rest_stripped = try stripLeadingOrphanClosers(reading, allocator, rest);
     errdefer if (rest_stripped) |b| allocator.free(b);
@@ -1746,9 +1761,9 @@ pub fn parseCloseTail(reading: Reading, allocator: std.mem.Allocator, after: []c
     const tail = splitTrailingOpenThought(clean_rest, nextThinkOpen(reading, clean_rest, 0));
     return .{
         .pre_content = pre_content,
-        .closed_reasoning = post_split.reasoning_content orelse "",
+        .closed_reasoning = post_split.reasoningWithoutMarkup(reading) orelse "",
         .had_closed_thought = true,
-        .post_content = post_split.content,
+        .post_content = post_content,
         .content = tail.vis,
         .open_thought = tail.open,
         .bufs = .{ s_stripped, post_norm, rest_stripped },

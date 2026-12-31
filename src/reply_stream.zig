@@ -727,12 +727,13 @@ pub const ReplyStream = struct {
                 self.content.endPart();
                 if (close_tail.post_content.len > 0) {
                     try self.emitContentDeliver(allocator, close_tail.post_content);
+                    try self.emitContentRaw(allocator, try self.content.finishPart(allocator));
                     self.content.endPart();
                 }
             }
             try self.emitContentDeliver(allocator, close_tail.content);
             if (close_tail.open_thought.len > 0) {
-                try self.emitContentRaw(allocator, try self.content.finish(allocator, true));
+                try self.emitContentRaw(allocator, try self.content.finishPart(allocator));
                 self.content.endPart();
                 const nt = try allocator.dupe(u8, close_tail.open_thought);
                 defer allocator.free(nt);
