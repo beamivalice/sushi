@@ -338,13 +338,15 @@ pub const lossless = struct {
     ;
     pub const scale_header = decoder_header ++ "\n" ++ fp4_header;
     pub const fp4_header =
+        \\constant half m5_fp4_lut_h[16] = {
+        \\    0.h, 0.5h, 1.h, 1.5h, 2.h, 3.h, 4.h, 6.h,
+        \\    -0.h, -0.5h, -1.h, -1.5h, -2.h, -3.h, -4.h, -6.h
+        \\};
         \\inline float4 m5_fp4_vec(uint w){
-        \\    ushort4 c=ushort4(w,w>>4,w>>8,w>>12)&ushort4(15);
-        \\    return float4(as_type<half4>(((c&ushort4(7))<<9)|((c&ushort4(8))<<12)))*16384.f;
+        \\    return float4(half4(m5_fp4_lut_h[w&15u],m5_fp4_lut_h[(w>>4)&15u],m5_fp4_lut_h[(w>>8)&15u],m5_fp4_lut_h[(w>>12)&15u]));
         \\}
         \\inline float2 m5_fp4_pair(uint2 c){
-        \\    ushort2 u=ushort2(c)&ushort2(15);
-        \\    return float2(as_type<half2>(((u&ushort2(7))<<9)|((u&ushort2(8))<<12)))*16384.f;
+        \\    return float2(half2(m5_fp4_lut_h[c.x&15u],m5_fp4_lut_h[c.y&15u]));
         \\}
         \\inline float m5_act(float v,float limit){
         \\    float c=float(bfloat16_t(limit*precise::tanh(float(bfloat16_t(v))/limit)));
@@ -453,43 +455,77 @@ pub const lossless = struct {
         \\M5_HOIST_META(scale_ptr);
         \\uint row_c[2]={min(col,N-1),min(col+1,N-1)};
         \\uint rblk_c[2]={row_c[0]*blocks,row_c[1]*blocks};
-        \\uint pad_c[2]={meta.mode==2?row_c[0]*((4-blocks%4)%4):0u,meta.mode==2?row_c[1]*((4-blocks%4)%4):0u};
-        \\uint orig_c[2]={meta.mode==2?uint(row_base[meta.roff+row_c[0]]):0u,meta.mode==2?uint(row_base[meta.roff+row_c[1]]):0u};
         \\const device uint4 *wb=reinterpret_cast<const device uint4*>(w+bank);
         \\if(width==1 || ns==1){
         \\    uint act_off0=FUSE_ACT?(slots[0]/uint(TOPK))*K:uint(slots[0])*uint(PITCH);
         \\    float2 sum0={};
-        \\    #pragma clang loop unroll(disable)
-        \\    for(uint b=lane%lanes;b<blocks;b+=lanes){
-        \\        uint4 words[2];
-        \\        float sw[2];
-        \\        #pragma unroll
-        \\        for(uint c=0;c<2;c++){
-        \\            uint idx=rblk_c[c]+b;
-        \\            words[c]=wb[idx];
-        \\            sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
-        \\        }
-        \\        #pragma clang loop unroll(disable)
-        \\        for(uint j=0;j<4;j++){
-        \\            float4 a,d;
-        \\            if constexpr (sizeof(x[0])==2) {
-        \\                if(ACT_ALIGNED16){
-        \\                    uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off0)[4*b+j];
-        \\                    a=float4(as_type<bfloat4>(raw_act.xy));
-        \\                    d=float4(as_type<bfloat4>(raw_act.zw));
+        \\    if(!meta.mode){
+        \\        for(uint b=lane%lanes;b<blocks;b+=lanes){
+        \\            uint4 words[2];
+        \\            float sw[2];
+        \\            #pragma unroll
+        \\            for(uint c=0;c<2;c++){
+        \\                uint idx=rblk_c[c]+b;
+        \\                words[c]=wb[idx];
+        \\                sw[c]=m5_scale(scale_ptr[size_t(idx)]);
+        \\            }
+        \\            #pragma unroll
+        \\            for(uint j=0;j<4;j++){
+        \\                float4 a,d;
+        \\                if constexpr (sizeof(x[0])==2) {
+        \\                    if(ACT_ALIGNED16){
+        \\                        uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off0)[4*b+j];
+        \\                        a=float4(as_type<bfloat4>(raw_act.xy));
+        \\                        d=float4(as_type<bfloat4>(raw_act.zw));
+        \\                    } else {
+        \\                        const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
+        \\                        a=float4(act[0]); d=float4(act[1]);
+        \\                    }
         \\                } else {
         \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
         \\                    a=float4(act[0]); d=float4(act[1]);
         \\                }
-        \\            } else {
-        \\                const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
-        \\                a=float4(act[0]); d=float4(act[1]);
+        \\                #pragma unroll
+        \\                for(uint c=0;c<2;c++){
+        \\                    uint v=words[c][j];
+        \\                    sum0[c]=fma(dot(m5_fp4_vec(v),a)+dot(m5_fp4_vec(v>>16),d),sw[c],sum0[c]);
+        \\                }
         \\            }
+        \\        }
+        \\    } else {
+        \\        uint pad_c[2]={meta.mode==2?row_c[0]*((4-blocks%4)%4):0u,meta.mode==2?row_c[1]*((4-blocks%4)%4):0u};
+        \\        uint orig_c[2]={meta.mode==2?uint(row_base[meta.roff+row_c[0]]):0u,meta.mode==2?uint(row_base[meta.roff+row_c[1]]):0u};
+        \\        #pragma clang loop unroll(disable)
+        \\        for(uint b=lane%lanes;b<blocks;b+=lanes){
+        \\            uint4 words[2];
+        \\            float sw[2];
         \\            #pragma unroll
         \\            for(uint c=0;c<2;c++){
-        \\                uint v=words[c].x;
-        \\                words[c]=words[c].yzwx;
-        \\                sum0[c]=fma(dot(m5_fp4_vec(v),a)+dot(m5_fp4_vec(v>>16),d),sw[c],sum0[c]);
+        \\                uint idx=rblk_c[c]+b;
+        \\                words[c]=wb[idx];
+        \\                sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
+        \\            }
+        \\            #pragma unroll
+        \\            for(uint j=0;j<4;j++){
+        \\                float4 a,d;
+        \\                if constexpr (sizeof(x[0])==2) {
+        \\                    if(ACT_ALIGNED16){
+        \\                        uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off0)[4*b+j];
+        \\                        a=float4(as_type<bfloat4>(raw_act.xy));
+        \\                        d=float4(as_type<bfloat4>(raw_act.zw));
+        \\                    } else {
+        \\                        const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
+        \\                        a=float4(act[0]); d=float4(act[1]);
+        \\                    }
+        \\                } else {
+        \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
+        \\                    a=float4(act[0]); d=float4(act[1]);
+        \\                }
+        \\                #pragma unroll
+        \\                for(uint c=0;c<2;c++){
+        \\                    uint v=words[c][j];
+        \\                    sum0[c]=fma(dot(m5_fp4_vec(v),a)+dot(m5_fp4_vec(v>>16),d),sw[c],sum0[c]);
+        \\                }
         \\            }
         \\        }
         \\    }
@@ -510,45 +546,89 @@ pub const lossless = struct {
         \\    for(uint s=0;s<width;s++)
         \\        act_off[s]=s<ns?(FUSE_ACT?(slots[s]/uint(TOPK))*K:uint(slots[s])*uint(PITCH)):0u;
         \\    float2 sum[width]={};
-        \\    #pragma clang loop unroll(disable)
-        \\    for(uint b=lane%lanes;b<blocks;b+=lanes){
-        \\        uint4 words[2];
-        \\        float sw[2];
-        \\        #pragma unroll
-        \\        for(uint c=0;c<2;c++){
-        \\            uint idx=rblk_c[c]+b;
-        \\            words[c]=wb[idx];
-        \\            sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
-        \\        }
-        \\        #pragma clang loop unroll(disable)
-        \\        for(uint j=0;j<4;j++){
-        \\            float4 lo[2],hi[2];
+        \\    if(!meta.mode){
+        \\        for(uint b=lane%lanes;b<blocks;b+=lanes){
+        \\            uint4 words[2];
+        \\            float sw[2];
         \\            #pragma unroll
         \\            for(uint c=0;c<2;c++){
-        \\                uint v=words[c].x;
-        \\                words[c]=words[c].yzwx;
-        \\                lo[c]=m5_fp4_vec(v);
-        \\                hi[c]=m5_fp4_vec(v>>16);
+        \\                uint idx=rblk_c[c]+b;
+        \\                words[c]=wb[idx];
+        \\                sw[c]=m5_scale(scale_ptr[size_t(idx)]);
         \\            }
         \\            #pragma unroll
-        \\            for(uint s=0;s<width;s++) if(s<ns){
-        \\                float4 a,d;
-        \\                if constexpr (sizeof(x[0])==2) {
-        \\                    if(ACT_ALIGNED16){
-        \\                        uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off[s])[4*b+j];
-        \\                        a=float4(as_type<bfloat4>(raw_act.xy));
-        \\                        d=float4(as_type<bfloat4>(raw_act.zw));
+        \\            for(uint j=0;j<4;j++){
+        \\                float4 lo[2],hi[2];
+        \\                #pragma unroll
+        \\                for(uint c=0;c<2;c++){
+        \\                    uint v=words[c][j];
+        \\                    lo[c]=m5_fp4_vec(v);
+        \\                    hi[c]=m5_fp4_vec(v>>16);
+        \\                }
+        \\                #pragma unroll
+        \\                for(uint s=0;s<width;s++) if(s<ns){
+        \\                    float4 a,d;
+        \\                    if constexpr (sizeof(x[0])==2) {
+        \\                        if(ACT_ALIGNED16){
+        \\                            uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off[s])[4*b+j];
+        \\                            a=float4(as_type<bfloat4>(raw_act.xy));
+        \\                            d=float4(as_type<bfloat4>(raw_act.zw));
+        \\                        } else {
+        \\                            const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
+        \\                            a=float4(act[0]); d=float4(act[1]);
+        \\                        }
         \\                    } else {
         \\                        const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
         \\                        a=float4(act[0]); d=float4(act[1]);
         \\                    }
-        \\                } else {
-        \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
-        \\                    a=float4(act[0]); d=float4(act[1]);
+        \\                    #pragma unroll
+        \\                    for(uint c=0;c<2;c++)
+        \\                        sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
+        \\                }
+        \\            }
+        \\        }
+        \\    } else {
+        \\        uint pad_c[2]={meta.mode==2?row_c[0]*((4-blocks%4)%4):0u,meta.mode==2?row_c[1]*((4-blocks%4)%4):0u};
+        \\        uint orig_c[2]={meta.mode==2?uint(row_base[meta.roff+row_c[0]]):0u,meta.mode==2?uint(row_base[meta.roff+row_c[1]]):0u};
+        \\        #pragma clang loop unroll(disable)
+        \\        for(uint b=lane%lanes;b<blocks;b+=lanes){
+        \\            uint4 words[2];
+        \\            float sw[2];
+        \\            #pragma unroll
+        \\            for(uint c=0;c<2;c++){
+        \\                uint idx=rblk_c[c]+b;
+        \\                words[c]=wb[idx];
+        \\                sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
+        \\            }
+        \\            #pragma unroll
+        \\            for(uint j=0;j<4;j++){
+        \\                float4 lo[2],hi[2];
+        \\                #pragma unroll
+        \\                for(uint c=0;c<2;c++){
+        \\                    uint v=words[c][j];
+        \\                    lo[c]=m5_fp4_vec(v);
+        \\                    hi[c]=m5_fp4_vec(v>>16);
         \\                }
         \\                #pragma unroll
-        \\                for(uint c=0;c<2;c++)
-        \\                    sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
+        \\                for(uint s=0;s<width;s++) if(s<ns){
+        \\                    float4 a,d;
+        \\                    if constexpr (sizeof(x[0])==2) {
+        \\                        if(ACT_ALIGNED16){
+        \\                            uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off[s])[4*b+j];
+        \\                            a=float4(as_type<bfloat4>(raw_act.xy));
+        \\                            d=float4(as_type<bfloat4>(raw_act.zw));
+        \\                        } else {
+        \\                            const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
+        \\                            a=float4(act[0]); d=float4(act[1]);
+        \\                        }
+        \\                    } else {
+        \\                        const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
+        \\                        a=float4(act[0]); d=float4(act[1]);
+        \\                    }
+        \\                    #pragma unroll
+        \\                    for(uint c=0;c<2;c++)
+        \\                        sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
+        \\                }
         \\            }
         \\        }
         \\    }
