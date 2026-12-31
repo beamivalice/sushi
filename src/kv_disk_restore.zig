@@ -1988,8 +1988,12 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
                 }
             }
             if (disk_placement.shared().test_qsa_overlay_mismatch) {
-                if (qsa_overlay) |*q| q.deinit(self.allocator);
-                qsa_overlay = .{ .pos = 0, .layers = try self.allocator.alloc(trunk.SSMCacheEntrySnapshot, 0) };
+                if (qsa_overlay) |*q| {
+                    q.deinit(self.allocator);
+                    qsa_overlay = null;
+                }
+                const empty_layers = try self.allocator.alloc(trunk.SSMCacheEntrySnapshot, 0);
+                qsa_overlay = .{ .pos = 0, .layers = empty_layers };
             }
             try restoreKvInto(self, cache, e, cp_pos, s);
             errdefer cache.truncate(0, s) catch {};
