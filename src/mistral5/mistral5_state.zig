@@ -165,9 +165,10 @@ pub const Request = struct {
         if (ids.len == 0 or ids.len > types.verify_max) return error.SpecDecodeUnsupported;
         if (self.cache.pos + ids.len > self.limit) return error.Mistral5ContextExceeded;
         if (self.spec.gdp_count > max_gdp) return error.TensorShape;
+        const hidden = if (self.hidden.ctx != null) try api.retain(self.hidden) else api.none;
         self.verify = .{
             .mark_pos = self.cache.pos,
-            .hidden = if (self.hidden.ctx != null) try api.retain(self.hidden) else api.none,
+            .hidden = hidden,
             .n = ids.len,
             .gdp_count = self.spec.gdp_count,
         };

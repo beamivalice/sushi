@@ -704,7 +704,8 @@ pub const Model = struct {
         const ids = try self.gpa.alloc(u16, self.config.experts);
         defer self.gpa.free(ids);
         for (ids, 0..) |*id, i| id.* = @intCast(i);
-        self.pinned = .{ .layer = layer, .prepared = try engine.prepareHost(layer, ids) };
+        const prepared = try engine.prepareHost(layer, ids);
+        self.pinned = .{ .layer = layer, .prepared = prepared };
     }
 
     pub fn unpin(self: *Model) void {

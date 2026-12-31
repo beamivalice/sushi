@@ -2117,7 +2117,8 @@ pub fn hcReadJoinedWidths(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []con
         }
         const out = try Join.array(s, outs[0..values.len]);
         errdefer _ = mlx.mlx_array_free(out);
-        joined_pending = .{ .out = out, .inj = try Join.array(s, injs[0..values.len]) };
+        const inj = try Join.array(s, injs[0..values.len]);
+        joined_pending = .{ .out = out, .inj = inj };
     }
     // The fused read takes every request's rows in one launch.
     const full = (try hcReadFused(s, joined, 1, total, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, eps, 4, hidden, 8, 64, joined_pending)) orelse return null;

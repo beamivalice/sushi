@@ -571,7 +571,8 @@ pub const Engine = struct {
                 continue;
             };
             any_uniform = true;
-            layer.* = .{ .cache = try GroupCache.initWithPolicy(allocator, plan.slots_per_layer, geometry.experts, cache_policy), .active = true };
+            const cache = try GroupCache.initWithPolicy(allocator, plan.slots_per_layer, geometry.experts, cache_policy);
+            layer.* = .{ .cache = cache, .active = true };
             layer.slabs = try slabs_mod.createSlabSetAt(allocator, &engine.store, @intCast(layer_index), plan.slots_per_layer, s);
             engine.slab_imports += slabs_mod.presentSlabCount(layer.slabs);
         }
