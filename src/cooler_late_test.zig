@@ -80,12 +80,18 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     try cooler.prepare(C, dir, true);
     // This contract test exercises concurrent joined rounds and image splicing after `warmServed`;
     // opt into both paths explicitly since `warmServed` skips them on single-stream text-only loads.
+    // Opt into `vision_dynamic` when the fixture has a vision config: `Load.load` overwrites
+    // `keeps_tower = self.vision and has_vision` (`false` when trunk-only), whereas `vision_dynamic`
+    // keeps `visionEnabled() == true` across `planRecord`, `regionAt`, and `warmServed` without
+    // loading resident tower weights into `Load.weights`.
     cooler.config.max_concurrent = @max(cooler.config.max_concurrent, 4);
-    if (cooler.config.image_token_id != 0) cooler.config.keeps_tower = true;
+    if (cooler.config.has_vision and cooler.config.image_token_id != 0) cooler.config.vision_dynamic = true;
     const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) mtp_policy.mtpVerifyDraftsMax(&cooler.config) else null;
     const warms = @import("cooler_warm.zig").runsForTestPtr().*;
     try cooler.loadServedWith(dir, verify_cap);
     defer cooler.close();
+    if (cooler.config.has_vision and cooler.config.image_token_id != 0)
+        try testing.expect(cooler.xfm.config.visionEnabled());
     // A served warm that ran its requests ran one chunk at the width a prefill takes beside a decoding request.
     const beside = cooler.config.interleave_prefill_chunk;
     if (@import("cooler_warm.zig").runsForTestPtr().* != warms and beside != 0 and beside < cooler.config.static_prefill_chunk)
