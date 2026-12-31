@@ -4,13 +4,58 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
-## v2.0.0 — Zero-MLX Cooler Engine, Hy4.1-Flash, Mistral 5 & Native Metal 4 (2026-12-31)
+## v2.0.0 — Zero-MLX Native Engine, Hy4.1-Flash, Mistral 5 & Full Metal 4 (2026-12-31)
 
-- **Zero-MLX Cooler engine (macOS 26.2+)**: Stable 2.0 release running 100% on Sushi's native Cooler Metal 4 / M1–M4 engine with zero MLX, C++, or Homebrew runtime dependencies and symmetric `sushi-int8` KV caching across Hy4.1-Flash, DeepSeek-V4.1, Mistral 5 (NemoChonk Nano & Flash), and Qwen4 / Qwen3.8-Flash-Next. Legacy 1.x models remain supported side-by-side via `brew install beamivalice/tap/sushi@1` (`sushi1`).
-- **Serving, API & Sushibar upgrades**: Adds runtime LoRA adapters (`--lora`) for Qwen4 and Mistral 5, per-request prefix-cache control (`X-Sushi-Prefix-Cache` and `"cache_prompt": false`), independent RAM/SSD tier clearing on `POST /v1/prefix-cache/clear`, `keep_tool_prefix` on Chat Completions with `tool_choice: "none"`, Responses API `return_progress` prompt-progress streaming, Sushibar 5-slot Launch Presets and verbatim CLI `--` passthrough, dynamic on-demand vision loading across every vision architecture (including `libsushi_engine.dylib` host image serving for all vision models and top-down BMP support), and unconditional `--admin-key` enforcement on loopback and tunneled connections.
-- **Prefill, decode, multi-Mac & streaming speedups**: Shared wave-major grouped prefill across Qwen4, Mistral 5, and Hy4.1-Flash delivers `+30%–47%` faster long-prompt prefill with up to `3.3×` less SSD I/O; opt-in Hy4.1-Flash packed concurrent text prefill adds `+20%–56%` burst prefill throughput; M5 Ultra and M5 Max NAX dense trunk tuning lifts decode by `+4%–7%` on Hy4.1-Flash and `+1.5%–2%` on DeepSeek-V4.1; Mistral 5 gains 1M-context attention index tiling (`+27.6%` prefill at 1M tokens), overlapped streamed expert fills, and Thunderbolt 5 RDMA tensor-parallel serving (TP2/TP4); and all models benefit from concurrent prefix-cache sharing across matching prompts, aligned SSD DMA restores, Tekken multi-turn prompt caching, `TCP_NODELAY` SSE streaming, faster lookup/DSpark speculation, and M1–M4 non-NAX SIMD and matrix prefill/decode speedups.
-- **Memory, billing, `bento` & stability**: Unifies expert cache bias (`off`, `verylow`, `low`, `medium`, `high`, `max`, `auto`) across all streamed architectures, reclaims ~0.5–0.7 GB of transient vision and affine trunk load weights, tightens Mistral 5, KV-offload, and Engram memory billing, upgrades `bento` with PAIR1 W18 v3 (`K2`–`K5`), polar/sphere quantization, and shared lookup-table encoding speedups, and lands broad prefix-cache, macro-prefill, vision, tensor-parallel, and Metal 4 hardening.
-- **Thanks**: Outside contributions since `v2.0.0-preview2` from `@andrewzanuto-lab` (RAM/SSD prefix-cache tier clearing, aligned SSD restore, opt-in Hy4.1-Flash packed text prefill and adaptive interleave scaling, and M5 Max Hy4.1-Flash NAX tuning), `@Cianidos` (concurrent prefix-cache sharing across matching prompts), `@Cuteshy` (`TCP_NODELAY` SSE streaming, Tekken multi-turn prompt caching, streamed Mistral 5 expert overlap and direct slot-slab reads, single-window vision pixel reuse, lookup consensus scanning, and KV-offload MTP billing), `@ddalcu` (`libsushi_engine.dylib` host image serving across every vision architecture and Hy4.1-Flash release dylib support), `@fastumkruk` (DSpark speculative drafting under macro layer-major prefill), `@GenkaOk` (M1–M4 non-NAX 64-row matrix prefill windows, Qwen4 overlapped prefill gather, and `--mtp-lookup-max-depth`), `@jason-huanghao` (layer-major grouped prefill for SSD-streamed Qwen4 and Mistral 5, plus reclaiming transient vision and affine load weights), `@jasontitus` (runtime `--lora` serving for Qwen4 and Mistral 5, plus Mistral 5 GPU threadgroup safety), `@JPurrier` (per-request prefix-cache control via `X-Sushi-Prefix-Cache` and `cache_prompt`), `@odokododok` (M1–M4 non-NAX SIMD and matrix tuning for DeepSeek-V4.1), `@rdbell` (Mistral 5 Thunderbolt 5 RDMA tensor-parallel serving, 1M-context index tiling, DeepSeek-V4.1 speculative and TP2 speedups, loop-download cleanup safety, and M3 Ultra suite fixes), `@SolettaSolaris` (Responses API `return_progress` prompt-progress streaming), `@STRML` (macOS Mach host-port leak fix and DeepSeek-V4.1 ring-wrap rollback coverage), `@sudo-holla` (`keep_tool_prefix` option to keep tool schemas cached when `tool_choice` is `"none"`), and `@TipKnuckle` (Hy4.1-Flash interleaved image-position encoding fix).
+![Sushi 2.0 — Hy, Qwen, Mistral, DeepSeek](https://raw.githubusercontent.com/beamivalice/sushi/main/docs/assets/sushi2-banner.png)
+
+Sushi 2.0 brings together everything built across the 2.0 preview releases into a single, stable major release powered end-to-end by **Sushi Cooler** — a completely native Apple Silicon inference engine.
+
+### A Brand-New Zero-MLX Engine ("Sushi Cooler")
+
+- **100% native Zig + Metal 4 engine:** Sushi 2.0 removes MLX, C++, and every Homebrew runtime dependency. The server, standalone quantizer, menu bar app, and embedded host library link exclusively against Apple system frameworks on macOS 26.2+ across M1–M5 Apple Silicon Macs (including a built-in pure-Zig WebP image decoder).
+- **Symmetric `sushi-int8` KV cache:** Replaces legacy 8-bit affine KV caching with symmetric 8-bit integer caching across supported models for faster token generation and lower memory usage on both M5 and M1–M4 Macs.
+
+### The Four Native 2.0 Model Families
+
+- **Hy4.1-Flash:** Full native M5 and M1–M4 support in two ready-to-pull STQ packs — `4bpw` for 96 GB+ Macs (`sushi pull hy4.1-flash:4bpw`, 135.9 GB on disk) and `2.25bpw` for 64 GB+ Macs (`sushi pull hy4.1-flash:2.25bpw`, 104.8 GB on disk). Includes DFly2.1 speculative decoding, vision input, SSD-streamed Engram lookup tables that keep 60 GB off RAM, opt-in concurrent packed prefill (+20%–56% burst prefill throughput), and M5 Ultra and M5 Max decode tuning (+4%–7%).
+- **Qwen4 & Qwen3.8-Flash-Next:** Native STQ serving, runtime LoRA adapter loading (`--lora`), overlapped token-embedding gather and grouped prefill for faster long prompts on streamed Macs, and separate WebUI thinking controls for `Qwen3.8FN` and `Qwen4`.
+- **Mistral 5 (NemoChonk Nano 95B & Flash 422B):** Native support for lossless MXFP4 and STQ packs, runtime LoRA adapters (`--lora`), 1M-context attention index tiling (+27.6% prefill at 1M tokens), wave-major grouped prefill (+47% faster long prompts with substantially less SSD I/O), overlapped streamed expert loading, multi-turn Tekken prompt caching, and Thunderbolt 5 RDMA tensor-parallel serving (TP2/TP4).
+- **DeepSeek-V4.1:** Native `2.7bpw` and `1.75bpw` STQ packs, `@STRML`'s retrained `B=8` DSpark drafter (auto-detected with no extra flags for `+4.6%` faster code decode and `+2.9%` faster prose decode at zero quality cost), head-less lookup speculation when running with `--no-mtp`, native FP4 prefill speedups, and M5 Ultra and M1–M4 decode improvements.
+
+### Serving, Memory & App Upgrades
+
+- **Smarter SSD expert streaming:** Replaces basic LRU eviction with a 2-segment SLRU cache so long prompt scans no longer flush hot decode experts (`+7.8%` faster post-scan decode and `-11%` fewer SSD reads), paired with unified expert cache bias levels (`off`, `verylow`, `low`, `medium`, `high`, `max`, `auto`) and adaptive SSD read-ahead across all streamed models.
+- **Dynamic vision loading & leaner memory:** Vision towers now load on demand across every vision-capable architecture, and the embedded `libsushi_engine.dylib` host library supports full vision serving and Hy4.1-Flash out of the box. Startup reclaims ~0.5–0.7 GB of transient load memory, and disabling macOS file caching on prefix-cache pack files eliminates 36–57 GB of phantom RAM growth during long sessions.
+- **Prefix-cache, API & streaming controls:** Adds per-request prefix-cache control (`X-Sushi-Prefix-Cache` header and `"cache_prompt": false`), independent RAM and SSD clearing on `/v1/prefix-cache/clear`, automatic prefix sharing across concurrent requests with matching prompts plus aligned SSD DMA restore, Chat Completions `keep_tool_prefix: true` to preserve cached tool schemas when `tool_choice` is `"none"`, Responses API prompt-progress streaming (`return_progress`), `TCP_NODELAY` for snappier SSE token streaming, and unconditional `--admin-key` enforcement on local and tunneled connections.
+- **Sushibar & `bento` quantizer:** Sushibar adds 5-slot launch presets and verbatim CLI `--` argument passthrough, while the standalone `bento` quantizer adds PAIR1 W18 v3 and post-LDLQ refitting for lower KLD and faster encoding.
+
+### End of Support & Legacy 1.x Models
+
+With the complete move to the zero-MLX engine, **Sushi 2.0 ends support** for the legacy **MLX backend**, **GLM-5 / GLM-5.3**, **MiMo-V2 / MiMo-V2.6**, **legacy HY-V4 (1.x)**, **Step-5**, **DFlash2** drafters, and legacy **affine / MXFP4 MLX-only Qwen4** packs (use Cooler-native Qwen4 STQ packs in 2.0).
+
+If you still run any of these 1.x models, Sushi 1.x remains available side-by-side without downgrading Sushi 2.0:
+
+```bash
+brew install beamivalice/tap/sushi@1
+sushi1 serve ...
+```
+
+### Performance (M5 Ultra 64-core, 256 GB)
+
+| Pack | Code Prefill (4k → 128k tok/s) | Code Decode (4k / 16k / 64k / 128k tok/s) | 8-cat KLD (to-EOS) |
+|---|---:|---:|---:|
+| **Hy4.1-Flash STQ 4bpw** | 2,561 – 3,032 | 123.8 / 121.1 / 109.3 / 102.3 | 0.01523 (97.02% top-1) |
+| **Hy4.1-Flash STQ 2.25bpw** | 2,579 – 3,036 | 136.6 / 121.1 / 112.4 / 109.9 | 0.07210 (93.07% top-1) |
+| **DeepSeek-V4.1-Flash-1214 2.7bpw** | 3,852 – 5,037 | 204.5 / 149.1 / 140.5 / 103.3 | 0.07797 (92.49% top-1) |
+| **Qwen3.8-Flash-Next 4bpw** | 3,068 – 4,645 | 304.8 / 217.0 / 244.3 / 230.0 | — |
+| **NemoChonk-Nano-95B (lossless)** | 4,024 – 5,473 | 301.5 / 401.9 / 298.5 / 269.1 | 0.00757 (96.88% top-1) |
+| **NemoChonk-Flash-422B 2.4bpw** | 1,451 – 1,931 | 105.0 / 109.7 / 108.9 / 104.5 | 0.06329 (93.77% top-1) |
+
+*Measured on an Apple M5 Ultra (64-core, 256 GB) with shipping defaults (`0` warnings, `0` late shader compiles; not directly comparable with 80-core M5 Ultra figures from earlier releases).*
+
+### Thanks
+
+Huge thanks to everyone who contributed code, optimizations, and fixes across the Sushi 2.0 cycle: `@andrewzanuto-lab`, `@ashe-wb`, `@Cianidos`, `@Cuteshy`, `@ddalcu`, `@fastumkruk`, `@GenkaOk`, `@jason-huanghao`, `@jasontitus`, `@JPurrier`, `@odokododok`, `@rdbell`, `@SolettaSolaris`, `@STRML`, `@sudo-holla`, `@TipKnuckle`, and `@ViRb3` — and thanks to `@buzz8year`, `@chanv64`, `@feitelogram`, `@LevinJoschko`, `@llm-coder-apps`, and `@tomasmcm` for detailed bug reports.
 
 ---
 
