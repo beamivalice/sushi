@@ -2314,3 +2314,140 @@ test "BareJsonCandidate meta_bytes counts raw escaped-key bytes at the 256-byte 
     try check(235, .call, 256);
     try check(236, .none, 257);
 }
+
+test "BareJsonCandidate escaped keys: SIMD 32 KiB payload parity, escape/surrogate matrix, and mid-escape cap" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    const checkAt = struct {
+        fn run(buf: []const u8, brace: usize, steps: []const usize, final: BareJsonVerdict) !void {
+            for (steps) |step| {
+                var opt: BareJsonCandidate = .{};
+                var ref: BareJsonCandidateScalarRef = .{};
+                var n: usize = 0;
+                while (n < buf.len) {
+                    n = @min(buf.len, n + step);
+                    const b: ?usize = if (n > brace) brace else null;
+                    const got = opt.advance(buf[0..n], b);
+                    const want = ref.advance(buf[0..n], b);
+                    try testing.expectEqual(want, got);
+                    try testing.expectEqual(ref.meta_bytes, opt.meta_bytes);
+                    try testing.expectEqual(ref.cursor, opt.cursor);
+                }
+                try testing.expectEqual(final, opt.verdict);
+                try testing.expectEqual(final, ref.verdict);
+            }
+        }
+    }.run;
+
+    // 1. 32 KiB payloads under escaped payload keys exercising SIMD skip + return to escaped `.in_key`.
+    {
+        var big_obj: std.ArrayList(u8) = .empty;
+        defer big_obj.deinit(a);
+        try big_obj.appendSlice(a, "{\"\\u0061rguments\":{\"content\":\"");
+        try big_obj.appendNTimes(a, 'a', 16 * 1024 - 1);
+        try big_obj.appendSlice(a, "\\\"\\\\{[]}");
+        try big_obj.appendNTimes(a, 'b', 16 * 1024 + 3);
+        try big_obj.appendSlice(a, "\"},\"\\u006e\\u0061\\u006d\\u0065\":\"write_file\"}");
+        try testing.expectEqual(true, isBareJsonCandidate(big_obj.items));
+        try checkAt(big_obj.items, 0, &.{ 1, 3, 7, 15, 16, 17, 64, big_obj.items.len + 1 }, .call);
+    }
+    {
+        var big_str: std.ArrayList(u8) = .empty;
+        defer big_str.deinit(a);
+        try big_str.appendSlice(a, "{\"\\u0070arameters\":\"");
+        try big_str.appendNTimes(a, 'c', 32 * 1024 + 5);
+        try big_str.appendSlice(a, "\\\"tail\",\"n\\u0061me\":\"run\"}");
+        try testing.expectEqual(true, isBareJsonCandidate(big_str.items));
+        try checkAt(big_str.items, 0, &.{ 1, 3, 7, 15, 16, 17, 64, big_str.items.len + 1 }, .call);
+    }
+    {
+        var big_bad: std.ArrayList(u8) = .empty;
+        defer big_bad.deinit(a);
+        try big_bad.appendSlice(a, "{\"\\u0061rguments\":{\"content\":\"");
+        try big_bad.appendNTimes(a, 'a', 16 * 1024);
+        try big_bad.appendSlice(a, "\"},\"n\\uD83D\\uDE00me\":\"write_file\"}");
+        try testing.expectEqual(false, isBareJsonCandidate(big_bad.items));
+        try checkAt(big_bad.items, 0, &.{ 1, 7, 16, 64, big_bad.items.len + 1 }, .none);
+    }
+
+    // 2. Full escape/surrogate/boundary matrix + independent std.json allowlist oracle.
+    const positives = [_][]const u8{
+        "{\"\\u006e\\u0061\\u006d\\u0065\":\"f\",\"arguments\":{}}",
+        "{\"\\u006E\\u0061\\u006D\\u0065\":\"f\",\"arguments\":{}}",
+        "{\"\\u0061\\u0072\\u0067\\u0075\\u006d\\u0065\\u006e\\u0074\\u0073\":{},\"name\":\"f\"}",
+        "{\"\\u0070\\u0061\\u0072\\u0061\\u006d\\u0065\\u0074\\u0065\\u0072\\u0073\":{},\"name\":\"f\"}",
+        "{\"\\u0069\\u0064\":1,\"\\u0074\\u0079\\u0070\\u0065\":\"function\",\"\\u006e\\u0061\\u006d\\u0065\":\"f\"}",
+    };
+    for (positives) |obj| {
+        try testing.expectEqual(true, isBareJsonCandidate(obj));
+        try checkAt(obj, 0, &.{ 1, 2, 7, obj.len + 1 }, .call);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, obj, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value.object.get("name") != null);
+    }
+
+    const negatives = [_][]const u8{
+        "{\"n\\/ame\":\"f\"}",
+        "{\"n\\bame\":\"f\"}",
+        "{\"n\\fame\":\"f\"}",
+        "{\"n\\rame\":\"f\"}",
+        "{\"n\\tame\":\"f\"}",
+        "{\"n\\U0061me\":\"f\"}",
+        "{\"n\\uD83D\\uDE00me\":\"f\"}",
+        "{\"\\uD800\\uDC00\":\"f\"}",
+        "{\"n\\uDC00me\":\"f\"}",
+        "{\"\\u0080\":\"f\"}",
+        "{\"\\u0000\":\"f\"}",
+        "{\"\\u001f\":\"f\"}",
+        "{\"\\u007f\":\"f\"}",
+        "{\"n\name\":\"f\"}",
+        "{\"n\xc3\xa9me\":\"f\"}",
+        "{\"name\\u0061\":\"f\"}",
+        "{\"name\\\"\":\"f\"}",
+        "{\"name\\\\\":\"f\"}",
+        "{\"\":\"f\"}",
+        "{\"\\u006e\":\"f\"}",
+        "{\"n\\u0061m\":\"f\"}",
+        "{\"\\u\":\"f\"}",
+        "{\"n\\u00\":\"f\"}",
+    };
+    for (negatives) |obj| {
+        try testing.expectEqual(false, isBareJsonCandidate(obj));
+        try checkAt(obj, 0, &.{ 1, 2, 7, obj.len + 1 }, .none);
+        if (std.json.parseFromSlice(std.json.Value, a, obj, .{})) |parsed| {
+            defer parsed.deinit();
+            try testing.expect(parsed.value.object.get("name") == null);
+        } else |_| {}
+    }
+
+    // 3. Truncated escape sequences at EOF stay `.wait` and never panic or accept.
+    for ([_][]const u8{ "{\"n\\", "{\"n\\u", "{\"n\\u006", "{\"name\\" }) |partial| {
+        try testing.expectEqual(false, isBareJsonCandidate(partial));
+        try checkAt(partial, 0, &.{ 1, 2, partial.len + 1 }, .wait);
+    }
+
+    // 4. Non-zero brace offset (preamble does not consume meta_bytes) and mid-`\u0061` 257-byte cap.
+    {
+        const prefix = "Let me check that file first.\n";
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, prefix);
+        try buf.appendSlice(a, "{\"id\":\"");
+        try buf.appendNTimes(a, 'x', 235);
+        try buf.appendSlice(a, "\",\"n\\u0061me\":\"f\"}");
+        try checkAt(buf.items, prefix.len, &.{ 1, 7, 16, buf.items.len + 1 }, .call);
+    }
+    {
+        // Hits byte 257 on `'1'` inside `\u0061` (7 + 240 + 10 = 257).
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "{\"id\":\"");
+        try buf.appendNTimes(a, 'x', 240);
+        try buf.appendSlice(a, "\",\"n\\u0061me\":\"f\"}");
+        try checkAt(buf.items, 0, &.{ 1, 7, 16, buf.items.len + 1 }, .none);
+        var scan: BareJsonCandidate = .{};
+        try testing.expectEqual(BareJsonVerdict.none, scan.advance(buf.items, 0));
+        try testing.expectEqual(@as(usize, 257), scan.meta_bytes);
+    }
+}
