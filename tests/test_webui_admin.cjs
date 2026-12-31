@@ -767,6 +767,45 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   });
 }
 
+// Qwen3.8FN (`qwen4_exp`) vs Qwen4 (`qwen4_moe`) thinking-effort family labels.
+{
+  const q38 = {
+    family: 'qwen4_exp',
+    sends: { kind: 'word', choices: ['low', 'medium', 'xhigh'] },
+    off_offerable: true,
+    default: { locked: false, value: 'medium' },
+    rows: [
+      { word: 'off', builtin: { offered: true, sends: null, cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'low', builtin: { offered: true, sends: 'low', cap: 2048, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'medium', builtin: { offered: true, sends: 'medium', cap: 8192, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'high', builtin: { offered: false, sends: 'xhigh', cap: null, fold_to: 'xhigh' }, value: { offered: false, sends_kind: 'word' } },
+      { word: 'xhigh', builtin: { offered: true, sends: 'xhigh', cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'max', builtin: { offered: false, sends: 'xhigh', cap: null, fold_to: 'xhigh' }, value: { offered: false, sends_kind: 'word' } },
+    ],
+  };
+  const q4 = {
+    family: 'qwen4_moe',
+    sends: { kind: 'word', choices: ['low', 'high', 'xhigh'] },
+    off_offerable: true,
+    default: { locked: false, value: 'high' },
+    rows: [
+      { word: 'off', builtin: { offered: true, sends: null, cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'low', builtin: { offered: true, sends: 'low', cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'medium', builtin: { offered: false, sends: 'high', cap: null, fold_to: 'high' }, value: { offered: false, sends_kind: 'word' } },
+      { word: 'high', builtin: { offered: true, sends: 'high', cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'xhigh', builtin: { offered: true, sends: 'xhigh', cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'max', builtin: { offered: false, sends: 'xhigh', cap: null, fold_to: 'xhigh' }, value: { offered: false, sends_kind: 'word' } },
+    ],
+  };
+  assert.match(page.effortRowProblem(q38, 'high', { offered: true, own: true, sends: 'high', cap: '' }, 'medium'), /Qwen3\.8FN takes low, medium, xhigh/);
+  assert.match(page.effortRowProblem(q4, 'medium', { offered: true, own: true, sends: 'medium', cap: '' }, 'high'), /Qwen4 takes low, high, xhigh/);
+  const q38Drafts = Object.fromEntries(q38.rows.map((r) => [r.word, { offered: true, own: false, sends: '', cap: '' }]));
+  const q4Drafts = Object.fromEntries(q4.rows.map((r) => [r.word, { offered: true, own: false, sends: '', cap: '' }]));
+  assert.match(page.effortPreview(q38, 'high', q38Drafts).head, /^Qwen3\.8FN has no high level, so high uses xhigh/);
+  assert.match(page.effortPreview(q4, 'medium', q4Drafts).head, /^Qwen4 has no medium level, so medium uses high/);
+  assert.equal(page.effortTemplateText('qwen4_moe', 'high'), 'Reasoning effort is set to high.');
+}
+
 // Dynamic vision tower (`vision_dynamic`) boolean control value and change diffing.
 {
   const visionDynamic = { name: 'vision_dynamic', type: 'bool' };

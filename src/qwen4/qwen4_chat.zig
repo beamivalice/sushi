@@ -9,7 +9,7 @@ pub const config_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4_mo
 pub const fixtures = @import("qwen4_fixtures.zig");
 
 /// high and max are folds: the template has no such word, so they are served at xhigh, with a notice.
-pub const effort: eff.Offer = .{ .table = eff.makeSpec("qwen4_exp", "Qwen", &.{ .low, .medium, .xhigh }, &.{}, true, .{ .default = .medium, .rows = .{
+pub const effort: eff.Offer = .{ .table = eff.makeSpec("qwen4_exp", "Qwen3.8FN", &.{ .low, .medium, .xhigh }, &.{}, true, .{ .default = .medium, .rows = .{
     .{ .offered = true },
     .{ .offered = true, .sends = .{ .word = .low }, .cap = 2048 },
     .{ .offered = true, .sends = .{ .word = .medium }, .cap = 8192 },

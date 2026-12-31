@@ -1,7 +1,7 @@
 /* Thinking effort tables (GET/POST /v1/settings `effort`): one per family, edited on the Settings page. */
 const EFFORT_WORDS = ["off", "low", "medium", "high", "xhigh", "max"];
-const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", mistral5: "Mistral 5", hy_v4_flash: "Hy4.1 Flash" };
-// A word the family has no level for (Qwen high/max, Qwen4 medium/max) that still uses a near one: accepted, served
+const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen3.8FN", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", mistral5: "Mistral 5", hy_v4_flash: "Hy4.1 Flash" };
+// A word the family has no level for (Qwen3.8FN high/max, Qwen4 medium/max) that still uses a near one: accepted, served
 // as that word with a notice. Picking a value or a cap serves the word as itself; unticking refuses it.
 function effortIsFold(row, d) {
   return !!row.builtin.fold_to && d.offered && !d.own && d.sends === "" && d.cap === "";
