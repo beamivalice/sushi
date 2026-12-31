@@ -722,7 +722,7 @@ test "the arch gate order and the packs' product names make the refusal lists" {
         packs.served_list,
     );
     try std.testing.expectEqualStrings("qwen4_exp, deepseek_v41, mistral5 or hy_v4_flash", packs.served_types_or);
-    try std.testing.expectEqualStrings("Mistral 5 low|high|max, Hy4.1 Flash off|low|medium|high|xhigh|max, Qwen off|low|medium|xhigh", thinkValues());
+    try std.testing.expectEqualStrings("Mistral 5 low|high|max, Hy4.1 Flash off|low|medium|high|xhigh|max, Qwen3.8FN off|low|medium|xhigh", thinkValues());
     try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], deepseek-v4.1-flash[:tag], nemochonk-nano[:tag], nemochonk-flash[:tag], hy4.1-flash[:tag]", packs.pull_short_names);
     try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, repack, memory-bill, update, or serve", knownCommands());
 }
