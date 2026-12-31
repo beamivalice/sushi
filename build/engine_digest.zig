@@ -701,7 +701,7 @@ const embedded_metal = [_]struct { []const u8, []const u8 }{
     .{ "trellis/sources/project_rows_source.zig", "8e19d923d5fa8ddac8973def4801fbb392d349bfc2353cbe38af7eb707df38d7" },
     .{ "trellis/sources/kernels_source_i8.zig", "75373504c83d8d8d6c026faf6e41503e505508424965862315e61d7612f2e398" },
     .{ "trellis/sources/rate_groups_kernels.zig", "4eb3db966b0919c3119012fe5a579934df21377067c85fbe4c0ed17125a9a697" },
-    .{ "tensor/metallib_trellis_rg.zig", "b8499fcb61762730a4d2f65d7da5b1066d2114a968a9f8de16e7b8d2cf33cbfa" },
+    .{ "tensor/metallib_trellis_rg.zig", "c5f8671e2a7d1c77d6ca02c8d969310d71060d6a06e3c11e3cd0d69714a0f939" },
 };
 
 fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {
