@@ -4,6 +4,12 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## Unreleased
+
+- Bare JSON tool calls whose keys use JSON escapes (such as `"n\u0061me"`) now parse and stream like their plain-key equivalents.
+
+---
+
 ## v2.0.0 — Zero-MLX Native Engine, Hy4.1-Flash, Mistral 5 & Full Metal 4 (2026-12-31)
 
 ![Sushi 2.0 — Hy, Qwen, Mistral, DeepSeek](https://raw.githubusercontent.com/beamivalice/sushi/main/docs/assets/sushi2-banner.png)

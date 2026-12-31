@@ -2328,3 +2328,52 @@ test "parseToolCalls: leading numeric citation before a bare object" {
     try testing.expectEqual(1, calls.len);
     try testing.expectEqualStrings("lookup", calls[0].name);
 }
+
+test "parseToolCalls: bare JSON with JSON-escaped keys decodes allowlisted keys like strict JSON" {
+    const a = testing.allocator;
+    const cases = [_][]const u8{
+        "{\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}",
+        "{\"\\u0061rguments\":{\"path\":\"a.txt\"},\"name\":\"read_file\"}",
+        "{\"\\u0070arameters\":{\"path\":\"a.txt\"},\"name\":\"read_file\"}",
+        "{\"\\u0069d\":\"call_1\",\"\\u0074ype\":\"function\",\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}",
+    };
+    for (cases) |raw| {
+        const maybe_calls = try parseToolCalls(a, raw);
+        defer if (maybe_calls) |cs| tool_syntax.freeParsedCalls(cs);
+        const calls: []const tool_syntax.ParsedToolCall = maybe_calls orelse &.{};
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expect(calls[0].inferred);
+        try testing.expectEqualStrings("read_file", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("a.txt", parsed.value.object.get("path").?.string);
+    }
+    for ([_][]const u8{
+        "{\"n\\u0041me\":\"read_file\",\"arguments\":{}}",
+        "{\"n\\u12xzme\":\"read_file\",\"arguments\":{}}",
+    }) |raw| {
+        const bad = try parseToolCalls(a, raw);
+        if (bad) |cs| tool_syntax.freeParsedCalls(cs);
+        try testing.expectEqual(true, bad == null);
+    }
+}
+
+test "streamShouldBufferForTools: bare JSON with JSON-escaped keys holds across growing chunks" {
+    const think_tags = @import("think_tags.zig");
+    const cases = [_][]const u8{
+        "{\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}",
+        "{\"\\u0061rguments\":{\"path\":\"a.txt\"},\"name\":\"read_file\"}",
+    };
+    for (cases) |full| {
+        var scan: think_tags.ToolHoldScan = .{ .reading = .text };
+        var n: usize = 0;
+        while (n < full.len) {
+            n += 1;
+            try testing.expectEqual(true, think_tags.streamShouldBufferForToolsScan(full[0..n], &scan));
+        }
+        try testing.expectEqual(true, scan.held);
+    }
+    const prose = "{\"na\\u0078e\":\"read_file\",\"arguments\":{}}";
+    var scan: think_tags.ToolHoldScan = .{ .reading = .text };
+    try testing.expectEqual(false, think_tags.streamShouldBufferForToolsScan(prose, &scan));
+}

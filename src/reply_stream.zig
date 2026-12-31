@@ -2771,3 +2771,192 @@ test "text_chat seam: disabled cache puts no-op safely and ReplyStream frees box
     _ = try stream.pushChunk(arena.allocator(), null, "hi", false);
     stream.deinit(arena.allocator());
 }
+
+test "reply_stream: bare JSON with escaped keys settles as a tool call without content leak" {
+    const a = testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\"}}}]";
+    const Case = struct { raw: []const u8, path: []const u8 };
+    const cases = [_]Case{
+        .{ .raw = "{\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}", .path = "a.txt" },
+        .{ .raw = "{\"\\u0061rguments\":{\"path\":\"b.txt\"},\"n\\u0061me\":\"read_file\"}", .path = "b.txt" },
+    };
+    for (cases) |c| {
+        for ([_]usize{ 1, 7 }) |step| {
+            var rs = ReplyStream.init(.{
+                .reading = .text,
+                .prompt_opened_think = false,
+                .enable_thinking = false,
+                .has_tools = true,
+                .tools_json = tools,
+            });
+            defer rs.deinit(a);
+            var streamed_content: std.ArrayList(u8) = .empty;
+            defer streamed_content.deinit(a);
+            var off: usize = 0;
+            while (off < c.raw.len) {
+                const end = @min(off + step, c.raw.len);
+                for (try rs.pushChunk(a, null, c.raw[off..end], false)) |ev| switch (ev) {
+                    .content_delta => |d| try streamed_content.appendSlice(a, d),
+                    else => {},
+                };
+                off = end;
+            }
+            try testing.expectEqualStrings("", streamed_content.items);
+            var gs = try rs.settleGated(a, null, null, "stop", null);
+            defer gs.deinit(a);
+            const settled = gs.settled orelse return error.ExpectedToolCall;
+            const tool_reply = settled.reply orelse return error.ExpectedToolCall;
+            try testing.expectEqual(@as(usize, 1), tool_reply.calls.len);
+            try testing.expectEqualStrings("read_file", tool_reply.calls[0].name);
+            try testing.expectEqualStrings("tool_calls", gs.finish_reason);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, tool_reply.calls[0].arguments, .{});
+            defer parsed.deinit();
+            try testing.expectEqualStrings(c.path, parsed.value.object.get("path").?.string);
+        }
+    }
+    {
+        const raw = "{\"n\\u0041me\":\"read_file\",\"arguments\":{}}";
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+        });
+        defer rs.deinit(a);
+        var streamed_content: std.ArrayList(u8) = .empty;
+        defer streamed_content.deinit(a);
+        for (try rs.pushChunk(a, null, raw, false)) |ev| switch (ev) {
+            .content_delta => |d| try streamed_content.appendSlice(a, d),
+            else => {},
+        };
+        var gs = try rs.settleGated(a, null, null, "stop", null);
+        defer gs.deinit(a);
+        for (gs.events) |ev| switch (ev) {
+            .content_delta => |d| try streamed_content.appendSlice(a, d),
+            else => {},
+        };
+        try testing.expect(gs.settled.?.reply == null);
+        try testing.expectEqualStrings("stop", gs.finish_reason);
+        try testing.expectEqualStrings(raw, streamed_content.items);
+    }
+}
+
+test "reply_stream: escaped-key bare JSON matches batch settle across 1-byte chunks" {
+    const a = testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\"}}}]";
+
+    const runParity = struct {
+        fn check(
+            alloc: std.mem.Allocator,
+            raw: []const u8,
+            enable_thinking: bool,
+            want_calls: usize,
+            want_declined: ?[]const u8,
+        ) !void {
+            var batch = try reply_mod.settle(alloc, .{
+                .text = raw,
+                .source = .whole,
+                .finish_reason = "stop",
+                .finish_details = null,
+            }, .{
+                .reading = .text,
+                .stops = &.{},
+                .normalize = true,
+                .has_tools = true,
+                .tools_json = tools,
+                .allow_parallel = true,
+                .dialect = null,
+                .opens_think = false,
+            });
+            defer batch.deinit(alloc);
+
+            var rs = ReplyStream.init(.{
+                .reading = .text,
+                .prompt_opened_think = false,
+                .enable_thinking = enable_thinking,
+                .has_tools = true,
+                .tools_json = tools,
+            });
+            defer rs.deinit(alloc);
+
+            var streamed_content: std.ArrayList(u8) = .empty;
+            defer streamed_content.deinit(alloc);
+            var off: usize = 0;
+            while (off < raw.len) : (off += 1) {
+                for (try rs.pushChunk(alloc, null, raw[off .. off + 1], false)) |ev| switch (ev) {
+                    .content_delta => |d| try streamed_content.appendSlice(alloc, d),
+                    else => {},
+                };
+            }
+            var gs = try rs.settleGated(alloc, null, null, "stop", null);
+            defer gs.deinit(alloc);
+            for (gs.events) |ev| switch (ev) {
+                .content_delta => |d| try streamed_content.appendSlice(alloc, d),
+                else => {},
+            };
+
+            const s = gs.settled.?;
+            if (want_calls > 0) {
+                const br = batch.reply orelse return error.ExpectedBatchToolCall;
+                const sr = s.reply orelse return error.ExpectedStreamToolCall;
+                try testing.expectEqual(want_calls, br.calls.len);
+                try testing.expectEqual(br.calls.len, sr.calls.len);
+                try testing.expectEqualStrings("tool_calls", gs.finish_reason);
+                try testing.expectEqualStrings(br.preamble, std.mem.trimEnd(u8, streamed_content.items, " \t\r\n"));
+                for (br.calls, sr.calls) |bc, sc| {
+                    try testing.expectEqualStrings(bc.name, sc.name);
+                    try testing.expectEqualStrings(bc.arguments, sc.arguments);
+                }
+            } else {
+                try testing.expect(batch.reply == null);
+                try testing.expect(s.reply == null);
+                try testing.expectEqualStrings("stop", gs.finish_reason);
+                if (!enable_thinking) try testing.expectEqualStrings(raw, streamed_content.items);
+            }
+
+            if (want_declined) |want_name| {
+                try testing.expectEqualStrings(want_name, batch.declined.?.name.?);
+                try testing.expectEqualStrings(want_name, s.declined.?.name.?);
+            } else {
+                try testing.expect(batch.declined == null);
+                try testing.expect(s.declined == null);
+            }
+        }
+    }.check;
+
+    // Preamble, fenced object, parallel array, and post-`<think>` escaped-key calls.
+    try runParity(a, "Checking now.\n{\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}", false, 1, null);
+    try runParity(a, "```json\n{\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}\n```", false, 1, null);
+    try runParity(a, "[{\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}},{\"\\u0061rguments\":{\"path\":\"b.txt\"},\"\\u006e\\u0061\\u006d\\u0065\":\"read_file\"}]", false, 2, null);
+    try runParity(a, "<think>Check {ignored}.</think>{\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}", true, 1, null);
+
+    // Exact 256 vs 257 meta_bytes boundary in stream vs batch.
+    {
+        var cap_ok: std.ArrayList(u8) = .empty;
+        defer cap_ok.deinit(a);
+        try cap_ok.appendSlice(a, "{\"id\":\"");
+        try cap_ok.appendNTimes(a, 'x', 235);
+        try cap_ok.appendSlice(a, "\",\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}");
+        try runParity(a, cap_ok.items, false, 1, null);
+
+        var cap_over: std.ArrayList(u8) = .empty;
+        defer cap_over.deinit(a);
+        try cap_over.appendSlice(a, "{\"id\":\"");
+        try cap_over.appendNTimes(a, 'x', 236);
+        try cap_over.appendSlice(a, "\",\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}");
+        try runParity(a, cap_over.items, false, 0, null);
+    }
+
+    // Truncated escaped-key call declines identically in stream and batch.
+    try runParity(a, "{\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"unfin", false, 0, "read_file");
+
+    // 1-byte streaming negative/malformed/surrogate-pair cases flush as exact prose.
+    for ([_][]const u8{
+        "{\"n\\u0041me\":\"read_file\",\"arguments\":{}}",
+        "{\"n\\uD83D\\uDE00me\":\"read_file\",\"arguments\":{}}",
+        "{\"n\\u12xzme\":\"read_file\",\"arguments\":{}}",
+    }) |prose| {
+        try runParity(a, prose, false, 0, null);
+    }
+}
