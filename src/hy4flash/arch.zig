@@ -381,6 +381,7 @@ fn archWarmMarkerFor(
     if (dfly_on) if (drafter_banks) |h| d.add("dfly banks", &h);
     if (trunk_rates) |h| d.add("trunk banks", &h);
     d.addInt("packed prefill warm", 1);
+    d.addInt("handover rollback warm", 1);
     return d.hex();
 }
 

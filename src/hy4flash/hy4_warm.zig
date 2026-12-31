@@ -4,6 +4,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const core = @import("../tensor/core.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const fixed_ring = @import("../tensor/plan/plan_host.zig").fixed_ring;
 const tp = @import("../tp_types.zig");
 const log = @import("../log.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
@@ -11,6 +12,7 @@ const kv_quant = @import("../kv_quant.zig");
 const expert_stream = @import("../expert_stream_types.zig");
 const fwd = @import("hy4_forward_call.zig").fwd;
 const hy4_index = @import("hy4_forward_call.zig").index;
+const hy4_latent = @import("hy4_forward_call.zig").latent;
 const hy4_row = @import("hy4_forward_call.zig").row;
 const hy4_absorb = @import("hy4_forward_call.zig").absorb;
 const hy4_chain = @import("hy4_forward_call.zig").chain;
@@ -542,6 +544,7 @@ noinline fn warmKernelsBody(self: *Model, kv: kv_quant.KVQuantConfig) !void {
         const joined_ab = try o.concat(&.{ a, b }, 0);
         try api.eval(joined_ab);
     }
+    try warmKvRollbackOps(self, kv);
     // Warm standalone `fwd.norm` for BF16/F32 attention outputs against `attn.post_norm` (used when
     // packed prefill mixes `t > span` unnormed segments with `t <= span` already-normed segments).
     if (api.streamIsGpu(self.s) and self.config.layers > 0) {
@@ -736,7 +739,7 @@ noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
             defer o_lat.deinit();
             const codes = try o_lat.zeros(&.{ 1, @intCast(self.config.kv_lora) }, .uint8);
             const scales = try o_lat.zeros(&.{ 1, @intCast(self.config.kv_lora / kv.group_size) }, .float16);
-            try api.eval(try o_lat.own(try @import("hy4_forward_call.zig").latent.range(self.s, codes, scales, kv.group_size)));
+            try api.eval(try o_lat.own(try hy4_latent.range(self.s, codes, scales, kv.group_size)));
         }
         const GatedKey = struct { h: c_int, nope: c_int, v: c_int, latent: c_int, o_in_dt: api.Dtype, gate_dt: api.Dtype, suh_dt: ?api.Dtype, sink_dt: api.Dtype };
         const RingKey = struct { h: c_int, latent: c_int, rope: c_int, n: c_int, sparse: bool };
@@ -923,6 +926,339 @@ noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
                 const x = try o.own(try api.zeros(&.{ rows, bank.inDim() }, .float32));
                 try api.eval(try hy4_stq.applyWith(&o, x, bank, nax));
             }
+        }
+    }
+}
+
+/// Warms every op used by `hy4_kv` rollback, mark, point-capture, and handover helpers (`keepHandover`,
+/// `keepSparse`, `restoreRing`/`copySpan`, `copySmallSpan`, `rollbackFrom`, `captureFixed`, `setPicks`)
+/// that execute outside a forward so `seal(true)` leaves `late_pipelines == 0` on cold manifests.
+pub noinline fn warmKvRollbackOps(self: *Model, kv: kv_quant.KVQuantConfig) !void {
+    if (!api.isStream(self.s)) return;
+    // 1. `keepHandover` sparse picks clamp (`u32 -> f32 -> min(vec, scalar) -> u32`) and `setPicks`
+    //    fixed-ring writes (`u32` and `bool_`).
+    {
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const width: c_int = 4;
+        const picks_r = try o.zeros(&.{ 2, width }, .uint32);
+        const picks_k = try o.zeros(&.{ 2, width }, .bool_);
+        const last = try o.scalar(0.0, .float32);
+        const r = try o.contiguous(try o.cast(try o.binary(.min, try o.cast(try o.reshape(try o.slice(picks_r, 0, 1, 2), &.{width}), .float32), last), .uint32));
+        const k = try o.contiguous(try o.slice(picks_k, 0, 1, 2));
+        var pf0: ?api.Arr = null;
+        defer fixed_ring.freeOne(&pf0);
+        var pf1: ?api.Arr = null;
+        defer fixed_ring.freeOne(&pf1);
+        try fixed_ring.writeFixed(&pf0, r, &.{width}, self.s);
+        try fixed_ring.writeFixed(&pf1, k, &.{ 1, width }, self.s);
+        try api.evalAll(&.{ pf0.?, pf1.? });
+    }
+    // 2. `keepHandover` 1-row hidden-head collapse (`fwd.head` -> `hidden_fixed`) when head_mix weights are loaded.
+    if (self.head_mix.fn_.ctx != null and self.head_mix.base.ctx != null and self.head_mix.scale.ctx != null and
+        self.config.hc_mult > 0 and self.config.dim > 0)
+    {
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const streams = try o.zeros(&.{ 1, @intCast(self.config.hc_mult), @intCast(self.config.dim) }, .float32);
+        const h = try o.contiguous(try fwd.head(&o, streams, self.head_mix, @intCast(self.config.hc_mult), self.config.hc_eps, self.config.eps));
+        var hf: ?api.Arr = null;
+        defer fixed_ring.freeOne(&hf);
+        try fixed_ring.writeFixed(&hf, h, api.getShape(h), self.s);
+        try api.eval(hf.?);
+    }
+    // 3. `keepSparse` open-group reconstruction (`concat` on `f32`), `copyOwned` (`captureFixed` /
+    //    `captureLayerSmall`), and `fixed_ring.writeFixed` (`rollbackFrom`, `openFrom`, `openBlockFrom`,
+    //    `copySpan` fallback, `fillRestoredArrays`, `writeFixedRowsAt`) across every KV/picks dtype.
+    {
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const a = try o.zeros(&.{ 1, 4 }, .float32);
+        const b = try o.zeros(&.{ 1, 4 }, .float32);
+        try api.eval(try o.concat(&.{ a, b }, 0));
+    }
+    for ([_]api.Dtype{ .float32, .bfloat16, .float16, .uint8, .uint32, .bool_ }) |dt| {
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const src = try o.zeros(&.{ 1, 4 }, dt);
+        const owned = try o.own(try api.copyOwned(src));
+        var dst: ?api.Arr = null;
+        defer fixed_ring.freeOne(&dst);
+        try fixed_ring.writeFixed(&dst, owned, &.{ 1, 4 }, self.s);
+        try api.eval(dst.?);
+    }
+    // 4. `copySpan` fused `sym_i8_gs16` sliding-ring copy (`sushi_hy4_latent_copy_ring`) used by
+    //    `mark`, `markSpan`, `point`, `restoreRing`, `keepRows`, and `rollbackFrom`.
+    if (kv.scheme != .off and kv.bits == 8 and kv.group_size == hy4_latent.group_size and
+        self.config.kv_lora > 0 and self.config.kv_lora % kv.group_size == 0 and self.config.rope_dim > 0)
+    {
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const lat: c_int = @intCast(self.config.kv_lora);
+        const groups: c_int = @intCast(self.config.kv_lora / kv.group_size);
+        const rope: c_int = @intCast(self.config.rope_dim);
+        const src: [3]api.Arr = .{
+            try o.zeros(&.{ 1, lat }, .uint8),
+            try o.zeros(&.{ 1, groups }, .float16),
+            try o.zeros(&.{ 1, rope }, .bfloat16),
+        };
+        const dst: [3]api.Arr = .{
+            try o.zeros(&.{ 1, lat }, .uint8),
+            try o.zeros(&.{ 1, groups }, .float16),
+            try o.zeros(&.{ 1, rope }, .bfloat16),
+        };
+        if (hy4_latent.copyRingApplies(self.s, src[0], src[1], src[2], 1)) {
+            try hy4_latent.copyRing(self.s, src, dst, 1, 0, 0, 1, 1);
+            try api.evalAll(&dst);
+        }
+    }
+}
+
+test "hy4_warm: dry warmKvRollbackOps compiles 0 late PSOs across sealed markSpan, captureFixed, keepRows/keepHandover, and rollbackFrom" {
+    const testing = std.testing;
+    const hy4_config = @import("hy4_config.zig");
+    const hy4_kv = @import("hy4_kv.zig");
+    try api.requireGpu();
+    const eng_was = api.engine.enabled;
+    api.engine.enable();
+    defer @import("../test_support.zig").restoreEngine(eng_was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const wide = api.engine.widePhase();
+    defer wide.end();
+
+    const hc: usize = 2;
+    const dim: usize = 4;
+    const lat: usize = 16;
+    const rope: usize = 4;
+    const g: usize = 4;
+    const group_topk: usize = 2;
+    const width: usize = group_topk * g; // 8
+    const win: usize = 32;
+    const idx_d: usize = 4;
+
+    var cfg: hy4_config.Config = .{};
+    cfg.layers = 2; // layer 0 = sparse, layer 1 = sliding
+    cfg.kinds[0] = .sparse;
+    cfg.kinds[1] = .sliding;
+    cfg.dim = dim;
+    cfg.hc_mult = hc;
+    cfg.hc_eps = 1e-6;
+    cfg.eps = 1e-6;
+    cfg.kv_lora = lat;
+    cfg.rope_dim = rope;
+    cfg.window = win;
+    cfg.indexer = .{ .heads = 1, .head_dim = idx_d, .group = g, .group_topk = group_topk };
+
+    var eye_idx: [idx_d * idx_d]f32 = @splat(0);
+    for (0..idx_d) |i| eye_idx[i * idx_d + i] = 1.0;
+    const ones_idx: [idx_d]f32 = @splat(1.0);
+    const zeros_ape: [g * idx_d]f32 = @splat(0.0);
+    const w_kv = try api.newData(&eye_idx, &.{ idx_d, idx_d }, .float32);
+    defer api.free(w_kv);
+    const w_kg = try api.newData(&eye_idx, &.{ idx_d, idx_d }, .float32);
+    defer api.free(w_kg);
+    const w_ape = try api.newData(&zeros_ape, &.{ g, idx_d }, .float32);
+    defer api.free(w_ape);
+    const w_kn = try api.newData(&ones_idx, &.{idx_d}, .float32);
+    defer api.free(w_kn);
+
+    const zeros_fn: [hc * hc * dim]f32 = @splat(0.0);
+    const zeros_base: [hc]f32 = @splat(0.0);
+    const ones_scale: [hc]f32 = @splat(1.0);
+    const mix_fn = try api.newData(&zeros_fn, &.{ hc, hc * dim }, .float32);
+    defer api.free(mix_fn);
+    const mix_base = try api.newData(&zeros_base, &.{hc}, .float32);
+    defer api.free(mix_base);
+    const mix_scale = try api.newData(&ones_scale, &.{hc}, .float32);
+    defer api.free(mix_scale);
+
+    const m = try testing.allocator.create(Model);
+    defer testing.allocator.destroy(m);
+    m.* = .{
+        .gpa = testing.allocator,
+        .config = cfg,
+        .s = es,
+        .embed = api.none,
+        .lm_head = api.none,
+        .final_norm = api.none,
+        .head_mix = .{ .fn_ = mix_fn, .base = mix_base, .scale = mix_scale },
+        .keep_hidden = true,
+    };
+    m.layers[0].indexer = .{
+        .query = api.none,
+        .head_weight = api.none,
+        .token_key = api.none,
+        .token_key_norm = api.none,
+        .key_value = w_kv,
+        .key_gate = w_kg,
+        .ape = w_ape,
+        .key_norm = w_kn,
+    };
+    m.layers[1].indexer = null;
+
+    const ig: fwd.IndexerGeometry = .{ .heads = 1, .dim = idx_d, .rope = 2, .ratio = g, .group_topk = group_topk, .theta = 10000.0, .eps = 1e-6 };
+
+    for ([_]kv_quant.KVQuantConfig{ kv_quant.KVQuantConfig.symI8(), kv_quant.KVQuantConfig.dense }) |kv| {
+        // 1. Cold-manifest dry warmup pass (`DryMakesGuard` + `DryStage`), matching `warmAll`.
+        {
+            const dry_guard = plan_api.DryMakesGuard.begin();
+            defer dry_guard.end();
+            var stage = plan_api.DryStage.init(testing.allocator);
+            defer stage.deinit();
+            try runDryStage(m, &stage, KernelsCtx{ .m = m, .kv = kv }, struct {
+                fn run(c: KernelsCtx) !void {
+                    try warmKvRollbackOps(c.m, c.kv);
+                }
+            }.run);
+        }
+
+        const p0: usize = 5; // open0 = 1 (`5 % 4`)
+        const verify_t: usize = 4; // closes group [4..8) and leaves open [8..9)
+        const keep: usize = 2; // pk = 7 -> first = 0 < open0 = 1 -> exercises keepSparse prefix+suffix concat
+        const pk: usize = p0 + keep;
+
+        var req = try Request.init(testing.allocator, 0);
+        defer req.deinit();
+        req.kv = kv;
+        const env = m.kvEnv();
+        const rm = req.kvMut();
+        try hy4_kv.reserveStoresAndBlocks(env, rm, p0 + verify_t + 8);
+
+        // 2. Seed pre-verify state unsealed (forward-path ops only; no rollback/handover/capture ops).
+        {
+            var o: Ops = .{ .s = es };
+            defer o.deinit();
+            const c0 = try o.zeros(&.{ @intCast(p0), lat }, .bfloat16);
+            const k0 = try o.zeros(&.{ @intCast(p0), rope }, .bfloat16);
+            try hy4_kv.appendLatent(req.kv, &o, &req.state[0], c0, k0);
+            const pk_arr = try o.zeros(&.{ @intCast(p0), idx_d }, .float32);
+            try hy4_kv.poolClosed(&o, &req.state[0], pk_arr, m.layers[0].indexer.?, ig, null, env.journal_rows_cap);
+            if (kv.scheme != .off) {
+                try hy4_kv.writeRingLatent(es, win, kv, &req.state[1], c0, k0, 0, @intCast(p0));
+            } else {
+                var fr0: hy4_kv.SlidingRing = .{ .c = c0, .k_pe = k0 };
+                try hy4_kv.writeRing(es, win, &req.state[1], &fr0, 0, @intCast(p0));
+            }
+            const pre_ids: [p0]u32 = @splat(1);
+            try hy4_kv.appendHistory(env, rm, &pre_ids);
+            req.pos = p0;
+            const h0 = try o.zeros(&.{ 1, dim }, .float32);
+            try fixed_ring.writeFixed(&req.hidden_fixed, h0, &.{ 1, dim }, es);
+            try hy4_kv.shareInto(&req.last_hidden, req.hidden_fixed);
+            try api.engine.sync();
+        }
+
+        // 3. Under seal: `markSpan` (`copySpan`/`copyRing`) + `captureFixed` (`copyOwned`) must compile 0 PSOs.
+        const sealed_was = api.engine.sealed();
+        defer api.engine.seal(sealed_was);
+        var mk: hy4_kv.Mark = undefined;
+        {
+            api.engine.seal(true);
+            const pipes0 = api.engine.pipelinesMade().count;
+            const late0 = api.engine.latePipelines();
+            mk = try hy4_kv.markSpan(env, rm, verify_t);
+            var snap: [2][hy4_kv.point_arrays]?api.Arr = @splat(@splat(null));
+            defer hy4_kv.freeArrays(&snap);
+            try hy4_kv.captureFixed(env, rm.asConst(), &snap);
+            try api.engine.sync();
+            try testing.expectEqual(pipes0, api.engine.pipelinesMade().count);
+            try testing.expectEqual(late0, api.engine.latePipelines());
+            api.engine.seal(false);
+        }
+        defer hy4_kv.dropMark(rm, &mk);
+
+        // 4. Populate verify state + journal buffers unsealed WITHOUT calling `keepHidden` or `setPicks`.
+        {
+            var o: Ops = .{ .s = es };
+            defer o.deinit();
+            const cv = try o.zeros(&.{ @intCast(verify_t), lat }, .bfloat16);
+            const kv_r = try o.zeros(&.{ @intCast(verify_t), rope }, .bfloat16);
+            try hy4_kv.appendLatent(req.kv, &o, &req.state[0], cv, kv_r);
+            const vk_arr = try o.zeros(&.{ @intCast(verify_t), idx_d }, .float32);
+            try hy4_kv.poolClosed(&o, &req.state[0], vk_arr, m.layers[0].indexer.?, ig, &req.key_journal[0], env.journal_rows_cap);
+            if (kv.scheme != .off) {
+                try hy4_kv.writeRingLatent(es, win, kv, &req.state[1], cv, kv_r, @intCast(p0), @intCast(verify_t));
+            } else {
+                var frv: hy4_kv.SlidingRing = .{ .c = cv, .k_pe = kv_r };
+                try hy4_kv.writeRing(es, win, &req.state[1], &frv, @intCast(p0), @intCast(verify_t));
+            }
+            const jcap = @max(env.journal_rows_cap, fwd.verify_rows_max);
+            // Populate `picks_rows[0]` with ids exceeding `pk - 1` so `keepHandover` exercises `u32 -> f32 -> min -> u32`.
+            var p_ids: [verify_t * width]u32 = undefined;
+            var p_keep: [verify_t * width]bool = undefined;
+            for (0..verify_t) |ri| for (0..width) |wi| {
+                p_ids[ri * width + wi] = @intCast(pk + wi);
+                p_keep[ri * width + wi] = ((ri + wi) % 2 == 0);
+            };
+            const r_arr = try o.own(try api.newData(&p_ids, &.{ @intCast(verify_t), width }, .uint32));
+            const k_arr = try o.own(try api.newData(&p_keep, &.{ @intCast(verify_t), width }, .bool_));
+            try fixed_ring.writeFixed(&req.picks_rows[0][0], r_arr, &.{ jcap, width }, es);
+            try fixed_ring.writeFixed(&req.picks_rows[0][1], k_arr, &.{ jcap, width }, es);
+            req.picks_cut[0] = 0;
+            req.picks_held[0] = @intCast(verify_t);
+
+            var hs_data: [verify_t * hc * dim]f32 = undefined;
+            for (0..verify_t) |r| for (0..hc * dim) |ci| {
+                hs_data[r * hc * dim + ci] = @floatFromInt(r + 1);
+            };
+            const hs_arr = try o.own(try api.newData(&hs_data, &.{ @intCast(verify_t), hc, dim }, .float32));
+            try fixed_ring.writeFixed(&req.rows_streams, hs_arr, &.{ jcap, hc, dim }, es);
+            req.journal_pos = p0;
+            req.journal_rows = verify_t;
+
+            const ver_ids: [verify_t]u32 = @splat(2);
+            try hy4_kv.appendHistory(env, rm, &ver_ids);
+            req.pos = p0 + verify_t;
+            try api.engine.sync();
+        }
+
+        try testing.expect(hy4_kv.keepRowsApplies(env, rm.asConst(), &mk, keep));
+
+        // 5. Under seal: `keepRows` (`keepSparse` + `restoreRing` + `keepHandover`) and `rollbackFrom`
+        //    (span + full ring) must compile 0 late PSOs.
+        {
+            api.engine.seal(true);
+            const pipes1 = api.engine.pipelinesMade().count;
+            const late1 = api.engine.latePipelines();
+
+            try hy4_kv.keepRows(env, rm, &mk, keep);
+            const lp = req.last_picks[0] orelse return error.TestUnexpectedResult;
+            try api.evalAll(&.{ lp.rows, lp.keep, req.last_hidden.? });
+            const got_r = try api.hostResult(u32, lp.rows, null);
+            const got_k = try api.hostResult(bool, lp.keep, null);
+            const got_h = try api.hostResult(f32, req.last_hidden.?, null);
+            try testing.expectEqual(width, got_r.len);
+            try testing.expectEqual(width, got_k.len);
+            try testing.expectEqual(dim, got_h.len);
+            for (0..width) |wi| {
+                try testing.expectEqual(@as(u32, @intCast(pk - 1)), got_r[wi]);
+                try testing.expectEqual(((keep - 1 + wi) % 2 == 0), got_k[wi]);
+            }
+            for (got_h) |v| try testing.expect(std.math.isFinite(v));
+
+            const arrays = hy4_kv.heldBlocks(cfg.layers, &req.mark_fixed, &mk.held);
+            var mutated = false;
+            try hy4_kv.rollbackFrom(env, rm, .{
+                .pos = mk.pos,
+                .arrays = arrays[0..cfg.layers],
+                .hidden = if (mk.hidden) req.mark_hidden else null,
+                .open_rows = mk.open[0..cfg.layers],
+                .ring_span = true,
+            }, req.pos, &mutated);
+            try hy4_kv.rollbackFrom(env, rm, .{
+                .pos = mk.pos,
+                .arrays = arrays[0..cfg.layers],
+                .hidden = if (mk.hidden) req.mark_hidden else null,
+                .open_rows = mk.open[0..cfg.layers],
+                .ring_span = false,
+            }, req.pos, &mutated);
+            try api.engine.sync();
+
+            try testing.expectEqual(pipes1, api.engine.pipelinesMade().count);
+            try testing.expectEqual(late1, api.engine.latePipelines());
+            api.engine.seal(false);
         }
     }
 }

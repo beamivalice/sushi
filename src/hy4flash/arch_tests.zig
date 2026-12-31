@@ -33,6 +33,7 @@ pub const tests = .{
     @import("hy4_media.zig"),
     @import("hy4_vision_test.zig"),
     @import("hy4_drafter.zig"),
+    @import("hy4_warm.zig"),
     @import("hy4_layer_major.zig"),
     @import("hy4_kld_capture.zig"),
 };
