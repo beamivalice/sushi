@@ -3887,7 +3887,7 @@ test "settings api: an effort save names a family and its rows, and a value its 
     try expectRejected("{\"effort\":[]}", 400, "invalid_request_error");
     switch (parseRequest(a, "{\"effort\":{\"qwen4_exp\":{\"high\":{\"sends\":\"high\"}}}}")) {
         .ok => return error.TestExpectedRejection,
-        .rejected => |r| try testing.expectEqualStrings("effort qwen4_exp.high.sends: Qwen takes low, medium or xhigh", r.message),
+        .rejected => |r| try testing.expectEqualStrings("effort qwen4_exp.high.sends: Qwen3.8FN takes low, medium or xhigh", r.message),
     }
 }
 

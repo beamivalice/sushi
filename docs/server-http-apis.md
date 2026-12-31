@@ -115,7 +115,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](serv
 
   | Family (`effort:<family>`) | Offered words (built-in) | Default | Template `sends` | Caps / folds / notes |
   |---|---|---|---|---|
-  | `qwen4_exp` (Qwen) | `off`, `low`, `medium`, `xhigh` | `medium` | `low\|medium\|xhigh` | Caps: `low` 2048, `medium` 8192; folds: `high`/`max` → `xhigh`. Under an `off` default (`--think off` or file), silent requests and bare `enable_thinking: true` stay off unless an effort word or budget is passed (`holdOffDefault`). |
+  | `qwen4_exp` (Qwen3.8FN) | `off`, `low`, `medium`, `xhigh` | `medium` | `low\|medium\|xhigh` | Caps: `low` 2048, `medium` 8192; folds: `high`/`max` → `xhigh`. Under an `off` default (`--think off` or file), silent requests and bare `enable_thinking: true` stay off unless an effort word or budget is passed (`holdOffDefault`). |
   | `qwen4_moe` (Qwen4) | `off`, `low`, `high`, `xhigh` | `high` | `low\|high\|xhigh` | Uncapped; folds: `medium` → `high`, `max` → `xhigh`. |
   | `deepseek_v41` (DeepSeek) | `off`, `low`, `medium`, `high`, `xhigh`, `max` | `high` | Scale `1..100` (`50,62,75,87,100`) | Uncapped; 50/75/100 map to encoder words (`chat.scaleEffortFor`). |
   | `mistral5` (Mistral 5) | `low`, `high`, `max` | `high` | `low\|high\|max` | Uncapped; `off` cannot be offered (400); no built-in folds (`medium`/`xhigh` refused unless configured with `offered: true` + valid `sends`). |

@@ -23,17 +23,19 @@ const WORDS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
 // The engine's built-in tables (`effort.builtin`): [offered, sends, cap, fold_to] per word.
 const BUILTIN = {
   qwen4_exp: { def: 'medium', rows: { off: [true, null, null], low: [true, 'low', 2048], medium: [true, 'medium', 8192], high: [false, 'xhigh', null, 'xhigh'], xhigh: [true, 'xhigh', null], max: [false, 'xhigh', null, 'xhigh'] } },
+  qwen4_moe: { def: 'high', rows: { off: [true, null, null], low: [true, 'low', null], medium: [false, 'high', null, 'high'], high: [true, 'high', null], xhigh: [true, 'xhigh', null], max: [false, 'xhigh', null, 'xhigh'] } },
   deepseek_v41: { def: 'high', rows: { off: [true, null, null], low: [true, 50, null], medium: [true, 62, null], high: [true, 75, null], xhigh: [true, 87, null], max: [true, 100, null] } },
   mistral5: { def: 'high', rows: { off: [false, null, null], low: [true, 'low', null], medium: [false, null, null], high: [true, 'high', null], xhigh: [false, null, null], max: [true, 'max', null] } },
   hy_v4_flash: { def: 'high', rows: { off: [true, null, null], low: [true, 'high', 2048], medium: [true, 'high', 16384], high: [true, 'high', null], xhigh: [true, 'high', null], max: [true, 'high', null] } },
 };
 const SENDS = {
   qwen4_exp: { kind: 'word', choices: ['low', 'medium', 'xhigh'] },
+  qwen4_moe: { kind: 'word', choices: ['low', 'high', 'xhigh'] },
   deepseek_v41: { kind: 'scale', min: 1, max: 100, presets: { low: 50, high: 75, max: 100 } },
   mistral5: { kind: 'word', choices: ['low', 'high', 'max'] },
   hy_v4_flash: { kind: 'word', choices: ['high'] },
 };
-const ARCH = { 'Qwen-A': 'qwen4_exp', 'Deep-C': 'deepseek_v41', 'Mistral-B': 'mistral5', 'Hy4-E': 'hy_v4_flash', 'Plain-D': 'plain_chat' };
+const ARCH = { 'Qwen-A': 'qwen4_exp', 'Qwen4-F': 'qwen4_moe', 'Deep-C': 'deepseek_v41', 'Mistral-B': 'mistral5', 'Hy4-E': 'hy_v4_flash', 'Plain-D': 'plain_chat' };
 
 function makeServer(opts = {}) {
   const calls = [];
@@ -66,7 +68,7 @@ function makeServer(opts = {}) {
       default_reasoning_effort: m.def,
     };
   };
-  const models = ['Deep-C', 'Hy4-E', 'Mistral-B', 'Plain-D', 'Qwen-A'];
+  const models = ['Deep-C', 'Hy4-E', 'Mistral-B', 'Plain-D', 'Qwen-A', 'Qwen4-F'];
   const modelsBody = () => ({ data: models.map((id, i) => ({ id, object: 'model', loaded: id === 'Qwen-A', state: id === 'Qwen-A' ? 'ready' : 'unloaded', bytes_resident: id === 'Qwen-A' ? 40 * GiB : 0, bytes_on_disk: (40 + i) * GiB, context_length: 262144, input_modalities: ['text'], capabilities: ['chat'], meta: { architecture: ARCH[id] }, ...modelRow(id) })) });
   const keyState = () => ({ file: null, flag: null, source: 'default', locked: false });
   const settingsBody = () => ({
@@ -149,7 +151,7 @@ async function main() {
     await scenario('the card sits under Inference with a tab per family, built-in values as placeholders and a Now badge', { server: { file: QWEN_FILE } }, async ({ page }) => {
       assert.equal(await page.isVisible('#secInference'), true);
       assert.equal(await page.evaluate(() => document.getElementById('secInference').nextElementSibling.id), 'effortCard');
-      assert.deepEqual(await page.$$eval('#effortTabs button', (b) => b.map((x) => x.textContent)), ['Qwen', 'DeepSeek', 'Mistral 5', 'Hy4.1 Flash']);
+      assert.deepEqual(await page.$$eval('#effortTabs button', (b) => b.map((x) => x.textContent)), ['Qwen3.8FN', 'Qwen4', 'DeepSeek', 'Mistral 5', 'Hy4.1 Flash']);
       assert.equal(await page.getAttribute(tab('qwen4_exp'), 'aria-selected'), 'true');
       assert.deepEqual(await page.$$eval('#effortRows tr', (r) => r.map((x) => x.dataset.word)), ['off', 'low', 'medium', 'high', 'xhigh', 'max']);
       assert.match(await page.innerText('#effortBadges'), /Saved/);
@@ -167,7 +169,7 @@ async function main() {
       assert.equal(await page.isChecked(`${tr('max')} input[type=checkbox]`), true, 'a built-in fold is accepted');
       assert.equal(await page.$eval(`${tr('max')} select`, (s) => s.options[s.selectedIndex].textContent), 'same as xhigh');
       assert.equal(await page.getAttribute(`${tr('max')} input[id$="-cap"]`, 'placeholder'), 'same as xhigh');
-      assert.match(await page.getAttribute(`${tr('max')} select`, 'data-tip'), /^Qwen has no max level, so max uses xhigh\./);
+      assert.match(await page.getAttribute(`${tr('max')} select`, 'data-tip'), /^Qwen3\.8FN has no max level, so max uses xhigh\./);
       assert.equal(await page.isChecked(`${tr('medium')} input[type=radio]`), true, 'medium is the default');
       for (const col of ['Offered', 'Sends', 'Cap', 'Default']) assert.ok(await page.$(`#effortTbl th span[data-tip]:text-is("${col}")`), `${col} explains itself`);
       const heads = await page.$$eval('#effortTbl th span[data-tip]', (ns) => Object.fromEntries(ns.map((n) => [n.textContent, n.dataset.term ?? ''])));
@@ -176,7 +178,7 @@ async function main() {
       assert.match(heads.Cap, /thinking budget.*reasoning_budget_tokens/);
       assert.match(heads.Default, /default_reasoning_effort/);
       assert.equal(await page.isVisible('#effortReset'), true);
-      assert.equal(await page.innerText('#effortReset'), 'Reset Qwen to defaults');
+      assert.equal(await page.innerText('#effortReset'), 'Reset Qwen3.8FN to defaults');
     });
 
     await scenario('the preview shows the template text and the cap of the selected row, per family', { server: { file: QWEN_FILE } }, async ({ page }) => {
@@ -187,9 +189,16 @@ async function main() {
       assert.match(await preview(page), /^high sends "medium"; cap 64, then the thought is closed\./);
       assert.match(await preview(page), /the template adds no instruction line/);
       await page.click(`${tr('max')} th`);
-      assert.match(await preview(page), /^Qwen has no max level, so max uses xhigh; the reply carries an effort_notice\. xhigh sends "xhigh"/);
+      assert.match(await preview(page), /^Qwen3\.8FN has no max level, so max uses xhigh; the reply carries an effort_notice\. xhigh sends "xhigh"/);
       await page.click(`${tr('off')} th`);
       assert.match(await preview(page), /thinking is off/);
+      await page.click(tab('qwen4_moe'));
+      await page.click(`${tr('medium')} th`);
+      assert.match(await preview(page), /^Qwen4 has no medium level, so medium uses high; the reply carries an effort_notice\. high sends "high"; no cap\./);
+      assert.match(await preview(page), /Reasoning effort is set to high\.$/m);
+      await page.click(`${tr('low')} th`);
+      assert.match(await preview(page), /^low sends "low"; no cap\./);
+      assert.match(await preview(page), /Reasoning effort is set to low\.$/m);
       await page.click(tab('deepseek_v41'));
       await page.click(`${tr('medium')} th`);
       assert.match(await preview(page), /^medium sends 40; no cap\./);
@@ -279,7 +288,7 @@ async function main() {
     await scenario('Reset asks first, then posts the family as null', { server: { file: QWEN_FILE } }, async ({ page, server }) => {
       await page.click('#effortReset');
       await page.waitForSelector('#confirmDialog[open]');
-      assert.match(await page.innerText('#cdTitle'), /Reset Qwen to defaults\?/);
+      assert.match(await page.innerText('#cdTitle'), /Reset Qwen3\.8FN to defaults\?/);
       await page.click('#cdOk');
       await settle(page);
       assert.deepEqual(server.posts(), [{ effort: { qwen4_exp: null } }]);
@@ -288,25 +297,25 @@ async function main() {
     });
 
     await scenario('a refusal from the server lands on the row it names', {}, async ({ page, server }) => {
-      server.state.postError = 'effort qwen4_exp.high.sends: Qwen takes low, medium or xhigh';
+      server.state.postError = 'effort qwen4_exp.high.sends: Qwen3.8FN takes low, medium or xhigh';
       await page.selectOption(`${tr('high')} select`, 'medium');
       await page.click('#effortSave');
       await settle(page);
-      assert.match(await page.innerText(`${tr('high')} [data-bad]`), /Qwen takes low, medium or xhigh/);
+      assert.match(await page.innerText(`${tr('high')} [data-bad]`), /Qwen3\.8FN takes low, medium or xhigh/);
       assert.equal(await page.isVisible('#effortErr'), false);
     });
 
     await scenario('the controls work from the keyboard', {}, async ({ page }) => {
       await page.focus(tab('qwen4_exp'));
       await page.keyboard.press('ArrowRight');
-      assert.equal(await page.getAttribute(tab('deepseek_v41'), 'aria-selected'), 'true');
-      assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'deepseek_v41');
+      assert.equal(await page.getAttribute(tab('qwen4_moe'), 'aria-selected'), 'true');
+      assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'qwen4_moe');
       await page.keyboard.press('End');
       assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'hy_v4_flash');
       await page.keyboard.press('ArrowRight');
       assert.equal(await page.evaluate(() => document.activeElement.dataset.fam), 'qwen4_exp', 'the arrows wrap');
       await page.focus(`${tr('max')} input[type=checkbox]`);
-      assert.match(await preview(page), /^Qwen has no max level/, 'focus selects the row');
+      assert.match(await preview(page), /^Qwen3\.8FN has no max level/, 'focus selects the row');
       await page.keyboard.press('Space');
       assert.equal(await page.isChecked(`${tr('max')} input[type=checkbox]`), false);
       assert.equal(await page.evaluate(() => document.activeElement.id), 'eff-max-on', 'focus survives the re-render');
@@ -335,8 +344,17 @@ async function main() {
       const thinkLine = '#modelsDetail .sect .think-line';
       await page.waitForSelector(`${thinkLine}:not([hidden])`);
       assert.equal(await page.innerText(`${thinkLine}:not([hidden])`), 'Thinking: medium by default · low 2048 / medium 8192 tokens · Edit');
+      assert.match(await page.getAttribute(`${thinkLine} a`, 'data-tip'), /Edit the Qwen3\.8FN thinking-effort table/);
       assert.doesNotMatch(await page.getAttribute(`${thinkLine} a`, 'data-tip'), /built-in|fold/i);
       assert.match(await page.getAttribute(`${thinkLine} span[data-tip]`, 'data-term'), /default_reasoning_effort.*reasoning_effort_budgets/, 'the Thinking line names its fields');
+      await page.goto(`${ORIGIN}/models#Qwen4-F`);
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Qwen4-F');
+      await page.waitForSelector(`${thinkLine}:not([hidden]) a`);
+      assert.equal(await page.innerText(`${thinkLine}:not([hidden])`), 'Thinking: high by default · no token caps · Edit');
+      assert.match(await page.getAttribute(`${thinkLine}:not([hidden]) a`, 'data-tip'), /Edit the Qwen4 thinking-effort table/);
+      await page.click(`${thinkLine}:not([hidden]) a`);
+      await page.waitForSelector('#settingsPanel:not([hidden]) #effortRows tr');
+      assert.equal(await page.getAttribute(tab('qwen4_moe'), 'aria-selected'), 'true');
       await page.goto(`${ORIGIN}/models#Plain-D`);
       await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Plain-D');
       assert.equal(await page.isVisible(thinkLine), false, 'a model without an effort table has no line');
