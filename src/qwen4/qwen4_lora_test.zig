@@ -593,6 +593,8 @@ test "qwen4_lora: numerical parity against CPU reference across f32/bf16/f16, ra
     try mlx.requireGpu();
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
+    const unseal = mlx.engine.unsealed();
+    defer unseal.end();
 
     const a = testing.allocator;
     const s = mlx.engine.stream();
