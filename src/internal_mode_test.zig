@@ -1427,7 +1427,7 @@ test "race: once drain reports drained no request is inside, and none gets in un
                 sleepMs(1);
             }
         }
-        try t.expect(admitted_one);
+        if (!admitted_one) return error.LoadWorkerAdmissionTimeout;
 
         var body_buf: [48]u8 = undefined;
         const body = try std.fmt.bufPrint(&body_buf, "{{\"n\":{d},\"wait_ms\":1000}}", .{n});
