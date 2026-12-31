@@ -1974,7 +1974,7 @@ pub const gdp = struct {
         // One group owns a complete head for the gate's 32-lane float2 reduction.
         .{
             .name = "sushi_m5_gdp_step1",
-            .inputs = &.{ input("packed_in", .bfloat16), input("filter", .bfloat16), input("hist", .float32), input("alog", .float32), input("bias", .float32), input("weight", .bfloat16) },
+            .inputs = &.{ input("packed_in", .bfloat16), input("filter", .bfloat16), input("alog", .float32), input("bias", .float32), input("weight", .bfloat16) },
             .outputs = &.{ output("state", .float32), output("out", .bfloat16), output("next_hist", .float32) },
             .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int } },
             .source =
