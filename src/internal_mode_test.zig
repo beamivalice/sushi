@@ -1410,19 +1410,39 @@ test "race: once drain reports drained no request is inside, and none gets in un
         load.stop.store(true, .release);
         for (threads) |th| th.join();
     }
+    var before: u64 = 0;
     var n: u64 = 1;
     while (n <= 50) : (n += 1) {
+        // Wait for at least one worker to enter while the box is at rest so drain genuinely
+        // contends with active load threads instead of finishing before thread startup under load.
+        var admitted_one = false;
+        for (0..5000) |attempt| {
+            if (load.admitted.load(.acquire) > before) {
+                admitted_one = true;
+                break;
+            }
+            if (attempt < 64) {
+                std.Thread.yield() catch {};
+            } else {
+                sleepMs(1);
+            }
+        }
+        if (!admitted_one) return error.LoadWorkerAdmissionTimeout;
+
         var body_buf: [48]u8 = undefined;
         const body = try std.fmt.bufPrint(&body_buf, "{{\"n\":{d},\"wait_ms\":1000}}", .{n});
         const res = r.post("drain", body);
         try t.expectEqual(@as(u16, 200), res.status);
         try expectField(res.body, "drained", "true");
         try t.expectEqual(@as(u32, 0), load.inside.load(.acquire));
+        const settled = load.admitted.load(.acquire);
         try t.expectEqual(@as(u16, 200), r.post("form", try std.fmt.bufPrint(&body_buf, "{{\"n\":{d},\"size\":2}}", .{n})).status);
         try t.expectEqual(@as(u32, 0), load.inside.load(.acquire));
+        try t.expectEqual(settled, load.admitted.load(.acquire));
+        before = settled;
         try t.expectEqual(@as(u16, 200), r.post("abort", try std.fmt.bufPrint(&body_buf, "{{\"n\":{d}}}", .{n})).status);
     }
-    try t.expect(load.admitted.load(.acquire) > 0);
+    try t.expect(load.admitted.load(.acquire) >= 50);
 }
 
 test "race: a formation that reports while an abort cancels it ends aborted exactly once" {
