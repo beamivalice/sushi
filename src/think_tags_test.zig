@@ -263,6 +263,61 @@ test "ContentStream: a token's trailing whitespace waits, and a trimmed tail nev
     try testing.expectEqualStrings(" \n", try content.finish(testing.allocator, false));
 }
 
+test "ContentStream: mark-on keeps tail tabs and carriage returns for finish" {
+    const allocator = testing.allocator;
+    var content = ContentStream{ .reading = .text, .mark = .{ .on = true } };
+    defer content.deinit(allocator);
+    try testing.expectEqualStrings("end", (try content.deliver(allocator, "end \t\r")).send);
+    try testing.expectEqualStrings("", try content.finish(allocator, true));
+    try testing.expectEqualStrings("", try content.finish(allocator, false));
+    try testing.expectEqualStrings("more", (try content.deliver(allocator, "more \t")).send);
+    try testing.expectEqualStrings(" \t", try content.finish(allocator, false));
+}
+
+test "ContentStream: finishPart flushes unsent markup holds, keeps part-tail tabs, and clears held on cut" {
+    const allocator = testing.allocator;
+    // Plain partial tail in unsent + pending tab in held: finishPart flushes unsent once and keeps tab for the next part join.
+    {
+        var content = ContentStream{ .reading = .text, .mark = .{ .on = true } };
+        defer content.deinit(allocator);
+        try testing.expect((try content.deliver(allocator, "A<function")) == .hold);
+        try testing.expect((try content.deliver(allocator, "\t")) == .hold);
+        try testing.expectEqualStrings("A<function", try content.finishPart(allocator));
+        try testing.expectEqualStrings("", try content.finishPart(allocator));
+        content.endPart();
+        // Empty/space-only intermediate parts must not drop the held tab or double-insert content_join.
+        try testing.expect((try content.deliver(allocator, " ")) == .drop);
+        content.endPart();
+        try testing.expect((try content.deliver(allocator, "\r")) == .hold);
+        content.endPart();
+        try testing.expectEqualStrings("\t\n\r\nB", (try content.deliver(allocator, "B")).send);
+        try testing.expectEqualStrings("", try content.finish(allocator, false));
+        try testing.expectEqualStrings("", try content.finish(allocator, false));
+    }
+    // Partial tool opener cut by finishPart sets mark.cut and clears held so subsequent deliver/finish emit nothing.
+    {
+        var content = ContentStream{ .reading = .text, .mark = .{ .on = true } };
+        defer content.deinit(allocator);
+        try testing.expect((try content.deliver(allocator, "A\t<tool_call")) == .hold);
+        try testing.expect((try content.deliver(allocator, "\t")) == .hold);
+        try testing.expectEqualStrings("A", try content.finishPart(allocator));
+        try testing.expect(content.mark.cut);
+        try testing.expectEqual(@as(usize, 0), content.held.items.len);
+        content.endPart();
+        try testing.expect((try content.deliver(allocator, "B")) == .hold);
+        try testing.expectEqualStrings("", try content.finish(allocator, false));
+    }
+    // Tool-enabled (!mark.on) stream behavior is unchanged: tabs ship immediately and endPart clears held spaces.
+    {
+        var content = ContentStream{ .reading = .text };
+        defer content.deinit(allocator);
+        try testing.expectEqualStrings("A\t", (try content.deliver(allocator, "A\t ")).send);
+        content.endPart();
+        try testing.expectEqualStrings("\nB\r", (try content.deliver(allocator, "B\r")).send);
+        try testing.expectEqualStrings("", try content.finish(allocator, false));
+    }
+}
+
 test "ThoughtJoin: a later thought's first delta follows one blank line" {
     var join = ThoughtJoin{};
     try testing.expectEqualStrings("", join.lead("t"));

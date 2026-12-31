@@ -68,7 +68,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](serv
 
 ## Streaming
 
-- **Stream == non-stream bytes**: streams withhold only leading content whitespace (`ContentStream`), trailing whitespace until more text arrives, and partial stop-sequence/UTF-8 tails (`stop_sequences.Gate`).
+- **Stream == non-stream bytes**: streams withhold only leading content whitespace (`ContentStream`), trailing whitespace until more text arrives, and partial stop-sequence/UTF-8 tails (`stop_sequences.Gate`); no-tool content tails also hold tabs and carriage returns until part join or stream end, trimmed at closed thoughts and cut tool markup like the non-stream reply.
 - **`reasoning_tokens`**: `completion_tokens_details.reasoning_tokens` / `output_tokens_details.reasoning_tokens` counts generated tokens backing delivered thought bodies (`think_tags.reasoningTokenCount`), never re-encoding via `tok.encode` (Chat streams include it under `stream_options.include_usage`).
 - **Stop sequences (`stop_sequences.earliest` / `Gate`)**: cuts at the earliest match (shortest on tie) ahead of reasoning/tool paths, owning UTF-8 carry. Non-stream uses `EarlyStop` to cancel within one token, quiesces the slot (`Scheduler.quiesce`), and counts only delivered tokens (`finalizeStopped`).
 - **Declined cut calls & terminators**: generation ending mid-tool-call emits `finish_details`/`stop_details: {"type":"tool_call_cut","name":"<tool>"}` ([server-tool-calling](server-tool-calling.md#the-pipeline)). Cancelled slots report `cancelled` (Chat/Completions), `end_turn` (Anthropic), or `completed` (Responses).

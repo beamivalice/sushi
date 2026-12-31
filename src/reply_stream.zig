@@ -630,7 +630,7 @@ pub const ReplyStream = struct {
             while (try self.content.ready(allocator, self.channel_armed, reply_over)) |r| switch (r) {
                 .opens => |opener| {
                     try self.content.flushPartial(allocator);
-                    const part_tail = try self.content.finish(allocator, true);
+                    const part_tail = try self.content.finishPart(allocator);
                     try self.emitContentRaw(allocator, part_tail);
                     self.content.endPart();
                     self.channel_armed = false;
@@ -719,7 +719,7 @@ pub const ReplyStream = struct {
             defer close_tail.deinit(allocator);
             try self.emitContentDeliver(allocator, close_tail.pre_content);
             if (close_tail.had_closed_thought) {
-                try self.emitContentRaw(allocator, try self.content.finish(allocator, true));
+                try self.emitContentRaw(allocator, try self.content.finishPart(allocator));
                 if (!self.budget_exhausted and close_tail.closed_reasoning.len > 0) {
                     try self.emitReasoning(allocator, close_tail.closed_reasoning);
                 }
@@ -727,12 +727,13 @@ pub const ReplyStream = struct {
                 self.content.endPart();
                 if (close_tail.post_content.len > 0) {
                     try self.emitContentDeliver(allocator, close_tail.post_content);
+                    try self.emitContentRaw(allocator, try self.content.finishPart(allocator));
                     self.content.endPart();
                 }
             }
             try self.emitContentDeliver(allocator, close_tail.content);
             if (close_tail.open_thought.len > 0) {
-                try self.emitContentRaw(allocator, try self.content.finish(allocator, true));
+                try self.emitContentRaw(allocator, try self.content.finishPart(allocator));
                 self.content.endPart();
                 const nt = try allocator.dupe(u8, close_tail.open_thought);
                 defer allocator.free(nt);

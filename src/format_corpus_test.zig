@@ -3849,74 +3849,74 @@ test "format corpus: tool traffic renders through every served template, never t
     };
     {
         const allocator = fast_gpa.allocator();
-    const tools =
-        \\[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
-        \\ {"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{}}}}]
-    ;
-    const Case = struct { name: []const u8, tpl: ?[]const u8, media: bool = true };
-    const cases = [_]Case{
-        .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-        .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"), .media = false },
-    };
-    const one = [_]chat.ToolCall{.{ .id = "call_1", .name = "get_weather", .arguments = "{\"city\":\"Paris\",\"nested\":{\"a\":[1,{\"b\":true}]}}" }};
-    const two = [_]chat.ToolCall{
-        .{ .id = "call_1", .name = "get_weather", .arguments = "{\"city\":\"Paris\"}" },
-        .{ .id = "call_2", .name = "get_time", .arguments = "{}" },
-    };
-    const shapes = [_]struct { label: []const u8, messages: []const chat.Message, media: bool = false }{
-        .{ .label = "round trip", .messages = &.{
-            .{ .role = "system", .content = "Be brief." },
-            .{ .role = "user", .content = "Weather?" },
-            .{ .role = "assistant", .content = "", .tool_calls = &one, .reasoning_content = "r" },
-            .{ .role = "tool", .content = "Sunny, 21C", .tool_call_id = "call_1" },
-        } },
-        .{ .label = "result then a new user turn", .messages = &.{
-            .{ .role = "user", .content = "Weather?" },
-            .{ .role = "assistant", .content = "", .tool_calls = &one, .reasoning_content = "r" },
-            .{ .role = "tool", .content = "Sunny", .tool_call_id = "call_1" },
-            .{ .role = "assistant", .content = "It is sunny.", .reasoning_content = "done" },
-            .{ .role = "user", .content = "And tomorrow?" },
-        } },
-        .{ .label = "parallel results, reversed", .messages = &.{
-            .{ .role = "user", .content = "Both?" },
-            .{ .role = "assistant", .content = "", .tool_calls = &two, .reasoning_content = "r" },
-            .{ .role = "tool", .content = "12:00", .tool_call_id = "call_2" },
-            .{ .role = "tool", .content = "Sunny", .tool_call_id = "call_1" },
-        } },
-        .{ .label = "result without an id, special characters", .messages = &.{
-            .{ .role = "user", .content = "Weather?" },
-            .{ .role = "assistant", .content = "Checking.", .tool_calls = &one },
-            .{ .role = "tool", .content = "Soleil \"\xe2\x98\x80\" <b>&</b>\nline2\t\xe4\xb8\xad" },
-        } },
-        .{ .label = "empty result", .messages = &.{
-            .{ .role = "user", .content = "Weather?" },
-            .{ .role = "assistant", .content = "", .tool_calls = &one, .reasoning_content = "r" },
-            .{ .role = "tool", .content = "", .tool_call_id = "call_1" },
-        } },
-        .{ .label = "image turn then a tool round", .media = true, .messages = &.{
-            .{ .role = "user", .content = "Look: ", .media_parts = &.{.{ .at = 6, .kind = .image }} },
-            .{ .role = "assistant", .content = "", .tool_calls = &one, .reasoning_content = "r" },
-            .{ .role = "tool", .content = "Sunny", .tool_call_id = "call_1" },
-        } },
-        .{ .label = "video turn", .media = true, .messages = &.{
-            .{ .role = "user", .content = "Watch: ", .media_parts = &.{.{ .at = 7, .kind = .video }} },
-        } },
-    };
-    const efforts = [_]?[]const u8{ null, "low" };
-    const before = chat.shared().template_fallbacks.load(.monotonic);
-    for (cases) |c| {
-        const tpl = c.tpl orelse continue;
-        var config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
-        try config.compile();
-        defer config.dropCompiled();
-        for (shapes) |shape| for ([_]?[]const u8{ null, tools }) |tj| for ([_]bool{ true, false }) |thinking| for (efforts) |effort| {
-            if (shape.media and !c.media) continue;
-            const rendered = try chat.renderChatTemplate(allocator, shape.messages, &config, tj, null, thinking, effort, false);
-            defer allocator.free(rendered);
-            errdefer std.debug.print("\n[{s}] {s} tools={} thinking={}\n{s}\n", .{ c.name, shape.label, tj != null, thinking, rendered });
-            try testing.expectEqual(before, chat.shared().template_fallbacks.load(.monotonic));
+        const tools =
+            \\[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+            \\ {"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{}}}}]
+        ;
+        const Case = struct { name: []const u8, tpl: ?[]const u8, media: bool = true };
+        const cases = [_]Case{
+            .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
+            .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"), .media = false },
         };
-    }
+        const one = [_]chat.ToolCall{.{ .id = "call_1", .name = "get_weather", .arguments = "{\"city\":\"Paris\",\"nested\":{\"a\":[1,{\"b\":true}]}}" }};
+        const two = [_]chat.ToolCall{
+            .{ .id = "call_1", .name = "get_weather", .arguments = "{\"city\":\"Paris\"}" },
+            .{ .id = "call_2", .name = "get_time", .arguments = "{}" },
+        };
+        const shapes = [_]struct { label: []const u8, messages: []const chat.Message, media: bool = false }{
+            .{ .label = "round trip", .messages = &.{
+                .{ .role = "system", .content = "Be brief." },
+                .{ .role = "user", .content = "Weather?" },
+                .{ .role = "assistant", .content = "", .tool_calls = &one, .reasoning_content = "r" },
+                .{ .role = "tool", .content = "Sunny, 21C", .tool_call_id = "call_1" },
+            } },
+            .{ .label = "result then a new user turn", .messages = &.{
+                .{ .role = "user", .content = "Weather?" },
+                .{ .role = "assistant", .content = "", .tool_calls = &one, .reasoning_content = "r" },
+                .{ .role = "tool", .content = "Sunny", .tool_call_id = "call_1" },
+                .{ .role = "assistant", .content = "It is sunny.", .reasoning_content = "done" },
+                .{ .role = "user", .content = "And tomorrow?" },
+            } },
+            .{ .label = "parallel results, reversed", .messages = &.{
+                .{ .role = "user", .content = "Both?" },
+                .{ .role = "assistant", .content = "", .tool_calls = &two, .reasoning_content = "r" },
+                .{ .role = "tool", .content = "12:00", .tool_call_id = "call_2" },
+                .{ .role = "tool", .content = "Sunny", .tool_call_id = "call_1" },
+            } },
+            .{ .label = "result without an id, special characters", .messages = &.{
+                .{ .role = "user", .content = "Weather?" },
+                .{ .role = "assistant", .content = "Checking.", .tool_calls = &one },
+                .{ .role = "tool", .content = "Soleil \"\xe2\x98\x80\" <b>&</b>\nline2\t\xe4\xb8\xad" },
+            } },
+            .{ .label = "empty result", .messages = &.{
+                .{ .role = "user", .content = "Weather?" },
+                .{ .role = "assistant", .content = "", .tool_calls = &one, .reasoning_content = "r" },
+                .{ .role = "tool", .content = "", .tool_call_id = "call_1" },
+            } },
+            .{ .label = "image turn then a tool round", .media = true, .messages = &.{
+                .{ .role = "user", .content = "Look: ", .media_parts = &.{.{ .at = 6, .kind = .image }} },
+                .{ .role = "assistant", .content = "", .tool_calls = &one, .reasoning_content = "r" },
+                .{ .role = "tool", .content = "Sunny", .tool_call_id = "call_1" },
+            } },
+            .{ .label = "video turn", .media = true, .messages = &.{
+                .{ .role = "user", .content = "Watch: ", .media_parts = &.{.{ .at = 7, .kind = .video }} },
+            } },
+        };
+        const efforts = [_]?[]const u8{ null, "low" };
+        const before = chat.shared().template_fallbacks.load(.monotonic);
+        for (cases) |c| {
+            const tpl = c.tpl orelse continue;
+            var config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
+            try config.compile();
+            defer config.dropCompiled();
+            for (shapes) |shape| for ([_]?[]const u8{ null, tools }) |tj| for ([_]bool{ true, false }) |thinking| for (efforts) |effort| {
+                if (shape.media and !c.media) continue;
+                const rendered = try chat.renderChatTemplate(allocator, shape.messages, &config, tj, null, thinking, effort, false);
+                defer allocator.free(rendered);
+                errdefer std.debug.print("\n[{s}] {s} tools={} thinking={}\n{s}\n", .{ c.name, shape.label, tj != null, thinking, rendered });
+                try testing.expectEqual(before, chat.shared().template_fallbacks.load(.monotonic));
+            };
+        }
     }
     deinited = true;
     if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
@@ -5303,6 +5303,109 @@ test "format corpus: a tools stream delivers the whole reply's answer bytes for 
         for (tokens) |t| try raw.appendSlice(allocator, t);
         try expectStreamMatchesReply(.token, allocator, raw.items, tokens, true);
         try expectToolsStreamMatchesReply(.token, allocator, raw.items, tokens, true);
+    }
+}
+
+test "format corpus: a stream trims trailing tab and CR tails at closed thoughts or cut markup" {
+    const allocator = testing.allocator;
+    const Case = struct { raw: []const u8, tokens: []const []const u8, opened: bool };
+    const cases = [_]Case{
+        .{ .raw = "t</think>answer\r\n", .tokens = &.{ "t", "</think>", "answer", "\r", "\n" }, .opened = true },
+        .{ .raw = "t</think>answer\r\n", .tokens = &.{"t</think>answer\r\n"}, .opened = true },
+        .{ .raw = "t</think>answer\t\n", .tokens = &.{ "t", "</think>", "answer\t\n" }, .opened = true },
+        .{ .raw = "t</think>answer\t", .tokens = &.{ "t", "</think>", "answer\t" }, .opened = true },
+        .{ .raw = "answer\r\n", .tokens = &.{ "answer", "\r\n" }, .opened = false },
+        .{ .raw = "\r\n\n<tool_call>x</tool_call>", .tokens = &.{ "\r", "\n\n", "<tool_call>x</tool_call>" }, .opened = false },
+    };
+    for (cases) |c| try expectStreamMatchesReply(.text, allocator, c.raw, c.tokens, c.opened);
+}
+
+test "format corpus: a stream keeps interior part tabs across thought joins and cuts" {
+    const allocator = testing.allocator;
+    const Case = struct { raw: []const u8, tokens: []const []const u8, opened: bool };
+    const cases = [_]Case{
+        .{ .raw = "<think>t</think>A\t<think>u</think>B", .tokens = &.{"<think>t</think>A\t<think>u</think>B"}, .opened = false },
+        .{ .raw = "<think>t</think>A\t<think>u</think>B", .tokens = &.{ "<think>", "t", "</think>", "A\t", "<think>", "u", "</think>", "B" }, .opened = false },
+        .{ .raw = "<think>t</think>A\t<think>u</think>", .tokens = &.{ "<think>", "t", "</think>", "A\t", "<think>", "u", "</think>" }, .opened = false },
+        .{ .raw = "answer\r\n<think>", .tokens = &.{ "answer", "\r\n", "<think>" }, .opened = false },
+        .{ .raw = "A\t<think>u</think>B", .tokens = &.{ "A\t", "<think>", "u</think>B" }, .opened = false },
+    };
+    for (cases) |c| try expectStreamMatchesReply(.text, allocator, c.raw, c.tokens, c.opened);
+}
+
+test "format corpus: coalesced close tails keep interior tab/CR parts and propagate post_content markup cuts" {
+    const allocator = testing.allocator;
+    const Case = struct { raw: []const u8, tokens: []const []const u8, opened: bool };
+    const text_cases = [_]Case{
+        // Coalesced close tail reopening a thought must preserve pending tab/CR tails via finishPart.
+        .{ .raw = "<think>t</think>A\t<think>u</think>B", .tokens = &.{ "<think>t</think>A\t<think>u", "</think>B" }, .opened = false },
+        .{ .raw = "t</think>A\r<think>u</think>B", .tokens = &.{ "t</think>A\r<think>u", "</think>B" }, .opened = true },
+        .{ .raw = "t</think>\t<think>u</think>B", .tokens = &.{ "t</think>\t<think>u", "</think>B" }, .opened = true },
+        .{ .raw = "A\r<think>t</think><think>u</think>B", .tokens = &.{ "A\r<think>t</think><think>u", "</think>B" }, .opened = false },
+        .{ .raw = "t</think>A\t<think>u", .tokens = &.{"t</think>A\t<think>u"}, .opened = true },
+        // Multi-thought close_tail.post_content must keep interior trailing tabs/CRs and propagate tool-markup cuts.
+        .{ .raw = "<think>t</think>A<think>u</think>B\t<think>v</think>C", .tokens = &.{"<think>t</think>A<think>u</think>B\t<think>v</think>C"}, .opened = false },
+        .{ .raw = "<think>t</think>A<think>u</think>\t<think>v</think>C", .tokens = &.{"<think>t</think>A<think>u</think>\t<think>v</think>C"}, .opened = false },
+        .{ .raw = "t</think>A<think>u</think>B\r<think>v</think>C", .tokens = &.{"t</think>A<think>u</think>B\r<think>v</think>C"}, .opened = true },
+        .{ .raw = "<think>t</think>A<think>u</think>B\t<think>v</think>", .tokens = &.{"<think>t</think>A<think>u</think>B\t<think>v</think>"}, .opened = false },
+        .{ .raw = "<think>t</think>A<think>u</think>B<tool_call>x</tool_call><think>v</think>C", .tokens = &.{"<think>t</think>A<think>u</think>B<tool_call>x</tool_call><think>v</think>C"}, .opened = false },
+        .{ .raw = "<think>t</think>A<think>u</think>B<tool_call<think>v</think>C", .tokens = &.{"<think>t</think>A<think>u</think>B<tool_call<think>v</think>C"}, .opened = false },
+        // Multi-part empty/whitespace/tab/CR joins and cut tool markup.
+        .{ .raw = "A\t<think>t1</think> <think>t2</think>\n<think>t3</think>B", .tokens = &.{ "A\t", "<think>", "t1", "</think>", " ", "<think>", "t2", "</think>", "\n", "<think>", "t3", "</think>", "B" }, .opened = false },
+        .{ .raw = "A\t<think>t1</think>\r<think>t2</think>\t<think>t3</think>B", .tokens = &.{ "A\t", "<think>", "t1", "</think>", "\r", "<think>", "t2", "</think>", "\t", "<think>", "t3", "</think>", "B" }, .opened = false },
+        .{ .raw = "A\t<think>t1</think>\r<think>t2</think>\t<think>t3</think>", .tokens = &.{ "A\t", "<think>", "t1", "</think>", "\r", "<think>", "t2", "</think>", "\t", "<think>", "t3", "</think>" }, .opened = false },
+        .{ .raw = "A\r\n<tool_call>x</tool_call>", .tokens = &.{ "A", "\r\n", "<tool_call>x</tool_call>" }, .opened = false },
+    };
+    for (text_cases) |c| try expectStreamMatchesReply(.text, allocator, c.raw, c.tokens, c.opened);
+
+    // Token-reading parity across .token, .call_token, and .dsml with coalesced thought chunks.
+    const L = tk_lead;
+    const tok_cases = [_]Case{
+        .{ .raw = L ++ "<think>t" ++ L ++ "</think>A\t" ++ L ++ "<think>u" ++ L ++ "</think>B", .tokens = &.{ L ++ "<think>t" ++ L ++ "</think>A\t" ++ L ++ "<think>u", L ++ "</think>B" }, .opened = false },
+        .{ .raw = "t" ++ L ++ "</think>\t" ++ L ++ "<think>u" ++ L ++ "</think>B", .tokens = &.{ "t" ++ L ++ "</think>\t" ++ L ++ "<think>u", L ++ "</think>B" }, .opened = true },
+        .{ .raw = L ++ "<think>t" ++ L ++ "</think>A" ++ L ++ "<think>u" ++ L ++ "</think>B\t" ++ L ++ "<think>v" ++ L ++ "</think>C", .tokens = &.{L ++ "<think>t" ++ L ++ "</think>A" ++ L ++ "<think>u" ++ L ++ "</think>B\t" ++ L ++ "<think>v" ++ L ++ "</think>C"}, .opened = false },
+    };
+    for ([_]reply_tags.Reading{ .token, .call_token, .dsml }) |reading| {
+        for (tok_cases) |c| try expectStreamMatchesReply(reading, allocator, c.raw, c.tokens, c.opened);
+    }
+
+    // Coalesced-chunk tab/CR fuzz across token readings (.token, .call_token, .dsml).
+    const frags_tok = [_][]const u8{
+        L ++ "<think>", L ++ "</think>", L ++ "<think>",                  L ++ "</think>",
+        "\t",           "\r",            "\r\n",                          "\t\n",
+        " ",            "\n",            "A",                             "A\t",
+        "A\r",          " \t ",          L ++ "<tool_call>x</tool_call>", "<tool_call>x</tool_call>",
+    };
+    var prng = std.Random.DefaultPrng.init(0x1706c0de);
+    const rnd = prng.random();
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(allocator);
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    for ([_]reply_tags.Reading{ .token, .call_token, .dsml }) |reading| {
+        for (0..600) |iter| {
+            if (iter >= 16) _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+            const ia = if (iter < 16) allocator else scratch.allocator();
+            raw.clearRetainingCapacity();
+            var frag_ends = std.ArrayList(usize).empty;
+            defer if (iter < 16) frag_ends.deinit(ia);
+            const n = 1 + rnd.uintLessThan(usize, 10);
+            for (0..n) |_| {
+                try raw.appendSlice(allocator, frags_tok[rnd.uintLessThan(usize, frags_tok.len)]);
+                try frag_ends.append(ia, raw.items.len);
+            }
+            const opened = rnd.boolean();
+            var toks = std.ArrayList([]const u8).empty;
+            defer if (iter < 16) toks.deinit(ia);
+            var prev: usize = 0;
+            for (frag_ends.items) |end| {
+                if (rnd.uintLessThan(usize, 3) == 0 or end == raw.items.len) {
+                    if (end > prev) try toks.append(ia, raw.items[prev..end]);
+                    prev = end;
+                }
+            }
+            try expectStreamMatchesReply(reading, ia, raw.items, toks.items, opened);
+        }
     }
 }
 

@@ -7,6 +7,7 @@ earlier history is mlx-serve's, in that project's changelog.
 ## Unreleased
 
 - Bare JSON tool calls whose keys use JSON escapes (such as `"n\u0061me"`) now parse and stream like their plain-key equivalents.
+- No-tool streams now trim trailing tabs and carriage returns at thought closures and cut tool markup like non-stream replies, while keeping interior part tabs intact.
 
 ---
 
