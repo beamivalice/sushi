@@ -37,3 +37,14 @@
 | Hy4-Flash-Sushi-STQ-4bpw (DFly2) | · | 143.2 / 69.6 dfly2 | 162.2 / 69.0 dfly2 | · |
 | NemoChonk-Nano-95B-A7B-Preview-Sushi (MTP) | · | · | · | 300.7 / 172.3 mtp |
 | NemoChonk-Flash-422B-A24B-Preview-Sushi (MTP) | · | · | · | 143.1 / 64.8 mtp |
+
+## M5 Ultra (64c) 256 GB, decode tok/s by release, sushi bench (code / prose, 4k)
+
+| Model | v2.0.0 |
+|---|---|
+| Qwen3.8-Flash-Next-Sushi-STQ-4bpw (MTP) | 304.8 / 115.2 mtp |
+| DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw (DSpark) | 204.5 / 73.9 dspark |
+| Hy4.1-Flash-Sushi-STQ (DFly2) | 123.8 / 72.9 dfly2 |
+| Hy4.1-Flash-Sushi-STQ-2.25bpw (DFly2) | 136.6 / 84.7 dfly2 |
+| NemoChonk-Nano-95B-A7B-Preview-Sushi (MTP) | 301.5 / 163.7 mtp |
+| NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw (MTP) | 105.0 / 63.2 mtp |
