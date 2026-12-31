@@ -79,7 +79,8 @@ pub const Writer = struct {
         self.* = .{ .allocator = allocator, .hidden = hidden, .boundaries = fds };
         errdefer self.close();
         if (spool) |cfg| {
-            self.spool = .{ .io = io, .root = try allocator.dupe(u8, dir), .cfg = cfg, .next = cfg.first };
+            const root = try allocator.dupe(u8, dir);
+            self.spool = .{ .io = io, .root = root, .cfg = cfg, .next = cfg.first };
             log.info("[hidden] spool root {s}, budget {d} bytes, first window {d}\n", .{ dir, cfg.budget, cfg.first });
             return self;
         }
@@ -207,7 +208,7 @@ const Spool = struct {
         const part = try std.fmt.bufPrintSentinel(&wd.partial, "{s}.partial", .{final}, 0);
         wd.partial_len = part.len;
         if (std.c.mkdir(part.ptr, 0o755) != 0) {
-            return if (std.c._errno().* == @intFromEnum(std.c.E.EXIST)) error.HiddenCaptureWindowExists else error.HiddenCaptureOpenFailed;
+            return if (std.c._errno().* == @backingInt(std.c.E.EXIST)) error.HiddenCaptureWindowExists else error.HiddenCaptureOpenFailed;
         }
         return wd;
     }
@@ -279,7 +280,7 @@ pub fn holdsData(dir: []const u8, boundaries: usize) !bool {
         const leaf = if (b == boundaries) "tokens.bin" else try std.fmt.bufPrint(&name, "boundary-{d:0>2}.bin", .{b});
         const fd = std.c.open(try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, leaf }, 0), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         if (fd < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.NOENT)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.NOENT)) continue;
             return error.HiddenCaptureOpenFailed;
         }
         defer _ = std.c.close(fd);
@@ -307,9 +308,9 @@ fn openAppend(dir: []const u8, name: []const u8) !std.c.fd_t {
     const path = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0);
     const fresh = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
     if (fresh >= 0) return fresh;
-    if (std.c._errno().* != @intFromEnum(std.c.E.EXIST)) return error.HiddenCaptureOpenFailed;
+    if (std.c._errno().* != @backingInt(std.c.E.EXIST)) return error.HiddenCaptureOpenFailed;
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .NOFOLLOW = true, .APPEND = true }, @as(std.c.mode_t, 0));
-    if (fd < 0) return if (std.c._errno().* == @intFromEnum(std.c.E.LOOP)) error.HiddenCaptureNotPrivateFile else error.HiddenCaptureOpenFailed;
+    if (fd < 0) return if (std.c._errno().* == @backingInt(std.c.E.LOOP)) error.HiddenCaptureNotPrivateFile else error.HiddenCaptureOpenFailed;
     var st: std.c.Stat = undefined;
     if (std.c.fstat(fd, &st) != 0 or !std.c.S.ISREG(@intCast(st.mode)) or st.nlink != 1) {
         _ = std.c.close(fd);
@@ -323,7 +324,7 @@ fn writeAll(fd: std.c.fd_t, bytes: []const u8) !void {
     while (done < bytes.len) {
         const got = std.c.write(fd, bytes[done..].ptr, bytes.len - done);
         if (got < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.HiddenCaptureWriteFailed;
         }
         if (got == 0) return error.HiddenCaptureWriteFailed;

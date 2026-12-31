@@ -55,7 +55,8 @@ pub const Stream = struct {
         const all = try gpa.alloc(u16, self.cfg.experts);
         defer gpa.free(all);
         for (all, 0..) |*id, i| id.* = @intCast(i);
-        self.pinned = .{ .layer = layer, .prepared = try self.engine.prepareHost(@intCast(layer), all) };
+        const prepared = try self.engine.prepareHost(@intCast(layer), all);
+        self.pinned = .{ .layer = layer, .prepared = prepared };
     }
 
     pub fn unpin(self: *Stream) void {

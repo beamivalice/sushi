@@ -684,7 +684,8 @@ pub const Rounding = struct {
             errdefer a.free(words);
             const scales = try a.dupe(u16, r.scales);
             errdefer a.free(scales);
-            t.rounded = .{ .words = words, .scales = scales, .biases = try a.dupe(u16, r.biases) };
+            const biases = try a.dupe(u16, r.biases);
+            t.rounded = .{ .words = words, .scales = scales, .biases = biases };
         }
     }
 };

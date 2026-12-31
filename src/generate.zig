@@ -1743,7 +1743,8 @@ pub const Generator = struct {
         const tok_i32: i32 = @intCast(token);
         const tok_input = try mlx.newData(&tok_i32, &[_]c_int{ 1, 1 }, .int32);
         defer _ = mlx.mlx_array_free(tok_input);
-        self.pending = .{ .logits = try self.xfm.forwardWith(&self.ctx, tok_input) };
+        const logits = try self.xfm.forwardWith(&self.ctx, tok_input);
+        self.pending = .{ .logits = logits };
         return token;
     }
 
@@ -1896,7 +1897,8 @@ pub const Generator = struct {
             const tok_input = try idsArray(self.xfm, @ptrCast(&tok_i32), &tok_shape);
             defer _ = mlx.mlx_array_free(tok_input);
             const t_fwd = tick_prof.mark();
-            self.pending = .{ .logits = try self.xfm.forwardWith(&self.ctx, tok_input) };
+            const logits = try self.xfm.forwardWith(&self.ctx, tok_input);
+            self.pending = .{ .logits = logits };
             tick_prof.add(.fwd, t_fwd);
         }
 

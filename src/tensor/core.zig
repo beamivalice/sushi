@@ -312,7 +312,8 @@ var arena_mgr: arena_mod.Manager = .{};
 fn st() Error!*State {
     if (state == null) {
         try profiler.initDoubleEnv();
-        state = .{ .dev = try metal.device(), .sched = .{ .rdma_active = rdma_sync != null } };
+        const dev = try metal.device();
+        state = .{ .dev = dev, .sched = .{ .rdma_active = rdma_sync != null } };
         state.?.sched.setExternalEventAbort(ext_event_abort);
         timeline.setCoolerSnapshotProvider(&populateSnapshotExtra);
     }

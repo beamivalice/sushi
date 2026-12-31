@@ -1599,7 +1599,11 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             const pricing_opt = sp.pricing();
             sp.cp_stride = cp_stride;
             sp.write_through_on = write_through_on;
-            sp.state = .{ .chunks = try prefill_job.PrefillJob.init(
+            // Evaluate `PrefillJob.init` into a local before transitioning `sp.state`: assigning
+            // `sp.state = .{ .chunks = try ... }` lets Zig's result-location semantics write the
+            // `.chunks` tag before the `try` returns, leaving an uninitialized `PrefillJob` for
+            // `reset()` to `deinit()` on error.
+            const job = try prefill_job.PrefillJob.init(
                 host.io,
                 slot.allocator,
                 xfm_ptr,
@@ -1648,7 +1652,8 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     .packed_recruit = host.packed_recruit,
                     .packed_recruit_ctx = host.packed_recruit_ctx,
                 },
-            ) };
+            );
+            sp.state = .{ .chunks = job };
         }
 
         /// One chunk of the prefix; the last finishes the job and installs `slot.decode_state`.
@@ -2987,4 +2992,165 @@ test "issue #1656: no_store_prefix_cache suppresses RAM checkout identity and ch
     slot.no_store_prefix_cache = true;
     try testing.expectEqual(@as(?usize, null), restoreCheckoutSlotId(&slot));
     try testing.expectEqual(@as(u32, 0), effectiveCheckpointStride(&slot));
+}
+
+test "prefill_driver: failed PrefillJob.init in plan leaves sp.state at .plan so reset does not deinit garbage" {
+    const StubMedia = struct {
+        pub fn step(_: *@This()) enum { more, done } {
+            return .done;
+        }
+        pub fn finish(_: *@This(), _: *?services_mod.MediaRefusal) anyerror!struct { embeddings: ?mlx.mlx_array, skipped_rows: usize } {
+            return .{ .embeddings = null, .skipped_rows = 0 };
+        }
+        pub fn end(_: *@This()) void {}
+        pub fn stepsLeft(_: *const @This()) usize {
+            return 0;
+        }
+    };
+    const TestPrefill = SlotPrefillFor(StubMedia);
+    const stub_hooks = PrefillHooks.forTest(.{});
+
+    const StubSlot = struct {
+        allocator: std.mem.Allocator = testing.allocator,
+        model: *LoadedModel,
+        cache: KVCache,
+        moe_seq_offset: usize = 0,
+        ctx: model_handle.ForwardCtx = undefined,
+        decode_state: ?Generator = null,
+        mrope: slot_mod.MropeSpec = .{},
+        admission: slot_mod.AdmissionHold = .{},
+        vision_embeddings: ?mlx.mlx_array = null,
+        ring_cps: prefix_cache_mod.SlotRingCps = .{},
+        restored_entry: u64 = 0,
+        restored_whole: bool = false,
+        restored_disk: ?kv_disk_cache.RestoredRows = null,
+        prefill_computed: u32 = 0,
+        cached_tokens: u32 = 0,
+        prompt_tokens: u32 = 0,
+        restore_ns: ?u64 = null,
+        prefill_progress: slot_mod.PrefillProgress = .{},
+        cancelled: std.atomic.Value(bool) = .init(false),
+        detached: std.atomic.Value(bool) = .init(false),
+        finished: bool = false,
+        error_code: ?[]const u8 = null,
+        prefix_committed: bool = false,
+        state_released: bool = false,
+        state: sched_policy.SlotState = .pending_prefill,
+        handover_token: ?u32 = null,
+        media_refusal: ?services_mod.MediaRefusal = null,
+        memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null,
+        driver: ?*TestPrefill = null,
+
+        fn getDriver(raw: *SlotOpaque) ?*anyopaque {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            return s.driver;
+        }
+        fn setDriver(raw: *SlotOpaque, drv: ?*anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            s.driver = if (drv) |p| @ptrCast(@alignCast(p)) else null;
+        }
+        fn prefixView(raw: *SlotOpaque) prefix_ops.PrefixSlot {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            return prefix_ops.PrefixSlot.forTest(.{
+                .raw = raw,
+                .allocator = s.allocator,
+                .model = s.model,
+                .cache = &s.cache,
+                .decode_state = &s.decode_state,
+                .ring_cps = &s.ring_cps,
+                .prefill_progress = &s.prefill_progress,
+                .restored_disk = &s.restored_disk,
+                .restored_entry = &s.restored_entry,
+                .restored_whole = &s.restored_whole,
+                .cached_tokens = &s.cached_tokens,
+                .finished = &s.finished,
+                .error_code = &s.error_code,
+                .cancelled = &s.cancelled,
+                .detached = &s.detached,
+                .state = &s.state,
+                .prefix_committed = &s.prefix_committed,
+                .state_released = &s.state_released,
+                .no_store_prefix_cache = true,
+            });
+        }
+        fn view(self: *@This()) PrefillSlot {
+            return PrefillSlot.forTest(.{
+                .raw = @as(*SlotOpaque, @ptrCast(self)),
+                .allocator = self.allocator,
+                .model = self.model,
+                .cache = &self.cache,
+                .moe_seq_offset = &self.moe_seq_offset,
+                .ctx = &self.ctx,
+                .decode_state = &self.decode_state,
+                .mrope = &self.mrope,
+                .admission = &self.admission,
+                .vision_embeddings = &self.vision_embeddings,
+                .ring_cps = &self.ring_cps,
+                .restored_entry = &self.restored_entry,
+                .restored_whole = &self.restored_whole,
+                .restored_disk = &self.restored_disk,
+                .prefill_computed = &self.prefill_computed,
+                .cached_tokens = &self.cached_tokens,
+                .prompt_tokens = &self.prompt_tokens,
+                .restore_ns = &self.restore_ns,
+                .prefill_progress = &self.prefill_progress,
+                .cancelled = &self.cancelled,
+                .state = &self.state,
+                .handover_token = &self.handover_token,
+                .media_refusal = &self.media_refusal,
+                .memory_context_refusal = &self.memory_context_refusal,
+                .get_driver = getDriver,
+                .set_driver = setDriver,
+                .prefix_view = prefixView,
+                .full_prompt = &.{},
+                .no_store_prefix_cache = true,
+            });
+        }
+    };
+
+    var cfg = model_mod.ModelConfig{};
+    var dummy_xfm: Trunk = undefined;
+    var dummy_tok: @typeInfo(@typeInfo(@FieldType(LoadedModel, "tokenizer")).optional.child).pointer.child = undefined;
+    var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const model = try reg.registerStub("stub", "/stub", 1);
+    model.config = &cfg;
+    model.handle = arch_handle.fixtureHandle(&dummy_xfm);
+    model.tokenizer = &dummy_tok;
+    defer {
+        model.tokenizer = null;
+        model.handle = null;
+        model.config = null;
+    }
+
+    var queue_mu: std.Io.Mutex = .init;
+    var inflight_tokens = std.atomic.Value(u64).init(0);
+    var inflight_expected = std.atomic.Value(u64).init(0);
+    var dummy_sch: u8 = 0;
+    const host: PrefillHost = .{
+        .raw = @ptrCast(&dummy_sch),
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .queue_mu = &queue_mu,
+        .inflight_tokens = &inflight_tokens,
+        .inflight_expected = &inflight_expected,
+        .hooks = &stub_hooks,
+    };
+    var slot = StubSlot{
+        .model = model,
+        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+    };
+    const sv = slot.view();
+    const sp = try TestPrefill.of(&host, &sv);
+    defer TestPrefill.close(&sv, &stub_hooks);
+
+    // Poison union payload bytes (matching the 0x02 pattern seen in SEGV crash logs) before
+    // entering `.plan`: if `plan()` flipped `sp.state` to `.chunks` before `PrefillJob.init`
+    // failed, `sp.phase()` would be `.chunks` and `reset()` would dereference 0x0202020202020202.
+    @memset(std.mem.asBytes(&sp.state), 0x02);
+    sp.state = .plan;
+    try expectError(error.EmptyPrompt, sp.plan(&host, &sv));
+    try testing.expectEqual(Phase.plan, sp.phase());
+    sp.reset(&sv, &stub_hooks);
+    try testing.expectEqual(Phase.restore, sp.phase());
 }
