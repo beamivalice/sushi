@@ -15,6 +15,7 @@ const plan_mod = @import("../expert_plan.zig");
 const sushi_trellis = @import("sushi_trellis");
 const expert_usage = @import("../expert_usage.zig");
 const expert_bias_math = @import("../expert_bias/math.zig");
+const expert_bias_ctrl = @import("../expert_bias/controller.zig");
 const cache_mod = @import("cache.zig");
 const slabs_mod = @import("slabs.zig");
 
@@ -293,8 +294,8 @@ pub fn SpecFor(comptime Engine: type) type {
             return layer.spec_host;
         }
 
-        /// Fills packed `[2 * E]` f32 router bias buffer (`[eff_bias[0..E], mult[0..E]]`) for
-        /// `.positive_score_with_bias` routers using `layer.spec_host` and `layerDelta(layer_index)`.
+        /// Fills packed `[rows, 2 * E]` f32 router bias buffer (each row `[eff_bias[0..E], mult[0..E]]`) for
+        /// `.positive_score_with_bias` routers using `layer.spec_host` and the rows' deltas (`BiasController.rowDeltas`).
         /// Returns `false` when cache bias is inactive on `layer_index`.
         pub fn fillPackedBiasHost(
             self: *Engine,
@@ -304,8 +305,11 @@ pub fn SpecFor(comptime Engine: type) type {
             out_packed: []f32,
         ) !bool {
             const map = try cacheMapHost(self, layer_index) orelse return false;
-            if (map.len != base_bias.len or out_packed.len < 2 * base_bias.len) return error.ExpertPenaltyWidth;
-            expert_bias_math.fillPackedBias(map, base_bias, b0, self.layerDelta(layer_index), out_packed);
+            var deltas: [expert_bias_ctrl.decode_max_rows]f32 = undefined;
+            const rows = out_packed.len / (2 * map.len);
+            if (map.len != base_bias.len or rows == 0 or rows > deltas.len) return error.ExpertPenaltyWidth;
+            self.bias_ctrl.rowDeltas(self.layerDelta(layer_index), deltas[0..rows]);
+            expert_bias_math.fillPackedRows(map, base_bias, b0, deltas[0..rows], out_packed);
             return true;
         }
 

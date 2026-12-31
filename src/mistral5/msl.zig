@@ -4600,8 +4600,9 @@ pub const moe = struct {
     pub const router_source =
         \\uint lane=thread_index_in_simdgroup, t=threadgroup_position_in_grid.y;
         \\uint n=uint(NUM_EXPERTS), topk=uint(TOPK);
-        \\const bool has_mult=!BIAS_ON_LOGITS && (uint(bias_shape[0])==2u*n);
-        \\m5_route_row(logits+size_t(t)*n,bias,ids+size_t(t)*topk,weights+size_t(t)*topk,
+        \\const uint bw=uint(bias_ndim==1?bias_shape[0]:bias_shape[1]);
+        \\const bool has_mult=!BIAS_ON_LOGITS && bw==2u*n;
+        \\m5_route_row(logits+size_t(t)*n,bias+(bias_ndim==1?0:size_t(t)*bw),ids+size_t(t)*topk,weights+size_t(t)*topk,
         \\    n,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,has_mult,uint(E_LO),uint(E_HI),lane);
     ;
 

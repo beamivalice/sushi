@@ -68,6 +68,9 @@ pub const BiasController = struct {
     env_profile_locked: bool = false,
     warming: bool = false,
     engaged_logged: bool = false,
+    /// Shifts of the layer's delta for the rows of the verify pass about to run (`armRows`); none armed: every row takes it as it is.
+    row_shift: [decode_max_rows]f32 = @splat(0.0),
+    rows_armed: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, opts: InitOptions) BiasController {
         const target = sanitizeDelta(opts.target_delta);
@@ -139,6 +142,35 @@ pub const BiasController = struct {
             if (layer < pl.len) return pl[layer];
         }
         return self.target_delta;
+    }
+
+    /// Appends one request's `rows` to the coming verify pass. `p[r]` is the drafter's chance that its draft of the token row
+    /// `r` predicts is accepted once those before it are; a row past `p`, or at NaN, has no draft to judge by.
+    pub fn armRows(self: *BiasController, rows: usize, p: []const f32) void {
+        var reach: f32 = 1.0;
+        for (0..rows) |r| {
+            const known: ?f32 = if (r < p.len and p[r] >= 0.0) @min(p[r], 1.0) else null;
+            if (self.rows_armed < decode_max_rows) self.row_shift[self.rows_armed] = math.rowShift(known, reach);
+            self.rows_armed += 1;
+            reach *= known orelse 1.0;
+        }
+    }
+
+    pub fn disarmRows(self: *BiasController) void {
+        self.rows_armed = 0;
+    }
+
+    /// Whether a pass of `rows` rows is the armed one: a pass of another width is not theirs.
+    pub fn armedFor(self: *const BiasController, rows: usize) bool {
+        return rows == self.rows_armed and rows <= decode_max_rows;
+    }
+
+    /// Each row's delta in a pass of `out.len` rows over a layer at `delta`. A shift takes a delta to 0, which picks
+    /// exactly, or up to the preset ceiling at most.
+    pub fn rowDeltas(self: *const BiasController, delta: f32, out: []f32) void {
+        @memset(out, delta);
+        if (!self.armedFor(out.len)) return;
+        for (out, self.row_shift[0..out.len]) |*o, shift| o.* = std.math.clamp(delta + shift, 0.0, @max(delta, self.scale.max));
     }
 
     pub fn isEnvLocked(self: *const BiasController) bool {
@@ -501,6 +533,38 @@ test "expert_bias.controller: transactional reconfigure OOM rollback leaves live
     try t.expectEqualStrings("low", ctrl2.label.?);
     try t.expect(ctrl2.per_layer == null);
     try t.expect(ctrl2.ratios != null);
+}
+
+test "expert_bias.controller: armed rows shift the delta of their own pass only, request by request" {
+    const t = std.testing;
+    var ctrl = BiasController.init(t.allocator, .{ .layers = 1, .experts = 4, .score_kind = .positive_score_with_bias, .load_env_profile = false });
+    var d: [decode_max_rows]f32 = undefined;
+
+    ctrl.armRows(3, &.{ 0.95, 0.2 });
+    ctrl.armRows(1, &.{});
+    ctrl.rowDeltas(0.4, d[0..4]);
+    try t.expect(d[0] > 0.4 and d[1] < 0.4);
+    // The last row has no draft, but two drafts must hold before it is kept; the next request starts over.
+    try t.expect(d[2] > 0.4);
+    try t.expectEqual(@as(f32, 0.4), d[3]);
+
+    ctrl.rowDeltas(1.95, d[0..4]);
+    try t.expectEqual(CacheBiasScale.unified.max, d[0]);
+    ctrl.rowDeltas(0.01, d[0..4]);
+    try t.expectEqual(@as(f32, 0.0), d[1]);
+    ctrl.rowDeltas(5.0, d[0..4]);
+    try t.expectEqual(@as(f32, 5.0), d[0]);
+
+    ctrl.rowDeltas(0.4, d[0..3]);
+    try t.expectEqualSlices(f32, &.{ 0.4, 0.4, 0.4 }, d[0..3]);
+    ctrl.disarmRows();
+    ctrl.rowDeltas(0.4, d[0..4]);
+    try t.expectEqualSlices(f32, &.{ 0.4, 0.4, 0.4, 0.4 }, d[0..4]);
+
+    ctrl.armRows(decode_max_rows, &.{0.95});
+    ctrl.armRows(1, &.{0.95});
+    ctrl.rowDeltas(0.4, &d);
+    try t.expectEqual(@as(f32, 0.4), d[0]);
 }
 
 test "expert_bias.controller: SUSHI_BIAS_PROFILE parsing bounds and env_profile_locked refusal" {

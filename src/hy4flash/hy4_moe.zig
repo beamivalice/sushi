@@ -8,6 +8,7 @@ const std = @import("std");
 const plan = @import("../tensor/plan/plan_api.zig");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
+const expert_bias_ctrl = @import("../expert_bias/controller.zig");
 const expert_stream = @import("../expert_stream_types.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_config = @import("hy4_config.zig");
@@ -426,22 +427,24 @@ fn packedBiasRouter(
     const delta_pre = engine.layerDelta(l);
     if (!(delta_pre > 0.0)) return router;
     const experts: usize = @intCast(api.getShape(router.weight)[0]);
+    // Only a verify's rows have deltas of their own: a wider pass shares one bias row.
+    const rows = if (rows_in > expert_bias_ctrl.decode_max_rows) 1 else rows_in;
+    const shape = [_]c_int{ @intCast(rows), @intCast(2 * experts) };
     if (dry) {
         const expert_plan = @import("../expert_plan_types.zig");
         if (engine.plan.resident or expert_plan.shared().pick_tolerance > 0 or l >= engine.layers.len) return router;
         const st = &engine.layers[l];
         if (!st.active or st.borrowed or st.resident_map.ctx != null) return router;
-        const packed_buf = try StreamScratch.ensure(f32, &ctx.stream_scratch.packed_bias, ctx.gpa, 2 * experts);
-        @memset(packed_buf[0..experts], 0.0);
-        @memset(packed_buf[experts .. 2 * experts], 1.0);
-        const packed_arr = try o.own(try api.newData(packed_buf.ptr, &[_]c_int{@intCast(2 * experts)}, .float32));
+        const packed_buf = try StreamScratch.ensure(f32, &ctx.stream_scratch.packed_bias, ctx.gpa, rows * 2 * experts);
+        @memset(packed_buf, 0);
+        const packed_arr = try o.own(try api.newData(packed_buf.ptr, &shape, .float32));
         return .{ .weight = router.weight, .bias = packed_arr };
     }
     if (ctx.router_bias_host[l]) |base_bias| {
         if (base_bias.len == experts) {
-            const packed_buf = try StreamScratch.ensure(f32, &ctx.stream_scratch.packed_bias, ctx.gpa, 2 * experts);
+            const packed_buf = try StreamScratch.ensure(f32, &ctx.stream_scratch.packed_bias, ctx.gpa, rows * 2 * experts);
             if (!try engine.fillPackedBiasHost(@intCast(l), base_bias, ctx.router_bias_b0[l], packed_buf)) return router;
-            const packed_arr = try o.own(try api.newData(packed_buf.ptr, &[_]c_int{@intCast(2 * experts)}, .float32));
+            const packed_arr = try o.own(try api.newData(packed_buf.ptr, &shape, .float32));
             return .{ .weight = router.weight, .bias = packed_arr };
         }
     }
@@ -743,4 +746,49 @@ pub fn planStqBatches(
         .max_groups = mostGroupsForPools(picks.len, pools),
         .groups = groups,
     };
+}
+
+test "hy4 moe: each row of a verify gets a packed cache bias of its own, a wider pass one for all" {
+    const t = std.testing;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const experts = 6;
+    const geom: expert_stream.Geometry = .{ .layers = 1, .experts = experts, .hidden = 32, .intermediate = 16 };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    t.allocator.free(try @import("../expert_stream_fixtures_test.zig").writeTinyExpertCheckpoint(t.allocator, tmp.dir, experts, geom.hidden, geom.intermediate));
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    const per_expert = try @import("../expert_plan_types.zig").expertBytesFor(t.allocator, path, geom, .bf16_fused);
+    var engine = try expert_stream.Engine.initWithOptions(t.allocator, path, geom, 2 * per_expert, api.stream(), .{ .io_workers = 1, .bounce_size = 1 << 20, .layout = .bf16_fused, .cache_bias = 0.5 });
+    defer engine.deinit();
+    try engine.warmCache();
+
+    var scratch: StreamScratch = .{};
+    defer scratch.deinit(t.allocator);
+    var base: [experts]f32 = @splat(0.0);
+    var bias_host: [max_layers]?[]f32 = @splat(null);
+    bias_host[0] = &base;
+    const b0: [max_layers]f32 = @splat(0.0);
+    var ctx: MoeCtx = undefined;
+    ctx.gpa = t.allocator;
+    ctx.stream_scratch = &scratch;
+    ctx.router_bias_host = &bias_host;
+    ctx.router_bias_b0 = &b0;
+    var o: Ops = .{ .s = api.stream() };
+    defer o.deinit();
+    const weight = try o.own(try api.newData(&@as([experts]f32, @splat(0.0)), &.{ experts, 1 }, .float32));
+    const router: fwd.Router = .{ .weight = weight, .bias = weight };
+    for ([_]usize{ 1, 16, 17, 64 }, [_]c_int{ 1, 16, 1, 1 }) |rows_in, rows| {
+        const got = try packedBiasRouter(ctx, &o, &engine, 0, router, rows_in, 64, false);
+        try t.expectEqualSlices(c_int, &.{ rows, 2 * experts }, api.getShape(got.bias));
+    }
+
+    engine.bias_ctrl.armRows(2, &.{ 0.95, 0.4 });
+    const armed = try packedBiasRouter(ctx, &o, &engine, 0, router, 2, 64, false);
+    // The cache holds expert 0 alone, so the last multiplier of each row is one of its discounts.
+    const got = try api.data(f32, armed.bias);
+    try t.expect(got[2 * experts - 1] < got[4 * experts - 1] and got[4 * experts - 1] < 1.0);
 }

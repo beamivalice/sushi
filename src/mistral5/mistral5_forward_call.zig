@@ -13,6 +13,7 @@ const model_weights = @import("../model_weights.zig");
 const checkpoint_catalog = @import("../checkpoint_catalog.zig");
 const sampler = @import("../sampler.zig");
 const drafter_rows = @import("../drafter_rows.zig");
+const expert_bias_ctrl = @import("../expert_bias/controller.zig");
 const kind = @import("../spec_kind.zig");
 const kld_abi = @import("../kld_abi.zig");
 const unit_call = @import("../unit_call.zig");
@@ -60,6 +61,7 @@ pub const HostPolicySigs = struct {
     pub const drafterDiag = fn () drafter_rows.Diag;
     pub const modelHasStream = fn (*const ModelOpaque) bool;
     pub const modelStreamCacheBias = fn (*const ModelOpaque) f32;
+    pub const modelStreamBiasCtrl = fn (*ModelOpaque) ?*expert_bias_ctrl.BiasController;
     pub const loadCatalogResidentSplit = fn (std.mem.Allocator, *const CheckpointCatalog, *const ModelConfig, bool, bool, bool, bool) anyerror!?model_weights.ResidentSplit;
     pub const loadStreamedSplit = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig) anyerror!?model_weights.ResidentSplit;
     pub const loadVisionAttachBytes = fn (*const CheckpointCatalog, *const ModelConfig, bool) ?u64;
@@ -180,6 +182,9 @@ pub fn modelHasStream(m: *const ModelOpaque) bool {
 }
 pub fn modelStreamCacheBias(m: *const ModelOpaque) f32 {
     return callPolicy("modelStreamCacheBias", .{m});
+}
+pub fn modelStreamBiasCtrl(m: *ModelOpaque) ?*expert_bias_ctrl.BiasController {
+    return callPolicy("modelStreamBiasCtrl", .{m});
 }
 pub fn modelStreamWarmState(m: *ModelOpaque, on: bool) bool {
     return call("modelStreamWarmState", .{ m, on });

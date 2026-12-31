@@ -10,6 +10,7 @@ const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const checkpoint_catalog = @import("../checkpoint_catalog.zig");
 const drafter_rows = @import("../drafter_rows.zig");
+const expert_bias_ctrl = @import("../expert_bias/controller.zig");
 const unit_call = @import("../unit_call.zig");
 const types = @import("mistral5_types.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
@@ -52,6 +53,11 @@ pub const fns = struct {
     pub fn modelStreamCacheBias(op: *const ModelOpaque) f32 {
         const engine = asModelConst(op).stream orelse return 0;
         return engine.effectiveTargetDelta();
+    }
+    pub fn modelStreamBiasCtrl(op: *ModelOpaque) ?*expert_bias_ctrl.BiasController {
+        const m: *m5_model.Model = @ptrCast(@alignCast(op));
+        const engine = m.stream orelse return null;
+        return if (engine.effectiveTargetDelta() > 0) &engine.bias_ctrl else null;
     }
     pub fn loadCatalogResidentSplit(
         allocator: std.mem.Allocator,

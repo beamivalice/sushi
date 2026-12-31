@@ -183,7 +183,22 @@ pub fn testTrunk(model_type: []const u8) Trunk {
     xfm.arch = arch_meta.ofModelType(model_type) orelse std.meta.tags(arch_meta.Tag)[0];
     xfm.config = .{ .model_type = model_type };
     xfm.arch_state = .{};
+    xfm.expert_stream = null;
     return xfm;
+}
+
+/// A streaming engine that holds nothing but its cache bias.
+pub fn testBiasedEngine(delta: f32) @import("expert_stream_types.zig").Engine {
+    return .{
+        .allocator = std.testing.allocator,
+        .geometry = .{ .layers = 1, .experts = 8, .hidden = 64, .intermediate = 64 },
+        .plan = .{ .resident = false, .cache_bytes = 1, .expert_bytes = 1, .slots_per_layer = 1, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0 },
+        .store = undefined,
+        .layers = &.{},
+        .s = .{ .ctx = null },
+        .forward_clock = undefined,
+        .cache_bias = delta,
+    };
 }
 
 pub const testKVWide = tensor_helpers.testKVWide;

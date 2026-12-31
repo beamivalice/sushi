@@ -57,6 +57,7 @@ test {
     _ = @import("moe_router.zig");
     _ = @import("router_pf_nax.zig");
     _ = @import("moe_stream_compute.zig");
+    _ = @import("trunk_moe.zig");
     _ = @import("mtp_dense_rows.zig");
     _ = @import("mtp_qmv.zig");
     _ = @import("sampler_draw.zig");

@@ -7,6 +7,7 @@ const runtime_cells = @import("../runtime_cells.zig");
 const ablation_mod = @import("../ablation.zig");
 const core = @import("../tensor/core.zig");
 const err_name = @import("../err_name.zig");
+const expert_bias_ctrl = @import("../expert_bias/controller.zig");
 const kv_quant_config = @import("../kv_quant_config.zig");
 const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
@@ -17,6 +18,7 @@ const plan = @import("../tensor/plan/plan_api.zig");
 const sampler = @import("../sampler_types.zig");
 const sushi_trellis = @import("sushi_trellis");
 const tokenizer_mod = @import("../text_chat.zig").tokenizer;
+const tp = @import("../tp_types.zig");
 const transient_peak = @import("../transient_peak.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_types = @import("../trunk_types.zig");
@@ -729,6 +731,19 @@ pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, adap
     const tag = arch_config.tagOf(&t.config) orelse return null;
     const f = vtable.get(tag).runtime.apply_cache_bias orelse return null;
     return f(t.toOpaque(), bias, label, auto, adaptive, layout_key, has_disk_prefix);
+}
+
+/// `t`'s cache bias, for a round to give its verify rows their shifts (`BiasController.armRows`). Null where it picks
+/// nothing, and under tensor parallelism, whose followers must route alike but never see a confidence.
+pub fn cacheBiasCtrl(t: *Trunk) ?*expert_bias_ctrl.BiasController {
+    if (tp.on() or @import("../expert_plan_types.zig").shared().pick_tolerance > 0) return null;
+    if (t.expert_stream) |engine| {
+        const biased = !engine.plan.resident and @import("cooler_pipelines.zig").EnvelopeStreaming.engineBiasActive(engine);
+        return if (biased) &engine.bias_ctrl else null;
+    }
+    const tag = arch_config.tagOf(&t.config) orelse return null;
+    const f = vtable.get(tag).runtime.cache_bias_ctrl orelse return null;
+    return f(t.toOpaque());
 }
 
 // ============================================================================

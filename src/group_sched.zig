@@ -7,6 +7,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const arch_cooler = @import("arch/handle.zig");
+const BiasController = @import("expert_bias/controller.zig").BiasController;
 const bills_policy = @import("billing/policy.zig");
 const generate = @import("generate.zig");
 const group_policy = @import("group_spec_policy.zig");
@@ -1673,6 +1674,13 @@ pub fn verifyTickObsImmediate(kept: usize) bool {
     return kept == 0;
 }
 
+/// Gives a joined verify's rows their cache-bias shifts, slot after slot in the forward's order.
+fn armRowBias(xfm: *Trunk, perm: []const usize, final_rows: []const usize, prob_slices: []const []const f32) ?*BiasController {
+    const bias = arch_cooler.cacheBiasCtrl(xfm) orelse return null;
+    for (perm) |orig| bias.armRows(final_rows[orig], prob_slices[orig]);
+    return bias;
+}
+
 /// Comptime-parameterized grouped-speculation runtime shared across block-drafter architectures.
 ///
 /// Required `Traits` declarations:
@@ -2513,6 +2521,8 @@ pub fn Runtime(comptime Traits: type) type {
                 if (xfm.expert_stream) |engine| engine.breakdown().forward else 0
             else
                 0;
+            const row_bias = armRowBias(xfm, sc.perm[0..n], sc.final_rows[0..n], sc.prob_slices[0..n]);
+            errdefer if (row_bias) |b| b.disarmRows();
             const fwd_anchor = try Traits.forwardVerify(
                 xfm,
                 m,
@@ -2525,6 +2535,7 @@ pub fn Runtime(comptime Traits: type) type {
                 &rollback_reset,
                 sc.views[0..n],
             );
+            if (row_bias) |b| b.disarmRows();
             defer _ = mlx.mlx_array_free(fwd_anchor);
             // Capture streamed SSD fill telemetry for this exact verify forward before any post-verify
             // work runs (strictly null on full-resident loads).
@@ -3631,6 +3642,21 @@ test "group_sched: mixed copy and stage drafts keep ownership and confidence sep
     try std.testing.expectEqualSlices(f32, &.{0.8}, scope.confFor(1));
     scope.deinit();
     try std.testing.expect(freed);
+}
+
+test "group_sched: a joined verify's rows take the shifts of their own slot, in the forward's order" {
+    var xfm = @import("test_support.zig").testTrunk("");
+    _ = arch_cooler.fixtureHandle(&xfm);
+    const rows = [_]usize{ 1, 2, 3 };
+    const probs = [_][]const f32{ &.{}, &.{0.05}, &.{ 0.99, 0.99 } };
+    try std.testing.expectEqual(@as(?*BiasController, null), armRowBias(&xfm, &.{ 2, 0, 1 }, &rows, &probs));
+    var engine = @import("test_support.zig").testBiasedEngine(0.4);
+    xfm.expert_stream = &engine;
+    const bias = armRowBias(&xfm, &.{ 2, 0, 1 }, &rows, &probs).?;
+    var d: [6]f32 = undefined;
+    bias.rowDeltas(0.4, &d);
+    for (d, [_]bool{ true, true, false, false, false, true }) |delta, up| try std.testing.expectEqual(up, delta > 0.5);
+    try std.testing.expect(d[4] < 0.4);
 }
 
 test "group_sched: free widths preserve the piecewise allocation without template loss" {

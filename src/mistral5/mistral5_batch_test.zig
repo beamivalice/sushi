@@ -705,6 +705,8 @@ test "mistral5 expert_bias: dual-router ExpertBiasSpec (Nano vs Flash vs hybridP
     try t.expectEqualStrings("mistral5", arch_mod.expert_bias_token.arch);
     try t.expectEqual(preset.CacheBiasScale.unified, arch_mod.cache_bias_scale);
     try t.expectEqual(preset.CacheBiasScale.unified, arch_mod.expert_bias_token.preset_scale);
+    // The arch streams outside the shared engine, so a draft round finds its rows' controller by this hook.
+    try t.expect(arch_mod.runtime_traits.cache_bias_ctrl != null);
 
     // Unparsed config (no OwnConfig) yields null.
     const bare_cfg: ModelConfig = .{ .model_type = "mistral5" };
@@ -735,13 +737,16 @@ test "mistral5 expert_bias: dual-router ExpertBiasSpec (Nano vs Flash vs hybridP
     try t.expect(M5Config.ofPtr(&probe_cfg).?.hybridProbe());
     try t.expectEqual(@as(?contract.RouterScoreKind, null), arch_mod.ExpertBiasSpec.routerScoreKind(&probe_cfg));
 
-    // Router bias shape validation: Nano accepts [E] and [2*E]; Flash accepts ONLY [E].
-    try t.expect(moe_mod.routerBiasShapeFits(&.{512}, 512, true));
-    try t.expect(moe_mod.routerBiasShapeFits(&.{1024}, 512, true));
-    try t.expect(!moe_mod.routerBiasShapeFits(&.{1023}, 512, true));
-    try t.expect(!moe_mod.routerBiasShapeFits(&.{ 2, 512 }, 512, true));
-    try t.expect(moe_mod.routerBiasShapeFits(&.{512}, 512, false));
-    try t.expect(!moe_mod.routerBiasShapeFits(&.{1024}, 512, false));
+    // Router bias shape validation: Nano accepts [E] and [2*E]; Flash accepts ONLY [E]. A bias per row fits its own row count only.
+    try t.expect(moe_mod.routerBiasShapeFits(&.{512}, 512, true, 2));
+    try t.expect(moe_mod.routerBiasShapeFits(&.{1024}, 512, true, 2));
+    try t.expect(!moe_mod.routerBiasShapeFits(&.{1023}, 512, true, 2));
+    try t.expect(moe_mod.routerBiasShapeFits(&.{ 2, 1024 }, 512, true, 2));
+    try t.expect(!moe_mod.routerBiasShapeFits(&.{ 2, 1024 }, 512, true, 3));
+    try t.expect(!moe_mod.routerBiasShapeFits(&.{ 2, 1024 }, 512, true, 0));
+    try t.expect(moe_mod.routerBiasShapeFits(&.{512}, 512, false, 2));
+    try t.expect(moe_mod.routerBiasShapeFits(&.{ 2, 512 }, 512, false, 2));
+    try t.expect(!moe_mod.routerBiasShapeFits(&.{1024}, 512, false, 2));
 }
 
 test "mistral5 expert_bias: BiasController v4 key separation (Nano vs Flash), fillPackedBias (Nano), and fillLogitShiftBias (Flash)" {
@@ -882,8 +887,8 @@ test "mistral5 expert_bias: BiasController v4 key separation (Nano vs Flash), fi
     const tail_b0 = math.biasAnchorQ05(&tail_bias, &tail_scratch);
     var tail_packed: [2 * n_tail]f32 = undefined;
     math.fillPackedBias(&tail_cached, &tail_bias, tail_b0, preset.CacheBiasScale.unified.high, &tail_packed);
-    try t.expect(moe_mod.routerBiasShapeFits(&.{2 * n_tail}, n_tail, true));
-    try t.expect(!moe_mod.routerBiasShapeFits(&.{2 * n_tail}, n_tail, false));
+    try t.expect(moe_mod.routerBiasShapeFits(&.{2 * n_tail}, n_tail, true, 1));
+    try t.expect(!moe_mod.routerBiasShapeFits(&.{2 * n_tail}, n_tail, false, 1));
     for (0..n_tail) |e| {
         const from_packed = @mulAdd(f32, tail_scores[e], tail_packed[n_tail + e], tail_packed[e]);
         const from_apply = math.applyScoreBias(tail_scores[e], tail_bias[e], tail_b0, tail_cached[e] >= 0, preset.CacheBiasScale.unified.high, .positive_score_with_bias);

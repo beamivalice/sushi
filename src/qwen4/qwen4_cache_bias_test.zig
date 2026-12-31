@@ -151,6 +151,20 @@ test "qwen4 cache bias: bias 0 routes as no flag, a bias favours cached experts 
             try testing.expect(biased.decode != exact.decode);
             try testing.expect(biased.decode_fills < exact.decode_fills);
             try testing.expect(std.mem.indexOf(u8, biased.key orelse return error.TestUnexpectedResult, "-cbias3-") != null);
+
+            // A row whose token is wide open takes a small delta down to 0: its step reads what the exact one does.
+            const engine = ld.xfm.expert_stream.?;
+            engine.cache_bias = 0.3;
+            ld.config.overrides.expert_cache_bias = .{ .raw = 0.3 };
+            for ([_]bool{ false, true }) |open| {
+                if (open) engine.bias_ctrl.armRows(1, &.{0.0});
+                defer engine.bias_ctrl.disarmRows();
+                resetEngineCaches(engine);
+                try engine.fixSpecMaps();
+                var small = try runOnLoaded(&ld, dir, ids);
+                defer small.deinit();
+                try testing.expectEqual(open, small.decode_fills == exact.decode_fills);
+            }
         }
     }.run);
 }

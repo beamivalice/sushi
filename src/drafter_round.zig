@@ -735,6 +735,16 @@ pub fn Rounds(comptime A: type) type {
                 }
             }
             const logits = blk_lg: {
+                const row_bias = arch_cooler.cacheBiasCtrl(xfm);
+                if (row_bias) |b| {
+                    // A cut draft's confidence speaks for the last row, unless a grammar decides that one. A copied draft has
+                    // the rate at which the request's last copies held.
+                    const n_conf = if (block == null) 0 else @min(stage_conf_len, if (rows_masked) rows - 1 else rows);
+                    var p: [max_drafts]f32 = @splat(policy.copy_accept.probability(false));
+                    _ = policy.calibratedProbs(conf_buf[0..n_conf], &p);
+                    b.armRows(rows, p[0..@max(n_conf, rows - 1)]);
+                }
+                defer if (row_bias) |b| b.disarmRows();
                 defer if (comptime @hasDecl(A, "endVerifyMask")) {
                     if (verify_mask_active) A.endVerifyMask(xfm);
                 };
@@ -819,6 +829,7 @@ pub fn Rounds(comptime A: type) type {
                         policy.observeGroupedRound(conf_buf[0..stage_conf_len], @intCast(exact_rows), accepted);
                     }
                 } else if (copy_round) {
+                    policy.copy_accept.observe(rows - 1, accepted);
                     // The stage policy learns from stage blocks only: a wide copy verify would move its fitted row price.
                     if (burst_round) {
                         self.drafter_burst.observe(rows - 1, accepted, @max(burst_cap, rows - 1));
@@ -3103,6 +3114,7 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
         var conf_storage = [_]f32{ 6.0, -6.0, -6.0, -6.0, -6.0 };
         var accept_all: bool = true;
         var last_verify_rows: usize = 0;
+        var deltas: [max_verify_rows]f32 = @splat(0);
 
         pub fn draft(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !Draft {
             return .{ .ids = &ids_storage, .conf = &conf_storage };
@@ -3113,6 +3125,7 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
         }
         pub fn verify(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
             last_verify_rows = ids.len;
+            if (xfm.expert_stream) |engine| engine.bias_ctrl.rowDeltas(engine.cache_bias, deltas[0..ids.len]);
             const V: usize = 32;
             var logits_buf: [16 * V]f32 = @splat(-10.0);
             for (0..ids.len) |r| {
@@ -3226,16 +3239,21 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
     }.build;
 
     // 1. Agreeing d1 extends verify to 10 rows (1 + 9), calibrates only d1 (bin 10), leaves pruned bin 0 untouched.
+    //    Under a cache bias the first copied row goes by how the last copies held, not by the pruned draft's confidence.
     {
         BlindRoundAdapter.ids_storage = .{ 14, 15, 29, 29, 29, 29 };
         BlindRoundAdapter.conf_storage = .{ 6.0, -6.0, -6.0, -6.0, -6.0 };
         BlindRoundAdapter.accept_all = true;
         BlindRoundAdapter.last_verify_rows = 0;
+        var engine = @import("test_support.zig").testBiasedEngine(0.4);
+        xfm.expert_stream = &engine;
+        defer xfm.expert_stream = null;
         var gen = try initGen(&xfm, &cache, &moe_off, &empty_tok, prompt.items);
         defer gen.generated_ids.deinit(testing.allocator);
         defer gen.drafter_masks.deinit(testing.allocator);
         defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
 
+        gen.drafter_policy.copy_accept = .{ .hits = 4, .trials = 8 };
         const seen0_before = gen.drafter_policy.calib.seen[0];
         const hit0_before = gen.drafter_policy.calib.hit[0];
         const hit10_before = gen.drafter_policy.calib.hit[10];
@@ -3244,6 +3262,8 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
         defer testing.allocator.free(res.tokens);
 
         try testing.expectEqual(@as(usize, 10), BlindRoundAdapter.last_verify_rows);
+        const by_copies = @import("expert_bias/math.zig").rowShift(0.5, 1.0);
+        try testing.expectApproxEqAbs(0.4 + by_copies, BlindRoundAdapter.deltas[1], 0.01);
         try testing.expectEqual(@as(u32, 9), res.accepted_tokens);
         try testing.expectEqual(seen0_before, gen.drafter_policy.calib.seen[0]);
         try testing.expectEqual(hit0_before, gen.drafter_policy.calib.hit[0]);
@@ -3296,11 +3316,13 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
 
         const calib_seen_before = gen.drafter_policy.calib.seen;
         const calib_hit_before = gen.drafter_policy.calib.hit;
+        const held_before = gen.drafter_policy.copy_accept.probability(false);
         const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
         defer testing.allocator.free(res.tokens);
 
         try testing.expectEqual(@as(usize, 9), BlindRoundAdapter.last_verify_rows);
         try testing.expectEqual(@as(u32, 0), res.accepted_tokens);
+        try testing.expect(gen.drafter_policy.copy_accept.probability(false) < held_before);
         try testing.expectEqual(calib_seen_before, gen.drafter_policy.calib.seen);
         try testing.expectEqual(calib_hit_before, gen.drafter_policy.calib.hit);
         try testing.expectEqual(@as(u64, 1), gen.drafter_stats.copy_rounds);
@@ -4067,6 +4089,8 @@ test "drafter_round: survCutoff and verifyMaskTau preserve bit-exact greedy pari
         var corrupt_masked_tail: bool = false;
         var target_seq = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 0 };
         var pos: usize = 0;
+        var engine: ?*@import("expert_stream_types.zig").Engine = null;
+        var first_deltas: ?[3]f32 = null;
 
         fn reset() void {
             surv_tau = 0.0;
@@ -4078,6 +4102,7 @@ test "drafter_round: survCutoff and verifyMaskTau preserve bit-exact greedy pari
             end_mask_calls = 0;
             corrupt_masked_tail = false;
             pos = 0;
+            first_deltas = null;
         }
     };
 
@@ -4158,6 +4183,10 @@ test "drafter_round: survCutoff and verifyMaskTau preserve bit-exact greedy pari
         pub fn verify(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
             Harness.last_verify_rows = ids.len;
             const rows: usize = ids.len;
+            if (xfm.expert_stream) |engine| if (rows == 3 and Harness.first_deltas == null) {
+                Harness.first_deltas = @as([3]f32, @splat(0));
+                engine.bias_ctrl.rowDeltas(engine.cache_bias, &Harness.first_deltas.?);
+            };
             const V: usize = 8;
             var data: [6 * 8]f32 = @splat(-10.0);
             for (0..rows) |r| {
@@ -4230,6 +4259,7 @@ test "drafter_round: survCutoff and verifyMaskTau preserve bit-exact greedy pari
 
             var xfm = @import("test_support.zig").testTrunk("");
             xfm.s = st;
+            xfm.expert_stream = Harness.engine;
             _ = @import("arch/handle.zig").fixtureHandle(&xfm);
             var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
             defer cache.deinit();
@@ -4285,6 +4315,17 @@ test "drafter_round: survCutoff and verifyMaskTau preserve bit-exact greedy pari
     try testing.expectEqual(@as(usize, 3), opt1.first_verify_rows);
     try testing.expectEqual(@as(usize, 0), opt1.begin_calls);
     try testing.expectEqualSlices(u32, base.emitted[0..base.len], opt1.emitted[0..opt1.len]);
+
+    //    Under a cache bias those rows carry their drafts' confidence, the last one the cut draft's, for that verify only.
+    {
+        var engine = @import("test_support.zig").testBiasedEngine(0.4);
+        Harness.engine = &engine;
+        defer Harness.engine = null;
+        _ = try runGreedy(s, 0.12, 0.0, .off, false);
+        const d = Harness.first_deltas.?;
+        try testing.expect(d[0] > 0.4 and d[1] > d[0] and d[2] < 0.4);
+        try testing.expectEqual(@as(usize, 0), engine.bias_ctrl.rows_armed);
+    }
 
     // 3. Option 2 (verifyMaskTau = 0.12 on fixed 6-row verify with CORRUPTED masked tail logits):
     //    arms mask at exact_rows=3, disarms cleanly (begin==end), NEVER accepts corrupted tail rows,

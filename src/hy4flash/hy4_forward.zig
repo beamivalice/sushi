@@ -680,7 +680,7 @@ pub fn routeMapped(o: *Ops, x: Arr, w: Router, k: c_int, scale: f32, map: ?Arr) 
     return routeMappedFromLogits(o, logits, w, k, scale, map);
 }
 
-/// Routes precomputed `[T, E]` f32 `logits` using `w.bias` (`[E]` plain or `[2*E]` packed `[eff_bias, mult]`).
+/// Routes precomputed `[T, E]` f32 `logits` using `w.bias` (`[E]` plain or `[2*E]` packed `[eff_bias, mult]`, one row or `T`).
 pub fn routeFromLogits(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32) !Routed {
     return (try routeMappedFromLogits(o, logits, w, k, scale, null)).routed;
 }
@@ -707,9 +707,11 @@ fn routeFrom(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32) !Routed {
     const scores = try o.unary(.sigmoid, logits);
     const e_dim = api.getShape(logits)[1];
     const bias_f32 = try o.cast(w.bias, .float32);
-    const choice = if (api.size(w.bias) == @as(usize, @intCast(e_dim)) * 2) blk: {
-        const eff_bias = try o.slice(bias_f32, 0, 0, e_dim);
-        const mult = try o.slice(bias_f32, 0, e_dim, e_dim * 2);
+    const b_shape = api.getShape(w.bias);
+    const choice = if (b_shape[b_shape.len - 1] == e_dim * 2) blk: {
+        const axis = b_shape.len - 1;
+        const eff_bias = try o.slice(bias_f32, axis, 0, e_dim);
+        const mult = try o.slice(bias_f32, axis, e_dim, e_dim * 2);
         break :blk try o.binary(.add, try o.binary(.mul, scores, mult), eff_bias);
     } else try o.binary(.add, scores, bias_f32);
     const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, choice), k - 1, -1));
