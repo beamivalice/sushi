@@ -47,7 +47,7 @@ const Packed = struct {
 };
 
 fn fillLogits(a: std.mem.Allocator, m: *dsv41_model.Model) !void {
-    const rows: usize = @intCast(cfg_mod.ring_slack);
+    const rows: usize = @intCast(@max(m.logits_rows, cfg_mod.ring_slack));
     const vocab: usize = m.cfg.vocab;
     const host = try a.alloc(f32, rows * vocab);
     defer a.free(host);

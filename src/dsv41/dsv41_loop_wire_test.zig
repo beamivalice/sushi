@@ -3549,10 +3549,10 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
                 _ = mlx.mlx_array_free(lp);
             }
             const st = (try dsv41_model.currentState(m)).?;
-            // q=0 backbone rings keep full cfg.window + ring_slack; extra_rings cap at 4 + ring_slack!
-            try testing.expectEqual(m.cfg.window + dsv41_config.ring_slack, st.layers[6].win.cap);
-            try testing.expectEqual(@as(usize, 4) + dsv41_config.ring_slack, st.extra_rings[0].win.cap);
-            try testing.expectEqual(@as(usize, 4) + dsv41_config.ring_slack, st.verify_extra_rings[0].cap);
+            // q=0 backbone rings keep full cfg.window + verifySlack; extra_rings cap at 4 + verifySlack!
+            try testing.expectEqual(m.cfg.window + m.verifySlack(), st.layers[6].win.cap);
+            try testing.expectEqual(@as(usize, 4) + m.verifySlack(), st.extra_rings[0].win.cap);
+            try testing.expectEqual(@as(usize, 4) + m.verifySlack(), st.verify_extra_rings[0].cap);
             const expected_drop = @as(u64, st.extra_rings.len) * (m.cfg.window - 4) * m.cfg.head_dim * dsv41_config.act_bytes;
             try testing.expectEqual(base_state_bytes - expected_drop, dsv41_store.stateBytes(st));
             try testing.expect(dsv41_store.heldBytes(st) <= base_held_bytes);

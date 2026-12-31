@@ -238,8 +238,11 @@ test "dsv41 queries: a decode token (DSV41_TINY, DSV41_STQ_TINY)" {
             // layers; fused STQ decode attention checks array metadata once per layer). The Engram gate reads no width,
             // `downFinishReduceSharedExpand` folds `hcExpand` directly into the routed finish reduce (-5 queries/layer,
             // -40/token on `DSV41_STQ_TINY` `folds=true`, #493), `projectRowsKernel` reuses `x_dt` (-1 query/call,
-            // -2/token on `DSV41_STQ_TINY`), and TP1 indexer known-reach skips `need_lt` (-2/token).
-            const want: [6]u64 = if (is_tiny) .{ 1230, 1265, 1236, 1265, 1236, 1265 } else if (folds) .{ 2741, 2795, 2747, 2795, 2747, 2795 } else .{ 2701, 2755, 2707, 2755, 2707, 2755 };
+            // -2/token on `DSV41_STQ_TINY`), TP1 indexer known-reach skips `need_lt` (-2/token), witnessed
+            // `NormedRingPlan` drops the duplicate `normedRingFits` check (-6 queries/layer across 7 ring-owning layers,
+            // -42/token on `DSV41_STQ_TINY`, #1547), and `moe` reads `dim(h, 0)` once (-2 queries/layer, -16/token on
+            // `DSV41_STQ_TINY`).
+            const want: [6]u64 = if (is_tiny) .{ 1230, 1265, 1236, 1265, 1236, 1265 } else if (folds) .{ 2683, 2737, 2689, 2737, 2689, 2737 } else .{ 2643, 2697, 2649, 2697, 2649, 2697 };
             try testing.expectEqual(want, got);
         }
     }

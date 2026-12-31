@@ -545,14 +545,8 @@ const WideRun = struct {
     }
 };
 
-fn stateHash(m: *@import("dsv41_model.zig").Model) ![32]u8 {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    try dsv41_prefix.stateDigest(m, &h, m.s);
-    return h.finalResult();
-}
-
-/// `stateHash` over what a later pass reads: of a decoder layer's window ring only the last `window` positions, as a
-/// state-only chunk leaves the ring's `ring_slack` rows as an earlier pass wrote them (dsv41-arch, state-only chunks).
+/// State digest over what a later pass reads: of each backbone layer's window ring only the last `window` live
+/// positions (independent of `verify_slack` ring capacity and unused slack rows left by state-only chunks).
 fn liveStateHash(m: *@import("dsv41_model.zig").Model) ![32]u8 {
     const dsv41_model = @import("dsv41_model.zig");
     const restore_dump = @import("../restore_dump.zig");
@@ -565,14 +559,14 @@ fn liveStateHash(m: *@import("dsv41_model.zig").Model) ![32]u8 {
     try dsv41_snapshot.captureStateShared(m, slots);
     defer for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
     for (slots, 0..) |sl, i| for (sl, 0..) |x, k| {
-        const ring = k == 0 and i % 2 == 0 and i < 2 * m.cfg.layers and i / 2 >= m.ced_split.?;
+        const ring = k == 0 and i % 2 == 0 and i < 2 * m.cfg.layers;
         if (!ring) {
             try restore_dump.feedArray(&h, x, m.s);
             continue;
         }
         const cap = mlx.getShape(x)[0];
         const w = mlx.getShape(x)[1];
-        for (n - m.cfg.window..n) |pos| {
+        for (n -| m.cfg.window..n) |pos| {
             const r: c_int = @intCast(pos % @as(usize, @intCast(cap)));
             var row = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(row);
@@ -605,7 +599,7 @@ fn wideRun(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32, chunks: []con
         try run.logits.appendSlice(a, (mlx.mlx_array_data_float32(lg) orelse return error.NoLogits)[0..m.cfg.vocab]);
     }
     run.prefill_dispatches = mlx.engine.stats().dispatches - dispatches;
-    run.prefill_digest = try stateHash(m);
+    run.prefill_digest = try liveStateHash(m);
     ctx.ahead_min_rows = 0;
     for (0..steps) |_| {
         try run.tokens.append(a, tok);
@@ -613,7 +607,7 @@ fn wideRun(a: std.mem.Allocator, xfm: *Trunk, prompt: []const u32, chunks: []con
         defer _ = mlx.mlx_array_free(lg);
         tok = try argmaxHost(xfm, lg);
     }
-    run.final_digest = try stateHash(m);
+    run.final_digest = try liveStateHash(m);
     return run;
 }
 
@@ -1449,7 +1443,7 @@ fn roundMixBytes(a: std.mem.Allocator, fx: *EngineFixture, prompt: []const u32, 
         try out.appendSlice(a, std.mem.sliceAsBytes(d.ids));
         try out.appendSlice(a, std.mem.sliceAsBytes(d.conf));
     }
-    try out.appendSlice(a, &(try stateHash(m)));
+    try out.appendSlice(a, &(try liveStateHash(m)));
     return out;
 }
 /// `imagePromptBytes` with the image ids at `spans`, which take `rows` in order.
@@ -1756,7 +1750,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
         defer all.deinit(a);
         try all.appendSlice(a, &prompt);
         try all.appendSlice(a, gen.generated_ids.items);
-        const st = try hc.commitWithRing(&cache, all.items, false, 0, 0, null, null,  null, prompt.len, .{});
+        const st = try hc.commitWithRing(&cache, all.items, false, 0, 0, null, null, null, prompt.len, .{});
         try testing.expect(st == .disk_only);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -4398,15 +4392,25 @@ test "dsv41 generator: copy rounds keep greedy text the serial decode's, whole o
     // Copy rounds keep to the widest verify whose rows are the serial step's (`Model.exactVerifyRows`).
     // The lookup context is the prompt, the output the model is about to write, and the prompt again: the generated
     // tail then matches the output's start, and the copy is the model's own continuation. `wrong_every` spoils drafts.
-    const Case = struct { spoil: usize, suffix: ?usize = null, kept: f32 = 5, whole: u8 = 0, agrees: ?usize = null, first_drafts: ?u32 = null };
+    const widest_cap: u32 = @intCast(dsv41_state.modelOf(xfm).?.exactVerifyRows() - 1);
+    const Case = struct {
+        spoil: usize,
+        suffix: ?usize = null,
+        burst_window: u16 = 15,
+        burst_cooldown: u8 = 0,
+        agrees: ?usize = null,
+        first_drafts: ?u32 = null,
+    };
     for ([_]Case{
         .{ .spoil = 0 },
         .{ .spoil = 7, .suffix = 4, .agrees = 6, .first_drafts = 6 },
         .{ .spoil = 7, .suffix = 4, .agrees = 3, .first_drafts = 0 },
         .{ .spoil = 11 },
-        .{ .spoil = 7, .suffix = 22, .whole = 2, .first_drafts = 7 },
+        .{ .spoil = 7, .suffix = 22, .first_drafts = @min(widest_cap, 15) },
+        .{ .spoil = 7, .suffix = 12, .first_drafts = @min(widest_cap, 11) },
         .{ .spoil = 7, .suffix = 18, .agrees = 3, .first_drafts = 0 },
-        .{ .spoil = 11, .kept = 0, .first_drafts = 2 },
+        .{ .spoil = 11, .burst_window = 7, .first_drafts = @min(widest_cap, 7) },
+        .{ .spoil = 11, .burst_cooldown = 1, .first_drafts = 0 },
         .{ .spoil = 7, .suffix = 6, .first_drafts = 0 },
     }) |case| {
         const wrong_every = case.spoil;
@@ -4430,8 +4434,8 @@ test "dsv41 generator: copy rounds keep greedy text the serial decode's, whole o
         var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true, .lookup_prompt = ctx });
         defer gen.deinit(a);
         gen.drafter_copy = true;
-        gen.drafter_copy_backoff.kept = case.kept;
-        gen.drafter_copy_backoff.whole = case.whole;
+        gen.drafter_burst.window = case.burst_window;
+        gen.drafter_burst.cooldown = case.burst_cooldown;
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(a);
         while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
@@ -4734,7 +4738,7 @@ test "dsv41 engine: a write-through or a restore that fails and is handled leave
         cps[0] = (try dsv41_prefix.captureCheckpoint(a, &fx.xfm, &ctx, point, true)).?;
         dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
         try dsv41_prefix.markRows(ctx.cache, @import("dsv41_model.zig").stateStream(m));
-        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps,  null);
+        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps, null);
         hc.flushPendingDisk(fx.xfm.s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
@@ -4812,7 +4816,7 @@ test "dsv41 engine: a Cooler load writes a restore point to the SSD tier and res
         dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
         try testing.expect(cps[0].isReleased());
         try testing.expect(hc.disk.?.points_hold_state);
-        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps,  null);
+        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps, null);
         hc.flushPendingDisk(fx.xfm.s);
         hc.disk.?.drainWriter();
         c.end("a 512-row restore point written to the SSD tier");
@@ -6002,7 +6006,7 @@ test "dsv41 engine: a RAM entry restored twice on a Cooler load continues like c
     var cache = try KVCache.initWithConfig(a, m.cfg.layers, dense);
     defer cache.deinit();
     cache.step = first.len;
-    _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a),  null);
+    _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a), null);
     var next: [40]u32 = undefined;
     partingPrompt(fx, first, &next);
     var cold = try coldContinue(a, fx, &next);
@@ -6909,7 +6913,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
             try testing.expectEqual(p.narrow, p.narrow.max(single_n));
             try testing.expectEqual(wide, wide.max(single_w));
             try testing.expect(dsv.dryGreedyHeadsForTestPtr().* > greedy_heads);
-            for ([_]plans.Phase{ .draft, .draft_batch, .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.shardedProbesForTestPtr().*[@intFromEnum(phase)] > previous[@intFromEnum(phase)]);
+            for ([_]plans.Phase{ .draft, .draft_batch, .joined, .finish_verify, .finish_verify_joined }) |phase| try testing.expect(plans.shardedProbesForTestPtr().*[@backingInt(phase)] > previous[@backingInt(phase)]);
         }
         m.recorded = null;
         m.plans = p;
@@ -7407,7 +7411,7 @@ test "dsv41 generator: head-less lookup rounds keep greedy text the serial decod
         try mlx.check(mlx.mlx_array_eval(pref));
         const st_lookup = try dsv41_model.ensureState(m);
         try testing.expectEqual(@as(usize, 0), st_lookup.ds.len);
-        try testing.expectEqual(@as(usize, m.cfg.window + dsv41_config.ring_slack), st_lookup.layers[0].win.cap);
+        try testing.expectEqual(@as(usize, m.cfg.window + m.verifySlack()), st_lookup.layers[0].win.cap);
         try testing.expectEqual(@as(usize, 2 * m.cfg.layers), dsv41_snapshot.slotCount(m));
 
         var cp = try dsv41_prefix.capture(a, m, prompt.len);
@@ -7440,7 +7444,7 @@ test "dsv41 generator: head-less lookup rounds keep greedy text the serial decod
         try dsv41_prefix.restore(m, &cp, prompt);
         const st_mtp = try dsv41_model.ensureState(m);
         try testing.expectEqual(@as(usize, m.cfg.n_mtp), st_mtp.ds.len);
-        try testing.expectEqual(@as(usize, m.cfg.window + dsv41_config.ring_slack), st_mtp.layers[0].win.cap);
+        try testing.expectEqual(@as(usize, m.cfg.window + m.verifySlack()), st_mtp.layers[0].win.cap);
         const next_mtp = try dsv41_model.extend(m, &.{serial.items[0]}, .last);
         defer _ = mlx.mlx_array_free(next_mtp);
         try mlx.check(mlx.mlx_array_eval(next_mtp));
