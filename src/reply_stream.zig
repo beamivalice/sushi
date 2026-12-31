@@ -2771,3 +2771,73 @@ test "text_chat seam: disabled cache puts no-op safely and ReplyStream frees box
     _ = try stream.pushChunk(arena.allocator(), null, "hi", false);
     stream.deinit(arena.allocator());
 }
+
+test "reply_stream: bare JSON with escaped keys settles as a tool call without content leak" {
+    const a = testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\"}}}]";
+    const Case = struct { raw: []const u8, path: []const u8 };
+    const cases = [_]Case{
+        .{ .raw = "{\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}", .path = "a.txt" },
+        .{ .raw = "{\"\\u0061rguments\":{\"path\":\"b.txt\"},\"n\\u0061me\":\"read_file\"}", .path = "b.txt" },
+    };
+    for (cases) |c| {
+        for ([_]usize{ 1, 7 }) |step| {
+            var rs = ReplyStream.init(.{
+                .reading = .text,
+                .prompt_opened_think = false,
+                .enable_thinking = false,
+                .has_tools = true,
+                .tools_json = tools,
+            });
+            defer rs.deinit(a);
+            var streamed_content: std.ArrayList(u8) = .empty;
+            defer streamed_content.deinit(a);
+            var off: usize = 0;
+            while (off < c.raw.len) {
+                const end = @min(off + step, c.raw.len);
+                for (try rs.pushChunk(a, null, c.raw[off..end], false)) |ev| switch (ev) {
+                    .content_delta => |d| try streamed_content.appendSlice(a, d),
+                    else => {},
+                };
+                off = end;
+            }
+            try testing.expectEqualStrings("", streamed_content.items);
+            var gs = try rs.settleGated(a, null, null, "stop", null);
+            defer gs.deinit(a);
+            const settled = gs.settled orelse return error.ExpectedToolCall;
+            const tool_reply = settled.reply orelse return error.ExpectedToolCall;
+            try testing.expectEqual(@as(usize, 1), tool_reply.calls.len);
+            try testing.expectEqualStrings("read_file", tool_reply.calls[0].name);
+            try testing.expectEqualStrings("tool_calls", gs.finish_reason);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, tool_reply.calls[0].arguments, .{});
+            defer parsed.deinit();
+            try testing.expectEqualStrings(c.path, parsed.value.object.get("path").?.string);
+        }
+    }
+    {
+        const raw = "{\"n\\u0041me\":\"read_file\",\"arguments\":{}}";
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+        });
+        defer rs.deinit(a);
+        var streamed_content: std.ArrayList(u8) = .empty;
+        defer streamed_content.deinit(a);
+        for (try rs.pushChunk(a, null, raw, false)) |ev| switch (ev) {
+            .content_delta => |d| try streamed_content.appendSlice(a, d),
+            else => {},
+        };
+        var gs = try rs.settleGated(a, null, null, "stop", null);
+        defer gs.deinit(a);
+        for (gs.events) |ev| switch (ev) {
+            .content_delta => |d| try streamed_content.appendSlice(a, d),
+            else => {},
+        };
+        try testing.expect(gs.settled.?.reply == null);
+        try testing.expectEqualStrings("stop", gs.finish_reason);
+        try testing.expectEqualStrings(raw, streamed_content.items);
+    }
+}

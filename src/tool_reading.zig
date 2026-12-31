@@ -1309,6 +1309,84 @@ fn bareJsonPrefixHold(buf: []const u8) BareJsonVerdict {
     return .none;
 }
 
+const BareJsonKeyEsc = enum { none, after_backslash, unicode };
+
+const BareJsonKeyStep = enum { cont, key_closed, rejected };
+
+fn bareJsonKeyStart(self: anytype) void {
+    self.key_len = 0;
+    self.key_is_name = false;
+    self.key_esc = .none;
+    self.key_hex = 0;
+    self.key_hex_len = 0;
+}
+
+fn bareJsonKeyAppend(self: anytype, byte: u8) BareJsonKeyStep {
+    if (self.key_len >= self.key_buf.len) return .rejected;
+    self.key_buf[self.key_len] = byte;
+    self.key_len += 1;
+    if (!BareJsonCandidate.keyPrefixAllowed(self.key_buf[0..self.key_len])) return .rejected;
+    return .cont;
+}
+
+/// Key byte transition shared by `BareJsonCandidate` and its scalar reference: JSON-decodes
+/// key bytes before the allowlist prefix check, consuming one raw byte per step.
+fn bareJsonKeyByte(self: anytype, c: u8) BareJsonKeyStep {
+    switch (self.key_esc) {
+        .after_backslash => {
+            if (c == 'u') {
+                self.key_esc = .unicode;
+                self.key_hex = 0;
+                self.key_hex_len = 0;
+                return .cont;
+            }
+            const decoded: u8 = switch (c) {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'b' => 0x08,
+                'f' => 0x0c,
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                else => return .rejected,
+            };
+            self.key_esc = .none;
+            return bareJsonKeyAppend(self, decoded);
+        },
+        .unicode => {
+            const digit = std.fmt.charToDigit(c, 16) catch return .rejected;
+            self.key_hex = self.key_hex * 16 + digit;
+            self.key_hex_len += 1;
+            if (self.key_hex_len < 4) return .cont;
+            const code = self.key_hex;
+            self.key_esc = .none;
+            // Every allowlisted key is ASCII, so a non-ASCII code point can never prefix-match.
+            if (code > 0x7f) return .rejected;
+            return bareJsonKeyAppend(self, @intCast(code));
+        },
+        .none => {},
+    }
+    if (c == '\\') {
+        self.key_esc = .after_backslash;
+        return .cont;
+    }
+    if (c == '"') {
+        const key = self.key_buf[0..self.key_len];
+        if (std.mem.eql(u8, key, "name")) {
+            self.key_is_name = true;
+            return .key_closed;
+        }
+        if (std.mem.eql(u8, key, "arguments") or std.mem.eql(u8, key, "parameters")) {
+            self.seen_payload_key = true;
+            return .key_closed;
+        }
+        if (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "type")) return .key_closed;
+        return .rejected;
+    }
+    return bareJsonKeyAppend(self, c);
+}
+
 /// Shared incremental bare-JSON tool-call candidate scanner at L2 (`tool_reading.zig`).
 /// Used by both streaming `ToolHoldScan` (`think_tags.zig`) and batch `appendBareJsonCalls`
 /// (`tool_calls/json_repair.zig`) so untagged JSON objects agree identically across stream
@@ -1344,6 +1422,9 @@ pub const BareJsonCandidate = struct {
     key_buf: [64]u8 = undefined,
     key_len: u8 = 0,
     key_is_name: bool = false,
+    key_esc: BareJsonKeyEsc = .none,
+    key_hex: u16 = 0,
+    key_hex_len: u8 = 0,
     seen_payload_key: bool = false,
     meta_bytes: usize = 0,
     val_depth: usize = 0,
@@ -1446,35 +1527,17 @@ pub const BareJsonCandidate = struct {
                 .expect_key_or_end => {
                     if (isJsonWs(c)) continue;
                     if (c == '"') {
-                        self.key_len = 0;
-                        self.key_is_name = false;
+                        bareJsonKeyStart(self);
                         self.escape = false;
                         self.state = .in_key;
                     } else {
                         return self.reject();
                     }
                 },
-                .in_key => {
-                    if (self.escape or c == '\\') return self.reject();
-                    if (c == '"') {
-                        const key = self.key_buf[0..self.key_len];
-                        if (std.mem.eql(u8, key, "name")) {
-                            self.key_is_name = true;
-                            self.state = .expect_colon;
-                        } else if (std.mem.eql(u8, key, "arguments") or std.mem.eql(u8, key, "parameters")) {
-                            self.seen_payload_key = true;
-                            self.state = .expect_colon;
-                        } else if (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "type")) {
-                            self.state = .expect_colon;
-                        } else {
-                            return self.reject();
-                        }
-                    } else {
-                        if (self.key_len >= self.key_buf.len) return self.reject();
-                        self.key_buf[self.key_len] = c;
-                        self.key_len += 1;
-                        if (!keyPrefixAllowed(self.key_buf[0..self.key_len])) return self.reject();
-                    }
+                .in_key => switch (bareJsonKeyByte(self, c)) {
+                    .cont => {},
+                    .key_closed => self.state = .expect_colon,
+                    .rejected => return self.reject(),
                 },
                 .expect_colon => {
                     if (isJsonWs(c)) continue;
@@ -1856,6 +1919,9 @@ const BareJsonCandidateScalarRef = struct {
     key_buf: [64]u8 = undefined,
     key_len: u8 = 0,
     key_is_name: bool = false,
+    key_esc: BareJsonKeyEsc = .none,
+    key_hex: u16 = 0,
+    key_hex_len: u8 = 0,
     seen_payload_key: bool = false,
     meta_bytes: usize = 0,
     val_depth: usize = 0,
@@ -1895,8 +1961,7 @@ const BareJsonCandidateScalarRef = struct {
                 .expect_key_or_end => {
                     if (isJsonWs(c)) continue;
                     if (c == '"') {
-                        self.key_len = 0;
-                        self.key_is_name = false;
+                        bareJsonKeyStart(self);
                         self.escape = false;
                         self.state = .in_key;
                     } else {
@@ -1904,37 +1969,13 @@ const BareJsonCandidateScalarRef = struct {
                         return .none;
                     }
                 },
-                .in_key => {
-                    if (self.escape or c == '\\') {
+                .in_key => switch (bareJsonKeyByte(self, c)) {
+                    .cont => {},
+                    .key_closed => self.state = .expect_colon,
+                    .rejected => {
                         self.verdict = .none;
                         return .none;
-                    }
-                    if (c == '"') {
-                        const key = self.key_buf[0..self.key_len];
-                        if (std.mem.eql(u8, key, "name")) {
-                            self.key_is_name = true;
-                            self.state = .expect_colon;
-                        } else if (std.mem.eql(u8, key, "arguments") or std.mem.eql(u8, key, "parameters")) {
-                            self.seen_payload_key = true;
-                            self.state = .expect_colon;
-                        } else if (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "type")) {
-                            self.state = .expect_colon;
-                        } else {
-                            self.verdict = .none;
-                            return .none;
-                        }
-                    } else {
-                        if (self.key_len >= self.key_buf.len) {
-                            self.verdict = .none;
-                            return .none;
-                        }
-                        self.key_buf[self.key_len] = c;
-                        self.key_len += 1;
-                        if (!BareJsonCandidate.keyPrefixAllowed(self.key_buf[0..self.key_len])) {
-                            self.verdict = .none;
-                            return .none;
-                        }
-                    }
+                    },
                 },
                 .expect_colon => {
                     if (isJsonWs(c)) continue;
@@ -2191,4 +2232,85 @@ test "streaming [TOOL_CALLS] waits for a delimiter or prose" {
     }
     try std.testing.expectEqual(MarkupScan.none, markupScanStreaming(.text, "[TOOL_CALLS] in prose"));
     try std.testing.expectEqual(MarkupScan{ .cut = 0 }, markupScanStreaming(.text, "[TOOL_CALLS]foo[ARGS]{}"));
+}
+
+test "BareJsonCandidate decodes JSON-escaped keys and rejects non-allowlisted or malformed escapes" {
+    const testing = std.testing;
+    const check = struct {
+        fn run(buf: []const u8, final: BareJsonVerdict) !void {
+            for ([_]usize{ 1, 7, 16, buf.len + 1 }) |step| {
+                var opt: BareJsonCandidate = .{};
+                var ref: BareJsonCandidateScalarRef = .{};
+                var n: usize = 0;
+                while (n < buf.len) {
+                    n = @min(buf.len, n + step);
+                    const got = opt.advance(buf[0..n], 0);
+                    const want = ref.advance(buf[0..n], 0);
+                    try std.testing.expectEqual(want, got);
+                    try std.testing.expectEqual(ref.meta_bytes, opt.meta_bytes);
+                    try std.testing.expectEqual(ref.cursor, opt.cursor);
+                }
+                try std.testing.expectEqual(final, opt.verdict);
+                try std.testing.expectEqual(final, ref.verdict);
+            }
+        }
+    }.run;
+
+    const positives = [_][]const u8{
+        "{\"n\\u0061me\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}",
+        "{\"\\u006Eame\":\"read_file\",\"arguments\":{}}",
+        "{\"\\u0061rguments\":{\"path\":\"a.txt\"},\"name\":\"read_file\"}",
+        "{\"\\u0070arameters\":{\"path\":\"a.txt\"},\"name\":\"read_file\"}",
+        "{\"\\u0069d\":\"call_1\",\"\\u0074ype\":\"function\",\"name\":\"read_file\",\"arguments\":{}}",
+    };
+    for (positives) |obj| {
+        try testing.expectEqual(true, isBareJsonCandidate(obj));
+        try check(obj, .call);
+    }
+
+    const negatives = [_][]const u8{
+        "{\"n\\u0041me\":\"read_file\",\"arguments\":{}}",
+        "{\"n\\u00e9me\":\"read_file\",\"arguments\":{}}",
+        "{\"n\\u12xzme\":\"read_file\",\"arguments\":{}}",
+        "{\"n\\u006\":\"read_file\",\"arguments\":{}}",
+        "{\"n\\qme\":\"read_file\",\"arguments\":{}}",
+        "{\"n\\name\":\"read_file\",\"arguments\":{}}",
+        "{\"na\\u0078e\":\"read_file\",\"arguments\":{}}",
+        "{\"na\\\"me\":\"read_file\",\"arguments\":{}}",
+        "{\"na\\\\me\":\"read_file\",\"arguments\":{}}",
+        "{\"n\\uD800me\":\"read_file\",\"arguments\":{}}",
+    };
+    for (negatives) |obj| {
+        try testing.expectEqual(false, isBareJsonCandidate(obj));
+        try check(obj, .none);
+    }
+}
+
+test "BareJsonCandidate meta_bytes counts raw escaped-key bytes at the 256-byte cap" {
+    const check = struct {
+        fn run(pad_len: usize, want: BareJsonVerdict, want_meta: usize) !void {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(std.testing.allocator);
+            try buf.appendSlice(std.testing.allocator, "{\"id\":\"");
+            try buf.appendNTimes(std.testing.allocator, 'x', pad_len);
+            try buf.appendSlice(std.testing.allocator, "\",\"n\\u0061me\":\"f\"}");
+            for ([_]usize{ 1, 7, 16, buf.items.len + 1 }) |step| {
+                var opt: BareJsonCandidate = .{};
+                var ref: BareJsonCandidateScalarRef = .{};
+                var n: usize = 0;
+                while (n < buf.items.len) {
+                    n = @min(buf.items.len, n + step);
+                    const got = opt.advance(buf.items[0..n], 0);
+                    const want_v = ref.advance(buf.items[0..n], 0);
+                    try std.testing.expectEqual(want_v, got);
+                    try std.testing.expectEqual(ref.meta_bytes, opt.meta_bytes);
+                    try std.testing.expectEqual(ref.cursor, opt.cursor);
+                }
+                try std.testing.expectEqual(want, opt.verdict);
+                try std.testing.expectEqual(want_meta, opt.meta_bytes);
+            }
+        }
+    }.run;
+    try check(235, .call, 256);
+    try check(236, .none, 257);
 }
