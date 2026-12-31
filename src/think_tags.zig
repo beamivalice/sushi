@@ -580,9 +580,13 @@ pub const ContentStream = struct {
         return rest;
     }
 
-    /// A thought opens: the part so far ends, and its withheld whitespace is cut as the split trims the part.
+    /// A thought opens: on `mark.on` cut only the part's withheld newline/space tail as `trimSpans` does, keeping other tails pending.
     pub fn endPart(self: *ContentStream) void {
-        self.held.clearRetainingCapacity();
+        if (self.mark.on) {
+            self.held.items.len = std.mem.trimEnd(u8, self.held.items, "\n ").len;
+        } else {
+            self.held.clearRetainingCapacity();
+        }
         self.lead = true;
         self.span = .{};
         self.partial_len = 0;
@@ -623,24 +627,45 @@ pub const ContentStream = struct {
             try self.held.appendSlice(allocator, tt);
             return .hold;
         }
+        const mark_on = self.mark.on;
         const body = if (self.lead) std.mem.trimStart(u8, tt, "\n ") else tt;
-        const text = body[0..std.mem.trimEnd(u8, body, "\n ").len];
-        self.out.clearRetainingCapacity();
+        const text = body[0..std.mem.trimEnd(u8, body, if (mark_on) "\n \t\r" else "\n ").len];
         const join = self.lead and self.started;
-        if (join) try self.out.appendSlice(allocator, content_join);
         self.lead = false;
         self.started = true;
-        try self.out.appendSlice(allocator, self.held.items);
+        if (mark_on and text.len == 0) {
+            // Pure tab/CR runs stay in the pending tail instead of closing a part's leading join early.
+            if (join) try self.held.appendSlice(allocator, content_join);
+            try self.held.appendSlice(allocator, body);
+            return .hold;
+        }
+        self.out.clearRetainingCapacity();
+        if (mark_on) {
+            // `held` can carry a prior part's kept tab/CR tail, which precedes `content_join` in the non-stream join.
+            try self.out.appendSlice(allocator, self.held.items);
+            if (join) try self.out.appendSlice(allocator, content_join);
+        } else {
+            if (join) try self.out.appendSlice(allocator, content_join);
+            try self.out.appendSlice(allocator, self.held.items);
+        }
         self.held.clearRetainingCapacity();
         try self.out.appendSlice(allocator, text);
         try self.held.appendSlice(allocator, body[text.len..]);
-        if (!self.mark.on) return .{ .send = self.out.items };
+        if (!mark_on) return .{ .send = self.out.items };
         try self.unsent.appendSlice(allocator, self.out.items);
         const n = self.mark.sendable(self.reading, self.unsent.items);
         self.out.clearRetainingCapacity();
         try self.out.appendSlice(allocator, self.unsent.items[0..n]);
         self.unsent.replaceRangeAssumeCapacity(0, if (self.mark.cut) self.unsent.items.len else n, &.{});
         return if (n == 0) .hold else .{ .send = self.out.items };
+    }
+
+    /// Flush markup-window holds at an interior thought boundary while part-tail `self.held` stays pending.
+    pub fn finishPart(self: *ContentStream, allocator: std.mem.Allocator) ![]const u8 {
+        self.out.clearRetainingCapacity();
+        try self.out.appendSlice(allocator, self.unsent.items[0..self.mark.final(self.reading, self.unsent.items)]);
+        self.unsent.clearRetainingCapacity();
+        return self.out.items;
     }
 
     /// The reply ended outside a thought: the withheld whitespace ships, unless the non-stream reply trims

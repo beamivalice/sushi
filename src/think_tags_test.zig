@@ -263,6 +263,17 @@ test "ContentStream: a token's trailing whitespace waits, and a trimmed tail nev
     try testing.expectEqualStrings(" \n", try content.finish(testing.allocator, false));
 }
 
+test "ContentStream: mark-on keeps tail tabs and carriage returns for finish" {
+    const allocator = testing.allocator;
+    var content = ContentStream{ .reading = .text, .mark = .{ .on = true } };
+    defer content.deinit(allocator);
+    try testing.expectEqualStrings("end", (try content.deliver(allocator, "end \t\r")).send);
+    try testing.expectEqualStrings("", try content.finish(allocator, true));
+    try testing.expectEqualStrings("", try content.finish(allocator, false));
+    try testing.expectEqualStrings("more", (try content.deliver(allocator, "more \t")).send);
+    try testing.expectEqualStrings(" \t", try content.finish(allocator, false));
+}
+
 test "ThoughtJoin: a later thought's first delta follows one blank line" {
     var join = ThoughtJoin{};
     try testing.expectEqualStrings("", join.lead("t"));

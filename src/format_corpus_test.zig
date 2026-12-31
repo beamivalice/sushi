@@ -5306,6 +5306,33 @@ test "format corpus: a tools stream delivers the whole reply's answer bytes for 
     }
 }
 
+test "format corpus: a stream trims trailing tab and CR tails at closed thoughts or cut markup" {
+    const allocator = testing.allocator;
+    const Case = struct { raw: []const u8, tokens: []const []const u8, opened: bool };
+    const cases = [_]Case{
+        .{ .raw = "t</think>answer\r\n", .tokens = &.{ "t", "</think>", "answer", "\r", "\n" }, .opened = true },
+        .{ .raw = "t</think>answer\r\n", .tokens = &.{"t</think>answer\r\n"}, .opened = true },
+        .{ .raw = "t</think>answer\t\n", .tokens = &.{ "t", "</think>", "answer\t\n" }, .opened = true },
+        .{ .raw = "t</think>answer\t", .tokens = &.{ "t", "</think>", "answer\t" }, .opened = true },
+        .{ .raw = "answer\r\n", .tokens = &.{ "answer", "\r\n" }, .opened = false },
+        .{ .raw = "\r\n\n<tool_call>x</tool_call>", .tokens = &.{ "\r", "\n\n", "<tool_call>x</tool_call>" }, .opened = false },
+    };
+    for (cases) |c| try expectStreamMatchesReply(.text, allocator, c.raw, c.tokens, c.opened);
+}
+
+test "format corpus: a stream keeps interior part tabs across thought joins and cuts" {
+    const allocator = testing.allocator;
+    const Case = struct { raw: []const u8, tokens: []const []const u8, opened: bool };
+    const cases = [_]Case{
+        .{ .raw = "<think>t</think>A\t<think>u</think>B", .tokens = &.{"<think>t</think>A\t<think>u</think>B"}, .opened = false },
+        .{ .raw = "<think>t</think>A\t<think>u</think>B", .tokens = &.{ "<think>", "t", "</think>", "A\t", "<think>", "u", "</think>", "B" }, .opened = false },
+        .{ .raw = "<think>t</think>A\t<think>u</think>", .tokens = &.{ "<think>", "t", "</think>", "A\t", "<think>", "u", "</think>" }, .opened = false },
+        .{ .raw = "answer\r\n<think>", .tokens = &.{ "answer", "\r\n", "<think>" }, .opened = false },
+        .{ .raw = "A\t<think>u</think>B", .tokens = &.{ "A\t", "<think>", "u</think>B" }, .opened = false },
+    };
+    for (cases) |c| try expectStreamMatchesReply(.text, allocator, c.raw, c.tokens, c.opened);
+}
+
 fn fuzzStreamParity(reading: reply_tags.Reading, comptime tools: bool, seed: u64, iterations: usize, force_opened: ?bool) !void {
     const allocator = testing.allocator;
     const L = tk_lead;
