@@ -4258,8 +4258,8 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         if (w_mod.shared().width_probe) |t| try t.put("x_in_{d}", .{li}, p.x);
         const in_ex: ?HcPrev = if (p.pend_ex) |ex| .{ .y = ex.y, .prev = .{ .sp = .{ .pre = p.cpre, .post = ex.post, .comb = ex.comb } } } else null;
         const has_next = li + 1 < m.cfg.layers;
-        const can_defer = canDeferExpand(.{
-            .tp_on = tp.on(),
+        const can_defer = tp.on() and canDeferExpand(.{
+            .tp_on = true,
             .has_loop = m.loop != null,
             .li = li,
             .layers = m.cfg.layers,

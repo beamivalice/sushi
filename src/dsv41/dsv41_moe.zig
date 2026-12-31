@@ -940,7 +940,10 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
             const y = try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit, .{ .expand = epi, .keep = keep, .keep_shared_f32 = keep_sh_f32 }));
             return sc.reshape(y, mlx.getShape(e.x));
         }
-        const out_dt = joinedDecodeMoeOutDtype(tp.on(), joined_decode, mlx.mlx_array_dtype(x), mlx.mlx_array_dtype(sy));
+        const out_dt: mlx.mlx_dtype = if (tp.on() and joined_decode)
+            joinedDecodeMoeOutDtype(true, true, mlx.mlx_array_dtype(x), mlx.mlx_array_dtype(sy))
+        else
+            .float32;
         return sc.reshape(try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, out_dt, sy, null, limit, .{ .keep = keep, .keep_shared_f32 = keep_sh_f32 })), &.{ ci(L), ci(dim(x, 1)) });
     }
     if (sh_op == .layer) {
@@ -1105,10 +1108,11 @@ pub fn applyVerifyRouteMask(sc: *Scope, ctx: MoeCtx, li: usize, rows: usize, sh:
 /// `expand`: the stream the sum is expanded into, which the route-spec queue and a resident layer take (`foldsExpand`);
 /// the result is then the new stream.
 pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r_in: kernels.Routes, ride: []const A, expand: ?Expand) !A {
-    const r = try applyVerifyRouteMask(sc, ctx, li, dim(h, 0), sh, r_in);
+    const rows = dim(h, 0);
+    const r = try applyVerifyRouteMask(sc, ctx, li, rows, sh, r_in);
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
-    const pf = ctx.prof(dim(h, 0));
+    const pf = ctx.prof(rows);
     if (pf) |p| try p.mark(.router, &.{ r.idx, r.wts });
     if (expand) |e| if (!foldsExpand(ctx, sh, li, e.x)) return error.Dsv41ExpandNotFolded;
     if (c.expert_dec) |dec| {
@@ -1120,7 +1124,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r_in: kernels.
             .hook => |hk| hk,
         };
         if (sh.spec_on) {
-            const target = prefetchTarget(ctx, sh, li, dim(h, 0));
+            const target = prefetchTarget(ctx, sh, li, rows);
             // Submitted ahead of the chain, with the picks, so the host's read of it waits for nothing but the router.
             // Without a prediction the host reads the picks only after the next layer is submitted: they leave with this layer's.
             const pred = if (target) |j| try predictLogits(sc, ctx, h, j) else none;
@@ -1128,7 +1132,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r_in: kernels.
             @memcpy(rode[0..ride.len], ride);
             const rode_n = ride.len + @intFromBool(pred.ctx != null);
             if (pred.ctx != null) rode[ride.len] = pred;
-            const early_ok = if (dim(h, 0) == 1) prefetchRow1Early() else true;
+            const early_ok = if (rows == 1) prefetchRow1Early() else true;
             const early_submit = pred.ctx != null and !sh.spec_ride_cb and early_ok;
             var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, .{ .layer = ctx.sharedLayer(li, expand) }, if (early_submit) rode[0..rode_n] else null);
             errdefer q.kept.deinit();
@@ -1139,14 +1143,13 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r_in: kernels.
                 sh.spec.?.pred = sc.out(pred);
                 sh.spec.?.pred_layer = target.?;
                 sh.spec.?.pred_bos = sh.bos.kind;
-                sh.spec.?.pred_visit = sh.visit + (prefetchLeadOverrideFor(dim(h, 0), true, tight) orelse ctx.prefetch_lead_rows);
+                sh.spec.?.pred_visit = sh.visit + (prefetchLeadOverrideFor(rows, true, tight) orelse ctx.prefetch_lead_rows);
             }
             return out;
         }
         // At decode widths the GPU runs the shared expert while the host reads the picks and fills the misses, and the
         // layer is only submitted: the next layer's picks depend on it, so their read is the one wait per layer.
         // On Cooler resident layers the host never reads the picks, so skip the per-layer CB split.
-        const rows = dim(h, 0);
         const early = !ctx.sync_layers and rows <= exl3.kernels.DECODE_ROWS_MAX;
         const resident = residentLayer(ctx, li);
         if (early and !resident) try w_mod.submitWith(r.idx, ride);
@@ -1178,13 +1181,13 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r_in: kernels.
             if (hk.host_ns) |f| p.hostShare(f(hk.ctx) - host0);
         }
         // Under TP the collective that follows commits this pass with its RDMA signal: a submit here only adds an empty one.
-        const collective_commits = tp.on() and pipeOn(ctx, dim(h, 0));
-        if (!early and !collective_commits and !(residentLayer(ctx, li) and !ctx.sync_layers and dim(h, 0) <= JOINED_NARROW_ROWS)) {
-            try if (pipeOn(ctx, dim(h, 0))) w_mod.submit(out) else mlx.check(mlx.mlx_array_eval(out));
+        const collective_commits = tp.on() and pipeOn(ctx, rows);
+        if (!early and !collective_commits and !(residentLayer(ctx, li) and !ctx.sync_layers and rows <= JOINED_NARROW_ROWS)) {
+            try if (pipeOn(ctx, rows)) w_mod.submit(out) else mlx.check(mlx.mlx_array_eval(out));
         }
         return out;
     }
-    if (ctx.fusedOn(sc) and dim(h, 0) > 1 and c.dim % 8 == 0 and ctx.act != .float32 and !w_mod.shared().exact_matmul) return moeWide(sc, ctx, li, h, r, try w_mod.sharedExpert(sc, ctx.sharedLayer(li, null), h));
+    if (ctx.fusedOn(sc) and rows > 1 and c.dim % 8 == 0 and ctx.act != .float32 and !w_mod.shared().exact_matmul) return moeWide(sc, ctx, li, h, r, try w_mod.sharedExpert(sc, ctx.sharedLayer(li, null), h));
     const y = if (li >= c.layers) try w_mod.routedSum(sc, c, ctx.act, h, ctx.dspark.?.banks[li - c.layers], r.idx, r.wts) else if (ctx.tap) |t| try routedTapped(sc, ctx, t, li, h, r) else switch (ctx.experts.*) {
         .resident => |banks| try w_mod.routedSum(sc, c, ctx.act, h, banks[li], r.idx, r.wts),
         .hook => |hk| try hk.apply(hk.ctx, sc, li, h, r.idx, r.wts, r.logits, r.local, null),

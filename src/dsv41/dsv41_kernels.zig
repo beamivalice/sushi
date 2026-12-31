@@ -481,10 +481,14 @@ pub fn isValidRouteBiasShape(
 }
 
 fn validateRouteBias(bias: A, rows: usize, experts: usize) !void {
-    const b_ndim = mlx.mlx_array_ndim(bias);
-    const d0: usize = if (b_ndim >= 1) dim(bias, 0) else 0;
-    const d1: usize = if (b_ndim >= 2) dim(bias, 1) else 0;
-    if (!isValidRouteBiasShape(mlx.mlx_array_dtype(bias), b_ndim, d0, d1, rows, experts)) {
+    if (bias.ctx == null) return error.TensorShape;
+    const ours = mlx.engine.isOurs(bias);
+    const b_ndim: usize = if (ours) mlx.engine.ndim(bias) else mlx.mlx_array_ndim(bias);
+    const dt: mlx.mlx_dtype = if (ours) mlx.engine.dtypeOf(bias) else mlx.mlx_array_dtype(bias);
+    const sh: ?[*]const c_int = if (b_ndim >= 1) (if (ours) mlx.engine.shape(bias) else mlx.mlx_array_shape(bias)) else null;
+    const d0: usize = if (b_ndim >= 1) @intCast(sh.?[0]) else 0;
+    const d1: usize = if (b_ndim >= 2) @intCast(sh.?[1]) else 0;
+    if (!isValidRouteBiasShape(dt, b_ndim, d0, d1, rows, experts)) {
         return error.TensorShape;
     }
 }
