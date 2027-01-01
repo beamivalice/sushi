@@ -3229,6 +3229,51 @@ fn qwen4ReservePoolBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, reach:
     return total;
 }
 
+test "a streamed STQ load reserves what its plans make within a quarter, never under it" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    // The host tier has no device to read TF32 from.
+    qwen4_qsa_select.qsa_score_tf32_override = true;
+    defer qwen4_qsa_select.qsa_score_tf32_override = null;
+    var flash_next = fixtures.qwen4DeployedTestConfig();
+    flash_next.hc_count = 4;
+    flash_next.vocab_size = 248_320;
+    flash_next.expert_layout = .trellis_k4;
+    flash_next.expert_quant_codebook = .spec1;
+    flash_next.expert_streaming = true;
+    flash_next.stream_mtp_head = true;
+    var small = flash_next;
+    small.num_hidden_layers = 40;
+    small.hidden_size = 2048;
+    small.num_attention_heads = 16;
+    small.moe_intermediate_size = 512;
+    small.shared_expert_intermediate_size = 512;
+    small.num_experts = 256;
+    small.num_experts_per_tok = 8;
+    small.linear_num_value_heads = 32;
+
+    // The `arena` and `static` lines each served pack seals its bill at, the larger of the NAX and the plain-SIMD path.
+    const Case = struct { config: *const model_mod.ModelConfig, ctx: u32, chunk: u64, held_mib: u64 };
+    for ([_]Case{
+        .{ .config = &small, .ctx = 32_768, .chunk = 512, .held_mib = 258 + 158 },
+        .{ .config = &small, .ctx = 32_768, .chunk = 1024, .held_mib = 298 + 176 },
+        .{ .config = &small, .ctx = 32_768, .chunk = 2048, .held_mib = 427 + 212 },
+        .{ .config = &small, .ctx = 32_768, .chunk = 4096, .held_mib = 726 + 284 },
+        .{ .config = &small, .ctx = 32_768, .chunk = 8192, .held_mib = 1309 + 428 },
+        .{ .config = &small, .ctx = 131_072, .chunk = 2048, .held_mib = 559 + 212 },
+        .{ .config = &small, .ctx = 1_048_576, .chunk = 512, .held_mib = 442 + 158 },
+        .{ .config = &flash_next, .ctx = 32_768, .chunk = 512, .held_mib = 269 + 169 },
+        .{ .config = &flash_next, .ctx = 32_768, .chunk = 1024, .held_mib = 341 + 192 },
+        .{ .config = &flash_next, .ctx = 32_768, .chunk = 4096, .held_mib = 987 + 327 },
+    }) |c| {
+        const env: bills_policy.BillingEnv = .{ .ctx_size = c.ctx, .mtp_flag = true };
+        const reserve = bills_policy.prefillTransientReserveEnv(c.config, 8, c.chunk, env);
+        errdefer std.debug.print("ctx {d} chunk {d}: reserve {d} MiB, held {d} MiB\n", .{ c.ctx, c.chunk, reserve >> 20, c.held_mib });
+        try t.expect(reserve >= (c.held_mib + 2) << 20);
+        try t.expect(reserve <= (c.held_mib * 5 / 4) << 20);
+    }
+}
+
 test "on Sushi Cooler qwen4 ledgerTerms covers every Metal pool buffer reserveFor allocates across kv_bits and context reaches" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;

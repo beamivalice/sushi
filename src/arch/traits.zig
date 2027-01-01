@@ -88,6 +88,7 @@ pub const BillingTraits = struct {
     ced_capture_stride: ?*const fn (*const ModelConfig) ?usize = null,
     checkpoint_reserve: ?*const fn (*const ModelConfig, u64, u64) ?u64 = null,
     checkpoints_required: ?*const fn (*const ModelConfig) bool = null,
+    chunk_block_bytes: ?*const fn (*const ModelConfig, u64) ?u64 = null,
     chunk_growth_bytes: ?*const fn (*const ModelConfig, u64, u64, u64, trunk_types.Room) ?u64 = null,
     chunk_transient_at: ?*const fn (*const ModelConfig, u64, u64, u64) ?u64 = null,
     chunk_transient_floor: ?*const fn (*const ModelConfig) ?u64 = null,
@@ -134,6 +135,7 @@ pub const BillingTraits = struct {
     thought_point: ?*const fn (*const ModelConfig, ledger.WarmPrefix) ?u64 = null,
     transient_reserve: ?*const fn (*const ModelConfig, u64, u64, u64) ?u64 = null,
     transient_reserve_credit: ?*const fn (*const ModelConfig, u64) ?u64 = null,
+    transient_reserve_env: ?*const fn (*const ModelConfig, u64, u64, u64, ledger.TermsEnv) ?u64 = null,
     unnamed_cache_ask: ?*const fn (*const ModelConfig, u64, bool) ?u64 = null,
 };
 

@@ -46,6 +46,9 @@ pub const fns = struct {
     pub fn qsaPrefillTransientBytesEngineFor(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64, budget: u64) u64 {
         return qwen4_qsa_select.qsaPrefillTransientBytesEngineFor(n_idx, fwd, kv, ratio, idx_hd, budget);
     }
+    pub fn qsaPlannedTransientBytes(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64, budget: u64) u64 {
+        return qwen4_qsa_select.qsaPlannedTransientBytes(n_idx, fwd, kv, ratio, idx_hd, budget);
+    }
     pub fn warmQsaEnvCaches() void {
         qwen4_qsa_attn.warmQsaEnvCaches();
     }

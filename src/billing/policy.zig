@@ -1948,6 +1948,7 @@ pub fn prefillTransientReserveAtKvEnv(
     kv_len: u64,
     env: BillingEnv,
 ) u64 {
+    if (billingOf(config).transient_reserve_env) |f| if (f(config, kv_bits, chunk, @max(kv_len, chunk), env.termsEnv())) |reserve| return reserve;
     return prefillTransientReserveAtKvWithMtp(config, kv_bits, chunk, kv_len, mtpHeadDefaultOnEnv(config, env));
 }
 
