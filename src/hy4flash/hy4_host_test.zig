@@ -2008,16 +2008,19 @@ test "hy4 packed prefill: rollbackRows clears appended spans and preserves prior
 
 test "hy4 KV reserve bounds prompt slack and steps past decode boundaries" {
     const kv = @import("hy4_kv.zig");
-    try testing.expectEqual(612, kv.initialReserveGoal(100, 1_000_100, 0));
-    try testing.expectEqual(100_512, kv.initialReserveGoal(100_000, 1_100_000, 0));
-    try testing.expectEqual(124, kv.initialReserveGoal(100, 124, 0));
-    try testing.expectEqual(712, kv.initialReserveGoal(100, 1000, 200));
+    try testing.expectEqual(612, kv.initialReserveGoal(100, 1_000_100));
+    try testing.expectEqual(100_512, kv.initialReserveGoal(100_000, 1_100_000));
+    try testing.expectEqual(124, kv.initialReserveGoal(100, 124));
+    try testing.expectEqual(612, kv.initialReserveGoal(100, 1000));
+    try testing.expectEqual(0, kv.incrementalReserveGoal(0, 0, 0, 0));
+    try testing.expectEqual(0, kv.incrementalReserveGoal(0, 0, 1000, 0));
     try testing.expectEqual(1024, kv.incrementalReserveGoal(64, 1, 0, 64));
     try testing.expectEqual(4096, kv.incrementalReserveGoal(2048, 1, 0, 2048));
     try testing.expectEqual(8192, kv.incrementalReserveGoal(4095, 1, 0, 4095));
     try testing.expectEqual(69_632, kv.incrementalReserveGoal(65_536, 1, 1_000_000, 65_536));
     try testing.expectEqual(4100, kv.incrementalReserveGoal(4096, 1, 4100, 4096));
     try testing.expect(kv.incrementalReserveGoal(4096, 8, 4100, 4096) >= 4104);
+    try testing.expectEqual(std.math.maxInt(usize), kv.incrementalReserveGoal(std.math.maxInt(usize), 1, std.math.maxInt(usize), 0));
 }
 
 test "hy4 KV rollback cuts stale reach and parked seats keep only live rows" {
@@ -2055,14 +2058,41 @@ test "hy4 KV rollback cuts stale reach and parked seats keep only live rows" {
     r.reach = 8192;
     var history: [512]u32 = @splat(0);
     r.history.items = &history;
+    // Missing point_fixed triggers needsReserve and preserves already-allocated reach without shrinking.
+    try testing.expect(r.needsReserve(512));
+    try testing.expectEqual(8192, m.forwardReserveGoal(&r, 1_000_100, 1));
+    for (&r.point_fixed) |*slot| slot[0][4] = api.none;
     try testing.expectEqual(0, m.forwardReserveGoal(&r, 1_000_100, 1));
+    // Calling forwardReserveGoal with end_tokens=0 preserves prior end_bound.
+    try testing.expectEqual(1_000_100, r.end_bound);
+    try testing.expectEqual(0, m.forwardReserveGoal(&r, 0, 1));
+    try testing.expectEqual(1_000_100, r.end_bound);
     try testing.expectEqual(8192, kv.minSparseRowCap(r.kvConst(), c.layers, &m.layers));
     r.state[0].sparse.pooled.?.cap = 128;
     try testing.expect(!r.needsReserve(515));
     try testing.expect(r.needsReserve(516));
     try testing.expect(r.needsReserve(8193));
+    // When keep_hidden is enabled, missing point_hidden or mark_fixed also triggers needsReserve.
     m.keep_hidden = true;
+    r.hidden_fixed = api.none;
+    r.rows_streams = api.none;
+    r.mark_hidden = api.none;
+    r.key_journal[0] = api.none;
+    r.picks_fixed[0] = .{ api.none, api.none };
+    r.picks_rows[0] = .{ api.none, api.none };
     try testing.expect(r.needsReserve(512));
+    for (&r.point_hidden) |*h| h.* = api.none;
+    try testing.expect(r.needsReserve(512));
+    r.mark_fixed[0][4] = api.none;
+    try testing.expect(!r.needsReserve(512));
+    r.hidden_fixed = null;
+    r.rows_streams = null;
+    r.mark_hidden = null;
+    r.key_journal[0] = null;
+    r.picks_fixed[0] = .{ null, null };
+    r.picks_rows[0] = .{ null, null };
+    r.point_hidden = @splat(null);
+    r.mark_fixed[0][4] = null;
     m.keep_hidden = false;
     r.point_take[0] = 1;
     const point = kv.Point{ .pos = 256, .slot = 0, .take = 1 };
@@ -2070,7 +2100,6 @@ test "hy4 KV rollback cuts stale reach and parked seats keep only live rows" {
     try testing.expectEqual(300, r.reach);
     try testing.expect(!m.storesExceed(300));
     try testing.expect(!r.needsReserve(300));
-    for (&r.point_fixed) |*slot| slot[0][4] = api.none;
     const prefix = @import("hy4_prefix.zig");
     try prefix.reserveRequest(&m, 300, 1_000_000, 0);
     try testing.expectEqual(812, r.reach);
@@ -2078,7 +2107,21 @@ test "hy4 KV rollback cuts stale reach and parked seats keep only live rows" {
     try prefix.reserveRequest(&m, 100, 16, 8);
     try testing.expectEqual(124, r.reach);
     try testing.expectEqual(256, r.pos);
+    // Evicting a longer parked seat (pos=5000, cap=capBound(5000)) for a short prompt (500) must NOT
+    // grow the evicted seat to 5512; it records goal=1012 on reach so restoreBegin/rollback shrinks cleanly.
+    r.pos = 5000;
+    r.state[0].sparse.rows.?.used = 5000;
+    r.state[0].sparse.rows.?.cap = store.capBound(5000, kv.rows_grow_div);
+    r.state[0].sparse.pooled.?.used = 1250;
+    r.state[0].sparse.pooled.?.cap = store.capBound(1250, kv.rows_grow_div);
+    try prefix.reserveRequest(&m, 500, 1_000_000, 8);
+    try testing.expectEqual(1012, r.reach);
+    try testing.expectEqual(1_000_508, r.end_bound);
+    try testing.expectEqual(store.capBound(5000, kv.rows_grow_div), r.state[0].sparse.rows.?.cap);
+    r.pos = 256;
+    r.state[0].sparse.rows.?.used = 256;
     r.state[0].sparse.rows.?.cap = 8192;
+    r.state[0].sparse.pooled.?.used = 64;
     r.state[0].sparse.pooled.?.cap = 2048;
     r.reach = 8192;
     m.parkSeat(&r);
@@ -2089,6 +2132,7 @@ test "hy4 KV rollback cuts stale reach and parked seats keep only live rows" {
     try testing.expectEqual(store.capBound(64, kv.rows_grow_div), parked.state[0].sparse.pooled.?.cap);
 
     m.takeSeat(&r, 0);
+    try testing.expectEqual(@as(usize, 0), r.end_bound);
     r.pos = 3;
     r.state[0].sparse.rows.?.used = 3;
     r.state[0].sparse.pooled.?.used = 0;
@@ -2098,4 +2142,6 @@ test "hy4 KV rollback cuts stale reach and parked seats keep only live rows" {
     r.marked = false;
     try testing.expect(m.parkSeatTrimmed(&r));
     try testing.expect(parked.state[0].sparse.pooled == null);
+    m.takeSeat(&r, 0);
+    try testing.expect(!m.parkSeatTrimmed(&r));
 }

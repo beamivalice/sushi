@@ -244,9 +244,26 @@ pub const Request = struct {
         return self.needsReserveFor(self.model orelse return true, need);
     }
 
+    fn smallBlocksMissing(blocks: *const [max_layers][hy4_kv.point_arrays]?Arr, m: *const Model, scaled: bool) bool {
+        const g = m.config.indexer.group;
+        for (blocks[0..m.config.layers], 0..) |slots, l| {
+            if (m.layers[l].indexer != null) {
+                if (g > 1 and slots[4] == null) return true;
+            } else {
+                if (slots[0] == null or slots[1] == null or (scaled and slots[2] == null)) return true;
+            }
+        }
+        return false;
+    }
+
     fn needsReserveFor(self: *const Request, m: *const Model, need: usize) bool {
         const g = m.config.indexer.group;
-        if (m.keep_hidden and (self.hidden_fixed == null or self.rows_streams == null or self.mark_hidden == null)) return true;
+        const scaled = self.kv.scheme != .off;
+        if (m.keep_hidden) {
+            if (self.hidden_fixed == null or self.rows_streams == null or self.mark_hidden == null) return true;
+            for (self.point_hidden) |h| if (h == null) return true;
+            if (smallBlocksMissing(&self.mark_fixed, m, scaled)) return true;
+        }
         for (self.state[0..m.config.layers], 0..) |*st, l| {
             if (m.layers[l].indexer != null) {
                 const sp = st.asSparseConst() orelse return true;
@@ -258,15 +275,19 @@ pub const Request = struct {
                 }
             } else {
                 const sl = st.asSlidingConst() orelse return true;
-                if (sl.c == null or sl.k_pe == null or (self.kv.scheme != .off and sl.c_scales == null)) return true;
+                if (sl.c == null or sl.k_pe == null or (scaled and sl.c_scales == null)) return true;
             }
         }
+        for (&self.point_fixed) |*slot| if (smallBlocksMissing(slot, m, scaled)) return true;
         return false;
     }
 
     pub fn reserveGoal(self: *const Request, m: *const Model, add_rows: usize, end_bound: usize) usize {
         const cap = hy4_kv.minSparseRowCap(self.kvConst(), m.config.layers, &m.layers);
-        return hy4_kv.incrementalReserveGoal(self.pos, add_rows, end_bound, cap);
+        const goal = hy4_kv.incrementalReserveGoal(self.pos, add_rows, end_bound, cap);
+        // When triggered only by a missing fixed block on an already-sized store, avoid shrinking it.
+        if (self.reach > goal and cap >= self.reach and (end_bound == 0 or self.reach <= end_bound)) return self.reach;
+        return goal;
     }
 
     pub fn deinit(self: *Request) void {
@@ -2060,10 +2081,11 @@ pub const Model = struct {
     }
 
     pub fn forwardReserveGoal(self: *Model, r: *Request, end_tokens: usize, add_rows: usize) usize {
-        r.end_bound = end_tokens;
-        if (self.plans == null and end_tokens == 0) return 0;
+        if (end_tokens > 0) r.end_bound = end_tokens;
+        const bound = if (end_tokens > 0) end_tokens else r.end_bound;
+        if (self.plans == null and bound == 0) return 0;
         if (!r.needsReserveFor(self, r.pos +| add_rows)) return 0;
-        return r.reserveGoal(self, add_rows, end_tokens);
+        return r.reserveGoal(self, add_rows, bound);
     }
 
     pub fn reserveFor(self: *Model, reach: usize) !void {

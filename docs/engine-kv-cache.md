@@ -24,7 +24,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
   - **DeepSeek-V4.1 (`deepseek_v41`)**: defaults to stock NVFP4 compressed KV (`288 B/row`) when `--kv-quant` is omitted, accepts explicit `--kv-quant 8` (`sym_i8_gs16`, `576 B/row`, f16 scales; skips FP4 QAT on `comp` KV unless `SUSHI_DSV41_I8_KEEP_FP4_QAT=1`), and refuses `4`/`6`/`off`/`16`.
   - **Hy4.1-Flash (`hy_v4_flash`)**: defaults to `kv8` (`sym_i8_gs16`: `c_codes: i8 [512]` + `c_scales: f16 [32]` + `k_pe: bf16 [64]` = `704 B/tok/L`, zero biases), accepts `off`/`0`/`16` (BF16), and refuses `4`/`6` (`src/hy4flash/hy4_flags.zig`).
 
-Hy4.1-Flash bills the full request end but reserves sparse KV incrementally. Prefix restore targets the larger of prompt length and current position plus 512 rows, capped at the request end. Forwards grow before arena entry in powers of two through 4,096 rows and multiples of 4,096 thereafter. Parking trims latent and pooled stores to live rows plus the billed row-store slack. Prefix rollback drops stale reach while verify replay keeps its reservation.
+Hy4.1-Flash bills the full request end but reserves sparse KV incrementally. Prefix restore targets prompt length plus 512 rows, capped at the request end, deferring shrink until rollback or restore when an evicted seat holds more live rows. Forwards grow before arena entry in powers of two through 4,096 rows and multiples of 4,096 thereafter. Parking trims latent and pooled stores asynchronously to live rows plus the billed row-store slack (draining once no other seat is active). Prefix rollback drops stale reach while verify replay keeps its reservation.
 
 ## The kv-quant contract
 

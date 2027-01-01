@@ -143,7 +143,8 @@ pub fn reserveRequest(m: State, prompt: usize, max_tokens: u64, past_end: u64) !
     const end = trunk.KVCache.requestEnd(prompt, max_tokens, prompt +| max_tokens, past_end);
     const r = try m.liveReq();
     r.end_bound = end;
-    if (end >= r.pos) try m.reserveFor(hy4_kv.initialReserveGoal(prompt, end, r.pos)) else r.reach = end;
+    const goal = hy4_kv.initialReserveGoal(prompt, end);
+    if (goal >= r.pos) try m.reserveFor(goal) else r.reach = goal;
 }
 
 /// The SSD tier stores Hy4.1's points as records over their tokens (`sym_i8_gs16` or BF16),

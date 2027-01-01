@@ -27,18 +27,20 @@ pub const rows_grow_div: usize = 16;
 pub const initial_decode_slack: usize = 512;
 pub const incremental_step: usize = 4096;
 
-pub fn initialReserveGoal(prompt_len: usize, end_bound: usize, current_pos: usize) usize {
-    return @min(end_bound, @max(prompt_len, current_pos) +| initial_decode_slack);
+pub fn initialReserveGoal(prompt_len: usize, end_bound: usize) usize {
+    return @min(end_bound, prompt_len +| initial_decode_slack);
 }
 
 pub fn incrementalReserveGoal(current_pos: usize, add_rows: usize, end_bound: usize, current_cap: usize) usize {
     const need = current_pos +| add_rows;
+    if (need == 0) return 0;
     const target = need +| initial_decode_slack;
     const goal = if (target <= incremental_step)
         std.math.ceilPowerOfTwo(usize, @max(target, @min(current_cap *| 2, incremental_step))) catch unreachable
     else
         std.mem.alignBackward(usize, target +| (incremental_step - 1), incremental_step);
-    return if (end_bound >= need) @min(end_bound, goal) else @max(need, goal);
+    const stepped = @max(need, goal);
+    return if (end_bound >= need) @min(end_bound, stepped) else stepped;
 }
 
 pub fn minSparseRowCap(req_: ReqConst, n_layers: usize, layers: *const [max_layers]Layer) usize {
@@ -850,18 +852,16 @@ pub fn reserveStoresAndBlocks(env: KvEnv, req_: ReqMut, reach: usize) !void {
     };
     // A selection past the threshold reads `group_topk` groups of `ratio` rows (`hy4_index.pick`): its picks' blocks.
     const width: c_int = @intCast(c.indexer.group_topk * g);
-    for (req_.picks_fixed[0..c.layers], 0..) |*pf, l| if (env.layers[l].indexer != null and pf[0] == null) {
-        pf[0] = (try tensor_pages.ringBuffer(&.{width}, .uint32, env.s)).array;
-        pf[1] = (try tensor_pages.ringBuffer(&.{ 1, width }, .bool_, env.s)).array;
+    for (req_.picks_fixed[0..c.layers], 0..) |*pf, l| if (env.layers[l].indexer != null) {
+        if (pf[0] == null) pf[0] = (try tensor_pages.ringBuffer(&.{width}, .uint32, env.s)).array;
+        if (pf[1] == null) pf[1] = (try tensor_pages.ringBuffer(&.{ 1, width }, .bool_, env.s)).array;
     };
     const jcap = @max(env.journal_rows_cap, fwd.verify_rows_max);
     if (req_.rows_streams.* == null) req_.rows_streams.* = (try tensor_pages.ringBuffer(&.{ jcap, @intCast(c.hc_mult), @intCast(c.dim) }, .float32, env.s)).array;
     for (0..c.layers) |l| if (env.layers[l].indexer != null) {
         if (req_.key_journal[l] == null) req_.key_journal[l] = (try tensor_pages.ringBuffer(&.{ jcap, @intCast(c.indexer.head_dim) }, .float32, env.s)).array;
-        if (req_.picks_rows[l][0] == null) {
-            req_.picks_rows[l][0] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .uint32, env.s)).array;
-            req_.picks_rows[l][1] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .bool_, env.s)).array;
-        }
+        if (req_.picks_rows[l][0] == null) req_.picks_rows[l][0] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .uint32, env.s)).array;
+        if (req_.picks_rows[l][1] == null) req_.picks_rows[l][1] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .bool_, env.s)).array;
     };
     // A drafting request's round marks the state before its verify (`mark`).
     try smallBlocks(env, req_, req_.mark_fixed);
@@ -1105,8 +1105,9 @@ pub fn trimStores(env: KvEnv, req_: ReqMut, keep: usize, trimmed: *bool) !void {
     for (req_.state[0..env.config.layers]) |*st| {
         const sp = st.asSparse() orelse continue;
         if (sp.rows) |*rows| if (!rows.fitsBill(rows_billed, env.s)) {
-            // A macro replay can enter the arena directly after a rewind.
-            if (keep > rows.used) try rows.reserveRows(keep, env.s) else try rows.trim(env.s);
+            // Resize via `reserveRows` (async on Cooler) instead of `Store.trim`'s per-plane `mlx_array_eval`
+            // so parking one seat never stalls active decoders on other seats; `parkState` drains once idle.
+            if (keep > 0) try rows.reserveRows(keep, env.s) else try rows.trim(env.s);
             trimmed.* = true;
         };
         if (sp.pooled) |*rows| {
@@ -1115,7 +1116,7 @@ pub fn trimStores(env: KvEnv, req_: ReqMut, keep: usize, trimmed: *bool) !void {
                 rows.deinit();
                 sp.pooled = null;
             } else if (!rows.fitsBill(pooled_billed, env.s)) {
-                if (pooled > rows.used) try rows.reserveRows(pooled, env.s) else try rows.trim(env.s);
+                try rows.reserveRows(pooled, env.s);
                 trimmed.* = true;
             }
         }

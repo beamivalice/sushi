@@ -264,8 +264,6 @@ pub fn drafterOn(config: *const Config) bool {
 pub const resetColdRequest = HostSpec.resetColdRequest;
 
 const HostSpec = struct {
-    pub const reserveWhenPlanned = true;
-
     pub const reserveGoal = @This().Model.forwardReserveGoal;
 
     pub const arch_field = "hy4flash";
@@ -486,7 +484,14 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
             }
             const need = @max(fr.req.pos +| ids_u32.len, reserve_tokens);
             if (fr.req.needsReserve(need)) {
-                const goal = followerReserveTarget(m.plans != null, fr.req.pos, 0, ids_u32.len, reserve_tokens);
+                const cur_cap = @import("hy4_kv.zig").minSparseRowCap(fr.req.kvConst(), m.config.layers, &m.layers);
+                const target = followerReserveTarget(m.plans != null, fr.req.pos, cur_cap, ids_u32.len, reserve_tokens);
+                const goal = if (target > 0)
+                    target
+                else if (m.plans != null or reserve_tokens > 0)
+                    @max(need, fr.req.reach)
+                else
+                    0;
                 if (goal > 0) try m.reserveFor(goal);
             }
             if (fr.mark != null and fr.verify_ids.items.len == 0) {
@@ -1852,6 +1857,8 @@ test "hy4 arch: followerReserveTarget reserves full prompt once on chunk 0 and a
     try testing.expectEqual(@as(usize, 0), followerReserveTarget(true, 12288, 16384, 4096, 16384));
     // Decode past initial reserve (pos=16384, rows=1, reserve_tokens=0): grows one step.
     try testing.expectEqual(@as(usize, 20480), followerReserveTarget(true, 16384, 16384, 1, 0));
+    // Verify growth below 4096 uses current_cap (doubling 1088 -> 4096, matching leader reserveGoal).
+    try testing.expectEqual(@as(usize, 4096), followerReserveTarget(true, 1088, 1088, 8, 0));
     // Fallback without reserve_tokens hint: planned leaves decode slack, unplanned skips.
     try testing.expectEqual(@as(usize, 8192), followerReserveTarget(true, 0, 0, 4096, 0));
     try testing.expectEqual(@as(usize, 0), followerReserveTarget(false, 0, 0, 4096, 0));
