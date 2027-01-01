@@ -123,10 +123,10 @@ pub fn ensureQsaLayerFixed(
     }
 
     // 2. Pooled block-key capacity [batch, blocks_cap, idx_hd]
-    const hold = qwen4_qsa_state.qsaHold(entry) orelse kv_cache.Hold{ .reserve = reach, .end = reach };
-    const h_per = hold.per(ratio);
+    const safe_reach = @max(reach, 1);
+    const h_per = (kv_cache.Hold{ .reserve = safe_reach, .end = safe_reach }).per(ratio);
     const nb_cur: usize = if (entry.qsa_pooled.ctx != null) @intCast(mlx.getShape(entry.qsa_pooled)[1]) else 0;
-    const blocks_cap_u64 = KVCache.heldRows(0, @max(h_per.reserve, @max(h_per.end, nb_cur + 1)), h_per, &.{});
+    const blocks_cap_u64 = h_per.fixedRows(nb_cur);
     const blocks_cap: c_int = @max(@as(c_int, @intCast(blocks_cap_u64)), 1);
 
     const cur_pooled_cap: c_int = if (qa.pooled_buf.array.ctx != null) blk: {
@@ -150,8 +150,7 @@ pub fn ensureQsaLayerFixed(
     }
     if (need_pooled_sync) {
         const had_old_pooled = entry.qsa_pooled.ctx != null or qa.pooled_buf.array.ctx != null;
-        const target_pooled_cap = @max(cur_pooled_cap, blocks_cap);
-        var new_pooled = try mlx_pages.inPlaceBuffer(&.{ batch, target_pooled_cap, idx_hd }, .bfloat16, s);
+        var new_pooled = try mlx_pages.inPlaceBuffer(&.{ batch, blocks_cap, idx_hd }, .bfloat16, s);
         errdefer new_pooled.deinit();
         var new_view: mlx.mlx_array = .{ .ctx = null };
         errdefer if (new_view.ctx != null) {
@@ -236,56 +235,22 @@ pub fn reserveFor(
     const qs = qwen4_state.ofConst(xfm);
     const offload_rt = qs.kv_offload;
     const offload_on = offload_rt != null;
-    var prev_qsa_res: usize = cache.reserve_tokens;
-    var prev_qsa_end: usize = cache.end_tokens;
-    if (offload_on) {
-        if (entries) |es| {
-            for (es) |*e| {
-                if (qwen4_qsa_state.qsaHold(e)) |h| {
-                    prev_qsa_res = @max(prev_qsa_res, @as(usize, @intCast(h.reserve)));
-                    prev_qsa_end = @max(prev_qsa_end, @as(usize, @intCast(h.end)));
-                }
-            }
-        }
-    }
-    const qsa_res = @max(prev_qsa_res, target_reach);
-    const qsa_end = @max(prev_qsa_end, target_reach);
     const dense_limit: usize = if (offload_on and cfg.indexer_budget > 0)
         @as(usize, cfg.indexer_budget) + @as(usize, @max(cfg.indexer_compress_ratio, 1))
     else
         0;
-    const dense_cap: usize = if (dense_limit > 0) @min(qsa_end, dense_limit) else qsa_end;
+    const hold = try cache.forwardHold(target_reach, dense_limit);
+    const qsa_res: usize = @intCast(hold.reserve);
     const cur_pos: usize = @max(cache.step, cache.kvLenForBatching());
     const need_dense_kv = dense_limit == 0 or cur_pos < dense_limit;
-    if (offload_on) {
-        cache.reserve_tokens = dense_cap;
-        cache.bound(dense_cap);
-        if (need_dense_kv) try cache.growToReservation(s);
-    } else {
-        cache.reserve_tokens = qsa_res;
-        cache.bound(qsa_end);
-        try cache.growToReservation(s);
-    }
+    if (need_dense_kv) try cache.growToReservation(s);
 
     const ml = xfm.moe_layers orelse return;
     const n_layers: usize = @min(@as(usize, cfg.num_hidden_layers), ml.len);
     const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
     const hd: c_int = @intCast(cfg.head_dim);
 
-    const mtp_local_only = if (offload_rt) |rt| rt.mtp_layer_ord == null else false;
-    if (entries) |es| {
-        qwen4_qsa_state.reserveQsaHistoryWithHead(es, if (!mtp_local_only) (if (mtp_live) |mlv| mlv.entry else null) else null, .{
-            .reserve = qsa_res,
-            .end = qsa_end,
-        });
-    } else if (mtp_live) |mlv| {
-        if (!mtp_local_only) {
-            qwen4_qsa_state.reserveQsaHistory(mlv.entry[0..1], .{
-                .reserve = qsa_res,
-                .end = qsa_end,
-            });
-        }
-    }
+    qwen4_qsa_state.reserveQsaHistory(entries, hold);
     if (offload_rt) |rt| if (rt.mtp_layer_ord != null) if (mtp_live) |mlv| {
         const mtp_key = qs.mtpCacheKey(mlv.cache);
         rt.pairMtpKey(@intFromPtr(cache), mtp_key);
@@ -330,20 +295,16 @@ pub fn reserveFor(
                         const le = try qwen4_qsa_state.ensureLoopLayerExtra(&es[li], xfm.allocator, extra_passes, cache.config);
                         try qwen4_qsa_state.unpackPendingLoopExtra(&es[li], s);
                         if (le.extra_kv) |*ekv| {
-                            ekv.reserve_tokens = @max(ekv.reserve_tokens, qsa_res);
-                            ekv.bound(@max(ekv.end_tokens, qsa_end));
+                            ekv.bindRequest(hold, 0);
                             try ekv.growToReservation(s);
                             for (0..extra_passes) |pi| {
                                 try ekv.preallocateGlobalLayer(@intCast(pi), 1, kv_heads, hd, hd, .bfloat16, s);
                             }
                         }
                         if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
-                            qwen4_qsa_state.reserveQsaHistory(le.extra_ssm, .{
-                                .reserve = qsa_res,
-                                .end = qsa_end,
-                            });
+                            qwen4_qsa_state.reserveQsaHistory(le.extra_ssm, hold);
                             for (le.extra_ssm) |*xe| {
-                                try ensureQsaLayerFixed(xe, 1, idx_hd, idx_nh, qsa_ratio, qsa_end, cfg, has_spec, s);
+                                try ensureQsaLayerFixed(xe, 1, idx_hd, idx_nh, qsa_ratio, qsa_res, cfg, has_spec, s);
                             }
                         }
                     },
@@ -393,7 +354,7 @@ pub fn reserveFor(
             .full => |*fa| {
                 if (need_dense_kv) try cache.preallocateGlobalLayer(@intCast(li), 1, kv_heads, hd, hd, .bfloat16, s);
                 if (entries) |es| if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
-                    try ensureQsaLayerFixed(&es[li], 1, idx_hd, idx_nh, qsa_ratio, qsa_end, cfg, has_spec, s);
+                    try ensureQsaLayerFixed(&es[li], 1, idx_hd, idx_nh, qsa_ratio, qsa_res, cfg, has_spec, s);
                 };
             },
             .linear => {
@@ -499,14 +460,13 @@ pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) 
 /// layer's extra-pass KV cache and QSA history entries when running without recorded plans (e.g. `kld`).
 fn bindLoopExtraRows(ml: anytype, es: []SSMCacheEntry, cs: usize, ce: usize, cache: *const KVCache, offload: bool) void {
     if (cache.end_tokens == 0) return;
-    const dense: trunk_mod.Hold = .{ .reserve = cache.reserve_tokens, .end = cache.end_tokens };
+    const dense: trunk_mod.Hold = .{ .reserve = @max(cache.history_reserve, cache.reserve_tokens), .end = cache.end_tokens };
     for (cs..ce) |li| {
         if (ml[li].attn != .full) continue;
         if (qwen4_qsa_state.loopExtraOf(&es[li])) |le| {
             const hold = if (offload) qwen4_qsa_state.qsaHold(&es[li]) orelse dense else dense;
             if (le.extra_kv) |*ekv| {
-                ekv.reserve_tokens = @max(ekv.reserve_tokens, hold.reserve);
-                ekv.bound(@max(ekv.end_tokens, hold.end));
+                ekv.bindRequest(hold, 0);
             }
             qwen4_qsa_state.reserveQsaHistory(le.extra_ssm, hold);
         }
@@ -564,33 +524,18 @@ pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usiz
         @max(if (cfg.indexer_budget > 0) @as(usize, cfg.indexer_budget) else @as(usize, 2048), live.cache.step)
     else
         @import("std").math.maxInt(usize);
-    var prev_qsa_res: usize = live.cache.reserve_tokens;
-    var prev_qsa_end: usize = live.cache.end_tokens;
-    if (offload_on and !local_only) {
-        if (qwen4_qsa_state.qsaHold(live.entry)) |h| {
-            prev_qsa_res = @max(prev_qsa_res, @as(usize, @intCast(h.reserve)));
-            prev_qsa_end = @max(prev_qsa_end, @as(usize, @intCast(h.end)));
-        }
-    }
-    const qsa_res = @min(@max(prev_qsa_res, target), local_cap);
-    const qsa_end = @min(@max(prev_qsa_end, target), local_cap);
     const dense_limit: usize = if (!local_only and offload_on and cfg.indexer_budget > 0)
         @as(usize, cfg.indexer_budget) + @as(usize, @max(cfg.indexer_compress_ratio, 1))
     else
         0;
-    const dense_cap: usize = if (local_only)
-        qsa_end
-    else if (dense_limit > 0)
-        @min(qsa_end, dense_limit)
-    else
-        qsa_end;
+    const hold = try live.cache.forwardHold(@min(target, local_cap), dense_limit);
+    const qsa_res: usize = @min(@as(usize, @intCast(hold.reserve)), local_cap);
+    const qsa_end: usize = @min(@as(usize, @intCast(hold.end)), local_cap);
     const cur_pos: usize = @max(live.cache.step, live.cache.kvLenForBatching());
     const need_dense_kv = dense_limit == 0 or cur_pos < dense_limit;
-    if (offload_on and !local_only) {
-        live.cache.reserve_tokens = dense_cap;
-        live.cache.bound(dense_cap);
-    } else {
+    if (local_only) {
         live.cache.reserve_tokens = qsa_res;
+        live.cache.history_reserve = qsa_res;
         live.cache.bound(qsa_end);
     }
     if (need_dense_kv) {
@@ -609,7 +554,7 @@ pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usiz
     });
     switch (m.layer.attn) {
         .full => |*fa| if (fa.idx_qk_w.ctx != null and idx_hd > 0) {
-            try ensureQsaLayerFixed(live.entry, 1, idx_hd, idx_nh, qsa_ratio, qsa_end, cfg, true, xfm.s);
+            try ensureQsaLayerFixed(live.entry, 1, idx_hd, idx_nh, qsa_ratio, qsa_res, cfg, true, xfm.s);
         },
         .linear => {},
     }

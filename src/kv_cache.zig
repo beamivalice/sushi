@@ -425,11 +425,24 @@ pub fn slidingViewFor(cfg: anytype, total_kv: c_int, seq_len: c_int) SlidingView
 
 /// What a request asks of a cache buffer's growth (`KVCache.heldRows`).
 pub const Hold = struct {
-    /// Rows reserved up front (`KVCache.reservedTokens`, `prefill_plan.reservedPrefillTokens`); 0 = none.
+    /// Physical reservation in rows. Zero leaves growth to the append policy.
     reserve: u64 = 0,
     /// The request's last row (`KVCache.requestEnd`): no grow passes it. Every hold names one; a buffer no request
     /// has bound has no hold and cannot grow (`KVCache.hold`, `qwen4_qsa_state.qsaHold`).
     end: u64,
+
+    pub const INITIAL_DECODE_SLACK = 512;
+
+    /// Cooler capacity is rounded only after selecting the physical goal.
+    pub fn fixedRows(self: Hold, live: u64) u64 {
+        return KVCache.heldRows(0, @max(self.reserve, live), self, &.{});
+    }
+
+    pub fn reservationFor(self: Hold, needed: u64) u64 {
+        if (needed <= self.reserve) return @min(self.reserve, self.end);
+        const step = @min(@max(self.reserve / 4, INITIAL_DECODE_SLACK), KVCache.max_grow_tokens);
+        return @min(self.end, @max(needed, self.reserve +| step));
+    }
 
     /// The hold of a buffer whose rows each hold `ratio` tokens (a QSA bank's pooled blocks).
     pub fn per(self: Hold, ratio: u64) Hold {
@@ -462,10 +475,11 @@ pub const KVCache = struct {
     step: usize, // absolute sequence position (not affected by sliding window trimming)
     allocator: std.mem.Allocator,
     config: KVQuantConfig,
-    /// Capacity, in tokens, this cache was asked to hold up front (the admission bill's
-    /// `reservedCacheTokens`). A grow is not in place, so a long prefill's peak carried a
-    /// second copy of ~6 GB of KV at 458k; reserving on the first grow removes the transient.
+    /// Physical goal for global layers, independent of the billed request end.
     reserve_tokens: usize = 0,
+    /// History can outgrow dense staging under SSD offload.
+    history_reserve: usize = 0,
+    request_bound: bool = false,
     /// The request's last row (`requestEnd`): no grow passes it (`heldRows`). 0 = no request has bound this cache yet,
     /// and it cannot grow (`grownCapacity`): a request binds it before its first write (`generate.reserveRequestCapacity`).
     end_tokens: usize = 0,
@@ -779,7 +793,7 @@ pub const KVCache = struct {
     /// Cap on the slack a single growth event adds, in tokens. Keeps the
     /// proportional term from over-allocating at very long context (25% of
     /// 200 K would be 50 K tokens of headroom).
-    const max_grow_tokens = 8192;
+    pub const max_grow_tokens = 8192;
 
     /// PURE: the capacity the K/V buffers must be grown to so `needed` tokens
     /// fit.
@@ -831,7 +845,7 @@ pub const KVCache = struct {
         return seq +| reply +| past_end;
     }
 
-    /// What a request asks of a cache's growth: its reservation (`reservedTokens`) and its last row (`requestEnd`);
+    /// What a request asks of a cache's growth: its physical reservation and its last row (`requestEnd`);
     /// null until a request binds it (`bound`).
     pub fn hold(self: *const KVCache) ?Hold {
         if (self.end_tokens == 0) return null;
@@ -844,14 +858,38 @@ pub const KVCache = struct {
         self.end_tokens = end;
     }
 
+    pub fn bindRequest(self: *KVCache, asked: Hold, dense_limit: usize) void {
+        self.request_bound = true;
+        self.setReservation(asked, dense_limit);
+    }
+
+    fn setReservation(self: *KVCache, asked: Hold, dense_limit: usize) void {
+        self.history_reserve = @intCast(asked.reserve);
+        self.reserve_tokens = if (dense_limit == 0) self.history_reserve else @min(self.history_reserve, dense_limit);
+        self.bound(@intCast(asked.end));
+    }
+
+    /// Warmup and dry probes may extend their own pass. A served request has a hard ceiling.
+    pub fn forwardHold(self: *KVCache, needed: usize, dense_limit: usize) !Hold {
+        var asked = Hold{ .reserve = @max(self.history_reserve, self.reserve_tokens), .end = self.end_tokens };
+        if (self.request_bound) {
+            if (needed > asked.end) return error.FixedBlocksHeld;
+            asked.reserve = asked.reservationFor(needed);
+        } else {
+            asked.reserve = @max(asked.reserve, needed);
+            asked.end = @max(asked.end, needed);
+        }
+        self.setReservation(asked, dense_limit);
+        return asked;
+    }
+
     /// Tokens of capacity a request reserves: prompt + allowed generation + one chunk of slack.
     /// The one definition; `server.reservedCacheTokens` delegates here.
     pub fn reservedTokens(seq: u64, max_tokens: u64, chunk: u64, ctx: u64) u64 {
         // Short prompts keep the proportional policy: their whole cache is still billed (`bills.cacheCapacityTokens`),
         // but allocating `max_tokens` of KV up front costs every short request it.
         if (seq < RESERVE_MIN_TOKENS) return 0;
-        // Every served request carries a concrete `max_tokens` and context (an omitted one is the engine default,
-        // 32768): the reservation is the request's whole cache, so its decode never grows it.
+        // Admission covers the full reply even when decode acquires its capacity incrementally.
         const generation: u64 = if (ctx > seq) @min(max_tokens, ctx - seq) else 0;
         return seq +| generation +| @max(chunk, 1);
     }
@@ -930,7 +968,7 @@ pub const KVCache = struct {
             const need_detach = entry.shared_view or try entryHasNonSole(entry, self.config.scheme, n, s);
             if (!need_grow and !need_detach) continue;
             const new_cap: c_int = @intCast(if (need_grow)
-                try self.grownCapacity(entry, if (shared_shrink) 0 else cur_cap, self.reserve_tokens, &entryRowBytes(entry, self.config.scheme, n), s)
+                try self.grownCapacity(entry, if (shared_shrink) 0 else cur_cap, @max(entry.offset, self.reserve_tokens), &entryRowBytes(entry, self.config.scheme, n), s)
             else
                 cur_cap);
             const views = [_]*mlx.mlx_array{ &entry.key_view, &entry.value_view, &entry.key_scales_view, &entry.key_biases_view, &entry.value_scales_view, &entry.value_biases_view };
@@ -968,7 +1006,7 @@ pub const KVCache = struct {
         }
     }
 
-    /// Pre-allocate a non-ringed attention layer's capacity buffers up to `max(reserve_tokens, end_tokens)`
+    /// Pre-allocate a non-ringed attention layer's capacity buffers to the physical reservation
     /// under `widePhase()` so static-bill Cooler forwards can write KV entries in place with pool closed.
     pub fn preallocateGlobalLayer(
         self: *KVCache,
@@ -988,7 +1026,8 @@ pub const KVCache = struct {
         if (entry.ringed) return;
         if (!self.config.validWidth(k_dim) or !self.config.validWidth(v_dim)) return error.TensorShape;
         const asked = self.hold() orelse return error.KvCacheUnbound;
-        const target = @max(self.reserve_tokens, @max(asked.end, entry.offset + 1));
+        const goal = if (self.request_bound or self.reserve_tokens > 0) self.reserve_tokens else asked.end;
+        const target = @max(goal, entry.offset, 1);
         const n: usize = self.config.bufferCount();
         const min_cap = if (entry.initialized) inPlaceCapacity(entry) else 0;
         const cur_cap = if (entry.initialized) maxBufferCapacity(entry) else 0;
@@ -1024,7 +1063,7 @@ pub const KVCache = struct {
                     cold_parts[5] = cold_parts[4];
                 }
             }
-            break :blk @as(usize, @intCast(heldRows(0, target, asked, if (mlx.engine.isStream(s)) &.{} else cold_parts[0..n])));
+            break :blk @as(usize, @intCast(if (mlx.engine.isStream(s)) asked.fixedRows(target) else heldRows(0, target, asked, cold_parts[0..n])));
         });
 
         const was_init = entry.initialized;
@@ -1156,7 +1195,7 @@ pub const KVCache = struct {
     }
 
     /// Cut every owned, non-ringed layer to the rows it holds (capacity == rows), for a cache about to be committed to the hot
-    /// cache: a request reserves its last row (`reservedTokens`, `prefill_plan.reservedPrefillTokens`), and a hot-cache entry bills
+    /// cache: a request can reserve beyond its live rows, and a hot-cache entry bills
     /// the capacity of its buffers (`prefix_cache.snapshotBytes`). A buffer at a time, each evaluated and its old copy released
     /// before the next, so the copy beside the cache is the widest buffer's rows (`bills.commitTrimBytes`). A shared restore's
     /// buffers are the entry's, not this cache's to cut.
@@ -2348,6 +2387,9 @@ pub const KVCache = struct {
     fn grownCapacity(self: *const KVCache, entry: *const KVCacheEntry, cur_cap: usize, needed: usize, parts: []const u64, s: mlx.mlx_stream) error{KvCacheUnbound}!usize {
         if (entry.ringed) return @max(nextCapacity(cur_cap, needed), ringCap(self.swa_ring_window));
         const asked = self.hold() orelse return error.KvCacheUnbound;
+        // The request goal already includes growth slack. Preserve larger owned planes on a partial retry.
+        if (self.request_bound and mlx.engine.isStream(s) and needed <= asked.reserve)
+            return @intCast(asked.fixedRows(@max(needed, cur_cap)));
         return @intCast(heldRows(cur_cap, needed, asked, if (mlx.engine.isStream(s)) &.{} else parts));
     }
 

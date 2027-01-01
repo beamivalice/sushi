@@ -2345,6 +2345,7 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
         var offset: usize = seq;
         var dearest: u64 = 0;
         var later_most: u64 = 0;
+        var case_regrows: usize = 0;
         while (offset < seq + max_tokens) {
             const old_rows = KVCache.bufferCapacity(cache.entries[last].keys.array);
             const peak = try mlxPeakOver(s, Grow, .{ .cache = &cache, .s = s });
@@ -2352,6 +2353,7 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
             dearest = @max(dearest, peak);
             if (new_rows != old_rows) {
                 regrows += 1;
+                case_regrows += 1;
                 // The peak is the widest buffer's old copy and tail, less what the layer's buffers after it have not yet grown by.
                 const e = &cache.entries[last];
                 const bufs = [_]mlx.mlx_array{ e.keys.array, e.values.array, e.keys_scales.array, e.keys_biases.array, e.values_scales.array, e.values_biases.array };
@@ -2375,15 +2377,23 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
             offset = @min(new_rows, seq + max_tokens);
             try fillGrowingLayers(&cfg, &cache, offset, s);
         }
-        const billed = terms.decode_regrow_bytes;
-        // A ringed arch bills its sliding rings' compaction beside, which a decode step's regrow of the global layers never meets.
-        if (dearest > billed + regrow_page_slack or billed > @max(dearest + later_most + regrow_page_slack, bills_policy.ringCompactionBytes(&cfg, bits))) {
+        const billed = if (cfg.longCtxGated()) @max(terms.decode_regrow_bytes, terms.commit_trim_bytes) else terms.decode_regrow_bytes;
+        // Incremental Qwen4 decode regrows are bounded by the decode phase's billed single-buffer transient (`commit_trim_bytes`).
+        if (dearest > billed + regrow_page_slack or
+            (!cfg.longCtxGated() and billed > @max(dearest + later_most + regrow_page_slack, bills_policy.ringCompactionBytes(&cfg, bits))))
+        {
             over += 1;
             std.debug.print("{s} kv{d}: a {d}-token prompt + {d}: the dearest regrow holds {d} B past the grown buffers, billed {d} B\n", .{ cfg.model_type, bits, seq, max_tokens, dearest, billed });
         }
+        if (cfg.longCtxGated()) {
+            if (max_tokens <= sut.Hold.INITIAL_DECODE_SLACK) {
+                try testing.expectEqual(@as(usize, 0), case_regrows);
+            } else {
+                try testing.expect(case_regrows > 0);
+            }
+        }
     };
-    // Cooler reserves requestEnd upfront, so decode incurs zero regrows (`decode_regrow_bytes == 0`).
-    try testing.expectEqual(@as(usize, 0), regrows);
+    try testing.expect(regrows > 0);
     try testing.expectEqual(@as(usize, 0), over);
 }
 
@@ -3170,10 +3180,10 @@ test "issue #1053: PersistentSsmGroup fixed-ring rollback inside narrow arena pa
         const seq_vals = [_]f32{ 77, 78, 79, 80, 99, 99, 99, 99 };
         entry.spec_state_seq = try mlx.newData(&seq_vals, &[_]c_int{ 2, 1, 1, 2, 2 }, .float32);
         const cin_vals = [_]f32{
-            0, 0, 0, 0,
-            5, 6, 7, 8,
+            0, 0,  0,  0,
+            5, 6,  7,  8,
             9, 10, 11, 12,
-            0, 0, 0, 0,
+            0, 0,  0,  0,
         };
         entry.spec_conv_input = try mlx.newData(&cin_vals, &[_]c_int{ 1, 4, 4 }, .float32);
     }

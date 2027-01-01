@@ -626,17 +626,14 @@ pub const PrefillJob = struct {
         const vision_chunked = vc.vision_chunked;
         const default_chunk = vc.default_chunk;
 
-        // Every request bounds its caches at its last row before anything writes, a one-token tail (a full hot-cache
-        // match) as much as a prompt: an unbound cache cannot grow (`KVCache.grownCapacity`). A grow is not in place,
-        // so the whole request's capacity is reserved before the first chunk writes: a long prefill's peak carried a
-        // second copy of everything so far (~7.75 GB at 458k on qwen4_exp, #353). Same number the admission guard
-        // billed (`KVCache.reservedTokens`), in ABSOLUTE positions: `prompt_ids` is the tail after a prefix-cache hit.
+        // Reserve the entire absolute prompt before chunk zero to avoid a second copy during prefill.
+        // Admission still prices the full reply plus any speculative rows past it.
         const past_end = if (comptime split_mod.call_model_load_billing_extern)
             @import("billing/engine_call.zig").billingSpeculativeRowsPastEnd(&xfm.config, .{ .mtp_on = mtp_active })
         else
             @import("module_root").model_load_billing_backend.billing_policy.speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = mtp_active });
         const reserved_tokens = try generate_mod.reserveRequestCapacity(ctx.cache, &xfm.config, total_ctx_for_chunk, max_tokens, default_chunk, past_end, s);
-        try prefix_arch.bindRows(xfm, &ctx, ctx.cache.end_tokens);
+        try prefix_arch.bindRows(xfm, &ctx, if (xfm.config.longCtxGated()) @intCast(reserved_tokens) else ctx.cache.end_tokens);
         // The arch's own per-request buffers reserve at the same length; the head reserves its own KV and QSA
         // history inside `mc.reserve` relative to its base so a non-MTP slot never touches another slot's active head.
         if (mtp_cache) |*mc| {

@@ -183,7 +183,7 @@ const Qwen4Hooks = struct {
         const dim: c_int = @intCast(cfg.hidden_size);
         const top_k: usize = @intCast(cfg.num_experts_per_tok);
 
-        try qwen4_store.reserveFor(self, ctx.cache, entries, @max(ctx.cache.end_tokens, start + ids.len), null);
+        try qwen4_store.reserveFor(self, ctx.cache, entries, start + ids.len, null);
         engine.beginForward();
         if (!qwen4_common.qwen4_macro_logged) {
             qwen4_common.qwen4_macro_logged = true;

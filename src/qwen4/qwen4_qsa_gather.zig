@@ -1963,8 +1963,10 @@ pub const QsaBlockFixture = struct {
         }
         const bshape = [_]c_int{ 1, qL, kb };
         const mshape = [_]c_int{ 1, 1, qL, kL };
+        const block_array = try mlx.newData(blocks.ptr, &bshape, .int32);
+        errdefer _ = mlx.mlx_array_free(block_array);
         return .{
-            .blocks = try mlx.newData(blocks.ptr, &bshape, .int32),
+            .blocks = block_array,
             .mask = try mlx.newData(mask.ptr, &mshape, .bool_),
         };
     }

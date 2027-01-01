@@ -110,9 +110,11 @@ is enabled for that query width (MTP-head batching retains its separate M-RoPE g
   - **Load-fixed chunking**: prefill width is fixed once at load (`model_load/cooler_lifecycle.zig` sets
     `static_prefill_chunk`, returned directly by `requestPrefillPick` in `src/billing/ledger_plan.zig`, bypassing
     per-request chunkers).
-  - **Upfront KV & admission**: `prefill_plan.reservedPrefillTokens` (`src/prefill_plan.zig`) reserves
-    `KVCache.requestEnd` up front at all prompt lengths, and `scheduler.zig` admits via `static_bill.admitProtecting`
-    (`prefillFitsNow` in `src/billing/root.zig` returns `true` when `static_ledger != null`).
+  - **Incremental KV & admission**: admission bills full `KVCache.requestEnd` (`prefill_plan.reservedPrefillTokens`)
+    via `static_bill.admitProtecting` (`prefillFitsNow` in `src/billing/root.zig` returns `true` when
+    `static_ledger != null`), while `prefill_plan.requestHold` + `qwen4_store.reserveFor` reserve
+    `min(requestEnd, prompt + 512)` physically up front and grow incrementally (+25%, floored at 512, capped at 8192)
+    before arena entry up to `end_tokens`.
 - **Unsupported pack formats**: `qwen4_cooler.coolerGap` (`cooler_side.formatGap`) refuses non-STQ/EXL3/BF16 packs at load.
 - **Shared KV & stream rates**: KV bills per caching layer (`kvBytesPerToken` via `attnCacheLayerCount`);
   `prefillStreamBytesPerToken` adds GDN chunk-wide q/k/v and MoE `top_k` replication; the chunk-independent portion is
