@@ -124,7 +124,7 @@ async function waitForRestart(from) {
     await new Promise((resolve) => setTimeout(resolve, 500));
     let ok = false;
     try {
-      ok = (await fetch("/health", { credentials: "omit", cache: "no-store" })).ok;
+      ok = (await fetch("/health", { credentials: "same-origin", cache: "no-store" })).ok;
     } catch {}
     if (!ok) {
       down = true;

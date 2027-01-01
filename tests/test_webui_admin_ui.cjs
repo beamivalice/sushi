@@ -225,6 +225,20 @@ async function main() {
   }
   try {
     {
+      const server = makeServer();
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+      const page = await context.newPage();
+      await context.addCookies([{ url: ORIGIN, name: 'forward', value: 'ok', httpOnly: true }]);
+      await page.route(`${ORIGIN}/**`, async (route) => {
+        if (await route.request().headerValue('cookie') !== 'forward=ok') return route.fulfill({ status: 403 });
+        return server.handle(route);
+      });
+      await page.goto(`${ORIGIN}/models`);
+      await page.waitForSelector('#modelsList .row, #modelsAlert:not([hidden])');
+      assert.match(await page.innerText('#modelsList'), /Qwen-A/, 'a forwarding cookie reaches the model list');
+      await context.close();
+    }
+    {
       // An edit in progress survives the polls, keeps focus, and an unchanged answer touches no DOM.
       const server = makeServer();
       const { page, context, errors } = await open(browser, server, '/models#Qwen-A');

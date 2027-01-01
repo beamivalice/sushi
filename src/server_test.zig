@@ -4992,6 +4992,12 @@ test "the 401 takes the error envelope every other error takes, and a HEAD's 401
     defer t.allocator.free(chat);
     try t.expectEqualStrings("{\"error\":{\"message\":\"missing or invalid API key\",\"type\":\"authentication_error\",\"param\":null,\"code\":401}}", responseBody(chat));
     try t.expect(std.mem.indexOf(u8, chat, "WWW-Authenticate: Basic realm=\"sushi\"\r\n") != null);
+    const ui = try serveOneForTest("GET /v1/models HTTP/1.1\r\nX-Requested-With: XMLHttpRequest\r\n\r\n");
+    defer t.allocator.free(ui);
+    try t.expect(std.mem.startsWith(u8, ui, "HTTP/1.1 401 "));
+    try t.expect(std.mem.indexOf(u8, ui, "WWW-Authenticate: Bearer realm=\"sushi\"\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, ui, "WWW-Authenticate: Basic") == null);
+    try t.expectEqualStrings(responseBody(chat), responseBody(ui));
     const head = try serveOneForTest("HEAD /v1/models HTTP/1.1\r\n\r\n");
     defer t.allocator.free(head);
     try t.expect(std.mem.startsWith(u8, head, "HTTP/1.1 401 "));
