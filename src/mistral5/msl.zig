@@ -651,9 +651,9 @@ pub const lossless = struct {
     pub const sort_source = mxfp4_nax.sort_source;
     const nax_header = decoder_header ++ "\n" ++ mxfp4_nax.gemm_header;
 
-    // Each SIMD group computes one 16x32 MPP tile. Each K=32 dot is bounded by
-    // 32*127*12 = 48768, exact in i32 and f32. Adjacent blocks have independent
-    // activation scales, so combining their integer sums would lose precision.
+    // Four SGs compute one 16x64 MPP tile (64 rows x 64 cols). Each K=32 dot is bounded
+    // by 32*127*12 = 48768, exact in i32 and f32; adjacent blocks have independent scales,
+    // so integer sums combine only through the per-block FP32 fma.
     pub const nax_source =
         \\uint win=threadgroup_position_in_grid.y*3, live=simd_broadcast_first(windows[win+2]);
         \\if(!live) return;
@@ -661,48 +661,109 @@ pub const lossless = struct {
         \\uint width=simd_broadcast_first(expert_h[e]);
         \\uint N=FUSE_ACT?width:uint(L), K=FUSE_ACT?uint(L):width, blocks=K/32;
         \\uint stride=FUSE_ACT?K:uint(PITCH);
-    ++ "\n" ++ mxfp4_nax.nax_tile_coords ++ "\n" ++
+        \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup, tid=thread_index_in_threadgroup;
+        \\uint ox=((lane&1)+((lane>>2)&2))*4, oy=((lane>>1)&3)+((lane>>2)&4);
+        \\uint tile=threadgroup_position_in_grid.x*64;
         \\if(tile>=N) return;
-        \\// Gather the sixteen source rows once per SIMD group.
-        \\uint route=start+min(m+(lane&15),live-1);
-        \\if(FUSE_ACT) route=slots[route]/uint(TOPK);
-        \\uint a0=simd_shuffle(route,oy), a1=simd_shuffle(route,oy+8);
+        \\uint m=sg*16, row=m+oy;
+        \\uint r0=start+min(row,live-1), r1=start+min(row+8,live-1);
+        \\uint a0=FUSE_ACT?slots[r0]/uint(TOPK):r0, a1=FUSE_ACT?slots[r1]/uint(TOPK):r1;
         \\const device uchar *bank=w+size_t(simd_broadcast_first(offs16[e]))*16;
-        \\alignas(8) threadgroup uint2 bT_tg[2][2][8][2][16];
-        \\alignas(4) threadgroup uchar exps[2][2][64];
-    ++ "\n" ++ mxfp4_nax.nax_op_init ++ "\n" ++
+        \\alignas(16) threadgroup int8_t ws_tg[2][2][64*32];
+        \\alignas(16) threadgroup float exps[2][2][64];
+        \\constexpr auto desc=matmul2d_descriptor(16,64,32,false,true,false,matmul2d_descriptor::mode::multiply);
+        \\matmul2d<desc,execution_simdgroup> op;
+        \\using bt_t=tensor<threadgroup int8_t,extents<int,32,64>,tensor_inline>;
+        \\auto left=op.get_left_input_cooperative_tensor<int8_t,int8_t,int32_t>();
+        \\auto c=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,bt_t,int32_t>();
+        \\float4 acc0[4]={}, acc1[4]={};
         \\M5_HOIST_META(scales);
-        \\uint scale_row=tile+(sg&1)*32+lane;
+        \\uint lcol=tid>>1, lqhalf=tid&1, wrow=tile+lcol;
+        \\bool wvalid=wrow<N;
+        \\uint scol=tid&63, st=tid>>6, scale_row=tile+scol;
         \\uint padding=meta.mode==2?scale_row*((4-blocks%4)%4):0;
-        \\uint origin=sg<4 && blocks && meta.mode==2 && scale_row<N?row_base[meta.roff+scale_row]:0;
-        \\uint wr=tile+sg*8+oy;
-        \\uint dst=oy%4+(lane&1)*4+(oy&4)*2;
-        \\uint part=(sg>>1)+((lane&8)>>1);
+        \\uint origin=(blocks && meta.mode==2 && scale_row<N)?row_base[meta.roff+scale_row]:0;
         \\for(uint k=0;k<blocks;k+=2){
-        \\    // Adjacent lanes load the same eight bytes of successive blocks.
-        \\    uint block=k+(lane&1);
         \\    uint buf=(k>>1)&1;
-        \\    size_t p=size_t(wr)*(K/2)+block*16+(lane&8);
-        \\    uint2 pair=wr<N && block<blocks?*(const device uint2*)(bank+p):uint2(0);
-        \\    // Exchange the inner words to keep both threadgroup stores contiguous.
-        \\    uint other=simd_shuffle_xor((lane&1)?pair.x:pair.y,1);
-        \\    uint2 words=(lane&1)?uint2(other,pair.y):uint2(pair.x,other);
         \\    #pragma clang loop unroll(full)
-        \\    for(uint h=0;h<2;h++){
-        \\        uint word=words[h];
-        \\        bT_tg[buf][h][part][sg&1][dst]=uint2(unpack4(ushort(word)),unpack4(ushort(word>>16)));
+        \\    for(uint t=0;t<2;t++){
+        \\        uint block=k+t;
+        \\        uint2 pair=uint2(0);
+        \\        if(wvalid && block<blocks) pair=*(const device uint2*)(bank+size_t(wrow)*(K/2)+block*16+lqhalf*8);
+        \\        uint4 up=uint4(unpack4(ushort(pair.x)),unpack4(ushort(pair.x>>16)),unpack4(ushort(pair.y)),unpack4(ushort(pair.y>>16)));
+        \\        *(threadgroup uint4*)(ws_tg[buf][t]+lcol*32+lqhalf*16)=up;
         \\    }
-        \\    if(sg<4 && scale_row<N && k+(sg>>1)<blocks)
-        \\        exps[buf][sg>>1][(sg&1)*32+lane]=m5_decode_ue8m0_scale_hoisted(
-        \\            meta,scale_row*blocks+k+(sg>>1),padding,origin,scales,scales,esc_idx,esc_val);
+        \\    if(scale_row<N && k+st<blocks){
+        \\        exps[buf][st][scol]=m5_load_scale(meta,scale_row*blocks+k+st,padding,origin,scales,esc_idx,esc_val);
+        \\    } else
+        \\        exps[buf][st][scol]=0.0f;
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\    if(m>=live || tile+(sg&1)*32>=N) continue;
+        \\    if(m>=live) continue;
+        \\    #pragma clang loop unroll(full)
         \\    for(uint t=0;t<2;t++){
         \\        if(k+t>=blocks) break;
-    ++ "\n" ++ mxfp4_nax.naxMppStep("stride", "(stride/32)", "(k+t)", "bT_tg[buf][t][(h&4)+(sg&1)*2+((h>>1)&1)][h&1][lane>>1][lane&1]", "exps[buf][t]") ++ "\n" ++
+        \\        thread uint *ap=(thread uint*)&left;
+        \\        const device int8_t *x0=x+size_t(a0)*stride+(k+t)*32+ox;
+        \\        const device int8_t *x1=x+size_t(a1)*stride+(k+t)*32+ox;
+        \\        ap[0]=*(const device uint*)x0; ap[1]=*(const device uint*)x1;
+        \\        ap[2]=*(const device uint*)(x0+16); ap[3]=*(const device uint*)(x1+16);
+        \\        bt_t b_blk(&ws_tg[buf][t][0],extents<int,32,64>(),array<int,2>{1,32});
+        \\        float s0=0.5f*xs[size_t(a0)*(stride/32)+(k+t)], s1=0.5f*xs[size_t(a1)*(stride/32)+(k+t)];
+        \\        op.run(left,b_blk,c);
+        \\        #pragma clang loop unroll(full)
+        \\        for(uint nb=0;nb<4;nb++){
+        \\            float4 sw=*(threadgroup float4*)(&exps[buf][t][nb*16+ox]);
+        \\            float4 lo=float4(float(c[nb*8+0]),float(c[nb*8+1]),float(c[nb*8+2]),float(c[nb*8+3]));
+        \\            float4 hi=float4(float(c[nb*8+4]),float(c[nb*8+5]),float(c[nb*8+6]),float(c[nb*8+7]));
+        \\            #pragma clang loop unroll(full)
+        \\            for(uint i=0;i<4;i++){
+        \\                acc0[nb][i]=fma(lo[i],s0*sw[i],acc0[nb][i]);
+        \\                acc1[nb][i]=fma(hi[i],s1*sw[i],acc1[nb][i]);
+        \\            }
+        \\        }
         \\    }
         \\}
-    ++ "\n" ++ mxfp4_nax.naxEpilogue("m>=live || tile+(sg&1)*32>=N", "uint(PITCH)");
+        \\if(m>=live) return;
+        \\#pragma clang loop unroll(full)
+        \\for(uint qhalf=0;qhalf<2;qhalf++){
+        \\    if(tile+qhalf*32>=N) continue;
+        \\    uint colbase=tile+qhalf*32+ox;
+        \\    if(FUSE_ACT){
+        \\        float4 v0[2], v1[2];
+        \\        v0[0]=relu2(acc0[2*qhalf],as_type<float>(CLAMP)); v0[1]=relu2(acc0[2*qhalf+1],as_type<float>(CLAMP));
+        \\        v1[0]=relu2(acc1[2*qhalf],as_type<float>(CLAMP)); v1[1]=relu2(acc1[2*qhalf+1],as_type<float>(CLAMP));
+        \\        float4 mx0=max(v0[0],v0[1]), mx1=max(v1[0],v1[1]);
+        \\        float p0=max(max(mx0.x,mx0.y),max(mx0.z,mx0.w));
+        \\        float p1=max(max(mx1.x,mx1.y),max(mx1.z,mx1.w));
+        \\        p0=max(p0,simd_shuffle_xor(p0,1)); p0=max(p0,simd_shuffle_xor(p0,8));
+        \\        p1=max(p1,simd_shuffle_xor(p1,1)); p1=max(p1,simd_shuffle_xor(p1,8));
+        \\        float sx0=precise::divide(p0,127.0f), sx1=precise::divide(p1,127.0f);
+        \\        if(row<live){
+        \\            size_t off=size_t(start+row)*uint(PITCH)+colbase;
+        \\            if(ox==0) qs[off/32]=sx0;
+        \\            *(device char4*)(q+off)=sx0==0?char4(0):char4(rint(min(precise::divide(v0[0],float4(sx0)),127.0f)));
+        \\            *(device char4*)(q+off+16)=sx0==0?char4(0):char4(rint(min(precise::divide(v0[1],float4(sx0)),127.0f)));
+        \\        }
+        \\        if(row+8<live){
+        \\            size_t off=size_t(start+row+8)*uint(PITCH)+colbase;
+        \\            if(ox==0) qs[off/32]=sx1;
+        \\            *(device char4*)(q+off)=sx1==0?char4(0):char4(rint(min(precise::divide(v1[0],float4(sx1)),127.0f)));
+        \\            *(device char4*)(q+off+16)=sx1==0?char4(0):char4(rint(min(precise::divide(v1[1],float4(sx1)),127.0f)));
+        \\        }
+        \\    } else {
+        \\        if(row<live){
+        \\            size_t off=size_t(slots[start+row])*N+colbase;
+        \\            *(device float4*)(pairs+off)=acc0[2*qhalf];
+        \\            *(device float4*)(pairs+off+16)=acc0[2*qhalf+1];
+        \\        }
+        \\        if(row+8<live){
+        \\            size_t off=size_t(slots[start+row+8])*N+colbase;
+        \\            *(device float4*)(pairs+off)=acc1[2*qhalf];
+        \\            *(device float4*)(pairs+off+16)=acc1[2*qhalf+1];
+        \\        }
+        \\    }
+        \\}
+    ;
 
     pub const mix_source = mxfp4_nax.mix_source;
 

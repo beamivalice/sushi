@@ -98,6 +98,21 @@ fn validateBank(bank: RaggedBank, e: usize, l: usize) !void {
     }
 }
 
+/// Launch config for `m5_mxfp4_ragged_nax_i8_gemm`: both resident sorted `Plan` and
+/// streamed short-wave callers must share its 4-SG, 128-thread threadgroup geometry.
+pub fn naxGemmConfig(up: bool, l: c_int, pitch: c_int, n_work: c_int, out_n: c_int, rows: c_int, windows: c_int, topk: c_int, limit: f32) !api.KernelConfig {
+    const threads: c_int = 128;
+    const tile: c_int = 64;
+    var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n_work + tile - 1, tile) * threads, windows, 1 }, .group = .{ threads, 1, 1 } };
+    try cfg.addTemplate("TOPK", .{ .int = topk });
+    try cfg.addTemplate("FUSE_ACT", .{ .boolean = up });
+    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(limit) });
+    try cfg.addTemplate("L", .{ .int = l });
+    try cfg.addTemplate("PITCH", .{ .int = pitch });
+    try mxfp4_nax.addNaxOutputs(&cfg, up, rows, out_n);
+    return cfg;
+}
+
 const Plan = struct {
     bank: RaggedBank,
     ids: Arr,
@@ -124,6 +139,7 @@ const Plan = struct {
         const pitch = p.bank.hiddenPitch();
         const n_work = if (up) p.bank.max_h else p.l;
         const out_n = if (up) pitch else p.l;
+        if (nax) return naxGemmConfig(up, p.l, pitch, n_work, out_n, p.rows, y, p.topk, p.limit);
         const threads: c_int = if (p.routes != null) 256 else 64;
         const tile: c_int = if (p.routes != null) 64 else @divExact(128, p.decodeLanes(up));
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n_work + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
@@ -132,7 +148,7 @@ const Plan = struct {
         try cfg.addTemplate("CLAMP", .{ .int = @bitCast(p.limit) });
         try cfg.addTemplate("L", .{ .int = p.l });
         try cfg.addTemplate("PITCH", .{ .int = pitch });
-        if (nax) try mxfp4_nax.addNaxOutputs(&cfg, up, p.rows, out_n) else try cfg.addOutput(&.{ p.rows, out_n }, .float32);
+        try cfg.addOutput(&.{ p.rows, out_n }, .float32);
         return cfg;
     }
 
@@ -448,7 +464,7 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     // Only the window count enters the sorted grid. Reuse the two-row shape.
     const sorted = Plan{ .bank = bank, .ids = ids, .l = 96, .topk = 1, .rows = 2, .limit = 16, .routes = .{ ids, ids } };
     try std.testing.expectEqual([3]c_int{ 2 * 256, 2, 1 }, (try sorted.config(false, false)).grid);
-    try std.testing.expectEqual([3]c_int{ 2 * 256, 2, 1 }, (try sorted.config(false, true)).grid);
+    try std.testing.expectEqual([3]c_int{ 2 * 128, 2, 1 }, (try sorted.config(false, true)).grid);
     const y = try forwardRagged(x, ids, weights, bank, 16);
     defer api.free(y);
     for (try api.data(f32, y), 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i < 96) 0 else 0.5), v);
@@ -519,13 +535,13 @@ test "mistral5 ragged canonical_h unifies scratch pitch without inflating grid.x
     var p = Plan{ .bank = bank, .ids = undefined, .l = 1536, .topk = 10, .rows = 40960, .limit = 16, .routes = .{ undefined, undefined } };
     const up_cfg = try p.gridConfig(true, true, 64);
     // Grid covers only bank.max_h (5376 / 64 = 84 tiles), not canonical_h (112 tiles).
-    try std.testing.expectEqual([3]c_int{ 84 * 256, 64, 1 }, up_cfg.grid);
+    try std.testing.expectEqual([3]c_int{ 84 * 128, 64, 1 }, up_cfg.grid);
     // NAX up outputs use canonical_h (7168) so every layer shares the same pool size classes.
     try std.testing.expectEqual(@as(c_int, 7168), up_cfg.out_shapes[0][1]);
     try std.testing.expectEqual(@as(c_int, 7168 / 32), up_cfg.out_shapes[1][1]);
     try std.testing.expectEqual(@as(c_int, 7168), up_cfg.targs[4].value.int);
     const dn_cfg = try p.gridConfig(false, true, 64);
-    try std.testing.expectEqual([3]c_int{ 24 * 256, 64, 1 }, dn_cfg.grid);
+    try std.testing.expectEqual([3]c_int{ 24 * 128, 64, 1 }, dn_cfg.grid);
     try std.testing.expectEqual(@as(c_int, 1536), dn_cfg.out_shapes[2][1]);
     try std.testing.expectEqual(@as(c_int, 7168), dn_cfg.targs[4].value.int);
 }
@@ -823,8 +839,145 @@ test "mistral5 forwardRagged matches CPU across grouped and sorted cutovers" {
     }
 }
 
+test "mistral5 ragged NAX prefill matches CPU across 64-column tiles and windows" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const dev = @import("sushi_device").current();
+    if (!dev.has(.matrix_g17)) return;
+
+    const experts = 8;
+    const l = 64;
+    const topk = 4;
+    const t = 140;
+    for ([_]usize{ 32, 64, 96, 128 }) |width| {
+        const w1_blocks = l / 32;
+        const w2_blocks = width / 32;
+        const w1_len: usize = experts * width * (l / 2);
+        const w2_len: usize = experts * l * (width / 2);
+        var w1_buf: [experts * 128 * (l / 2)]u8 = undefined;
+        var w2_buf: [experts * l * 64]u8 = undefined;
+        const w1 = w1_buf[0..w1_len];
+        const w2 = w2_buf[0..w2_len];
+        @memset(w1, 0);
+        @memset(w2, 0);
+        var offs1: [experts]u32 = undefined;
+        var offs2: [experts]u32 = undefined;
+        var widths: [experts]u32 = undefined;
+        var raw1: [experts * 128 * 4]u8 = undefined;
+        var raw2: [experts * l * 4]u8 = undefined;
+        const raw1_len = experts * width * w1_blocks;
+        const raw2_len = experts * l * w2_blocks;
+        @memset(raw1[0..raw1_len], 127);
+        @memset(raw2[0..raw2_len], 127);
+        for (0..experts) |e| {
+            offs1[e] = @intCast(e * width * (l / 2) / 16);
+            offs2[e] = @intCast(e * l * (width / 2) / 16);
+            widths[e] = @intCast(width);
+            for (0..width) |row| {
+                const p = (e * width + row) * (l / 2) + e / 2;
+                w1[p] = if (e % 2 == 0) 2 else 0x20;
+            }
+            for (0..l) |row| {
+                const p = (e * l + row) * (width / 2);
+                w2[p] = 2;
+            }
+        }
+        const w1_arr = try api.newData(w1.ptr, &.{@intCast(w1_len)}, .uint8);
+        defer api.free(w1_arr);
+        const w2_arr = try api.newData(w2.ptr, &.{@intCast(w2_len)}, .uint8);
+        defer api.free(w2_arr);
+        const offs1_arr = try api.newData(&offs1, &.{experts}, .uint32);
+        defer api.free(offs1_arr);
+        const offs2_arr = try api.newData(&offs2, &.{experts}, .uint32);
+        defer api.free(offs2_arr);
+        const widths_arr = try api.newData(&widths, &.{experts}, .uint32);
+        defer api.free(widths_arr);
+        const mode = try api.newData(&@as([experts]u8, @splat(0)), &.{experts}, .uint8);
+        defer api.free(mode);
+        const raw1_arr = try api.newData(raw1[0..raw1_len].ptr, &.{@intCast(raw1_len)}, .uint8);
+        defer api.free(raw1_arr);
+        const raw2_arr = try api.newData(raw2[0..raw2_len].ptr, &.{@intCast(raw2_len)}, .uint8);
+        defer api.free(raw2_arr);
+        const table = try api.newData(&@as([4 * experts]u8, @splat(0)), &.{4 * experts}, .uint8);
+        defer api.free(table);
+        const esc = try api.newData(&@as([experts + 1]u32, @splat(0)), &.{experts + 1}, .uint32);
+        defer api.free(esc);
+        const zero_off = try api.newData(&@as([experts]u32, @splat(0)), &.{experts}, .uint32);
+        defer api.free(zero_off);
+        const s1 = Scales{ .raw = raw1_arr, .codes = raw1_arr, .scale_mode = mode, .lut = table, .row_base = raw1_arr, .row_off = zero_off, .esc_off = esc, .esc_idx = zero_off, .esc_val = mode };
+        const s2 = Scales{ .raw = raw2_arr, .codes = raw2_arr, .scale_mode = mode, .lut = table, .row_base = raw2_arr, .row_off = zero_off, .esc_off = esc, .esc_idx = zero_off, .esc_val = mode };
+        const bank = RaggedBank{
+            .max_h = @intCast(width),
+            .expert_h = widths_arr,
+            .w1_data = w1_arr,
+            .w2_data = w2_arr,
+            .w1_offs16 = offs1_arr,
+            .w2_offs16 = offs2_arr,
+            .ws1_offs = zero_off,
+            .ws2_offs = zero_off,
+            .ws1 = s1,
+            .ws2 = s2,
+        };
+        var values: [t][l]f32 = undefined;
+        var routes: [t][topk]u32 = undefined;
+        var mix: [t][topk]f32 = undefined;
+        for (0..t) |r| {
+            for (0..l) |j| values[r][j] = @as(f32, @floatFromInt(@as(i32, @intCast((r * 7 + j * 3) % 17)) - 8)) / 16;
+            for (0..topk) |j| {
+                routes[r][j] = @intCast((r + j) % experts);
+                mix[r][j] = @as(f32, @floatFromInt(j + 1)) / 16;
+            }
+        }
+        const ids = try api.newData(&routes, &.{ t, topk }, .uint32);
+        defer api.free(ids);
+        const x = try api.newData(@ptrCast(&values), &.{ t, l }, .float32);
+        defer api.free(x);
+        const weights = try api.newData(&mix, &.{ t, topk }, .float32);
+        defer api.free(weights);
+        const y = try forwardRagged(x, ids, weights, bank, 16);
+        defer api.free(y);
+        const actual = try api.data(f32, y);
+        for (0..t) |r| {
+            const block = quant(values[r][0..32]);
+            var expected: f32 = 0;
+            for (routes[r], mix[r]) |e, weight| {
+                const v = @as(f32, @floatFromInt(block.x[e])) * block.sx;
+                const h = activate(v);
+                expected = @mulAdd(f32, weight, (h / 127) * 127, expected);
+            }
+            for (actual[r * l ..][0..l]) |v| try std.testing.expectApproxEqAbs(expected, v, 1e-5);
+        }
+    }
+}
+
 test "mistral5 lossless m5_scale guards E8M0 NaN sentinel 0xFF" {
     try std.testing.expect(std.mem.indexOf(u8, decoder_header, "(v==255u)?NAN:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nax_source, "m5_load_scale(") != null);
+}
+
+test "mistral5 ragged naxGemmConfig matches Nano, Flash, partial-64, and short-wave geometry" {
+    const nano_up = try naxGemmConfig(true, 768, 4096, 3072, 4096, 320, 12, 10, 16.0);
+    try std.testing.expectEqual([3]c_int{ 48 * 128, 12, 1 }, nano_up.grid);
+    try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, nano_up.group);
+    try std.testing.expectEqual(@as(c_int, 4096), nano_up.out_shapes[0][1]);
+    try std.testing.expectEqual(@as(c_int, 128), nano_up.out_shapes[1][1]);
+    try std.testing.expectEqual(@as(c_int, 1), nano_up.out_shapes[2][0]);
+
+    const flash_dn = try naxGemmConfig(false, 1536, 7168, 1536, 1536, 640, 20, 10, 16.0);
+    try std.testing.expectEqual([3]c_int{ 24 * 128, 20, 1 }, flash_dn.grid);
+    try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, flash_dn.group);
+    try std.testing.expectEqual(@as(c_int, 1), flash_dn.out_shapes[0][0]);
+    try std.testing.expectEqual(@as(c_int, 1536), flash_dn.out_shapes[2][1]);
+
+    // Non-64-aligned partial tile widths (32, 96, 160) round up by 64-col tiles at 128 threads/TG.
+    const partial_up = try naxGemmConfig(true, 96, 160, 160, 160, 17, 4, 1, 16.0);
+    try std.testing.expectEqual([3]c_int{ 3 * 128, 4, 1 }, partial_up.grid);
+    try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, partial_up.group);
+    try std.testing.expectEqual(@as(c_int, 1), partial_up.targs[0].value.int);
 }
 
 test "mistral5 grouped decode preserves bit-exact parity for count 1, 2, 3, 4, 5, 8" {
@@ -1223,5 +1376,426 @@ test "mistral5 lossless non-NAX smat multi-block prefetch and non-mult-64 N bit-
         const y_smat = try p_smat.project(h_sorted, false);
         defer api.free(y_smat);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, y_dec)), std.mem.sliceAsBytes(try api.data(f32, y_smat)));
+    }
+}
+
+test "mistral5 ragged NAX down projection tiles match exact CPU sums" {
+    const lut_nib = [_]i32{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    if (!@import("sushi_device").current().has(.matrix_g17)) return;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const a = std.testing.allocator;
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const Case = struct { l_out: usize, heights: []const usize, lives: []const usize };
+    const shapes = [_]Case{
+        .{ .l_out = 32, .heights = &.{ 32, 64, 96, 32, 224, 64, 96, 32 }, .lives = &.{ 64, 3, 64, 17, 55, 7, 63, 11 } },
+        .{ .l_out = 64, .heights = &.{ 160, 96, 224, 64, 32, 96, 128, 64 }, .lives = &.{ 9, 33, 1, 64, 21, 60, 43, 15 } },
+        .{ .l_out = 96, .heights = &.{ 32, 224, 64, 160, 96, 32, 64, 128 }, .lives = &.{ 1, 19, 64, 2, 64, 29, 64, 23 } },
+    };
+
+    for (shapes) |cs| {
+        const E = cs.heights.len;
+        const out_l: c_int = @intCast(cs.l_out);
+        var total_pos: usize = 0;
+        var max_w: usize = 32;
+        var sum_w: usize = 0;
+        var sum_s: usize = 0;
+        for (0..E) |e| {
+            const live = cs.lives[e];
+            try std.testing.expect(live <= 64);
+            total_pos += live;
+            const h = cs.heights[e];
+            if (h > max_w) max_w = h;
+            sum_w += cs.l_out * (h / 2);
+            sum_s += cs.l_out * (h / 32);
+        }
+        try std.testing.expect(total_pos <= 512);
+        const pitch_c: c_int = @intCast(max_w);
+        const p_rows: c_int = @intCast(total_pos);
+
+        const w_host = try a.alloc(u8, sum_w);
+        defer a.free(w_host);
+        const s_host = try a.alloc(u8, sum_s);
+        defer a.free(s_host);
+        var w_off16_h: [16]u32 = undefined;
+        var w_byte_off: [16]usize = undefined;
+        var s_base_h: [16]u32 = undefined;
+        var l_heights_h: [16]u32 = undefined;
+        var w_cur: usize = 0;
+        var s_cur: usize = 0;
+        for (0..E) |e| {
+            const h = cs.heights[e];
+            const blocks: usize = h / 32;
+            w_off16_h[e] = @intCast(w_cur / 16);
+            w_byte_off[e] = w_cur;
+            s_base_h[e] = @intCast(s_cur);
+            l_heights_h[e] = @intCast(h);
+            for (0..(cs.l_out * (h / 2))) |j| {
+                w_host[w_cur + j] = @intCast((j * 71 + w_cur * 13 + e * 17 + 5) % 256);
+            }
+            w_cur += cs.l_out * (h / 2);
+            for (0..cs.l_out) |r| {
+                for (0..blocks) |b| {
+                    const v: u8 = @intCast(126 + ((r * 5 + b * 3 + e) % 3));
+                    s_host[s_cur + r * blocks + b] = v;
+                }
+            }
+            s_cur += cs.l_out * blocks;
+        }
+
+        // Destination permutation of 0..total_pos so every output pair row is written once.
+        var dst_perm: [512]u32 = undefined;
+        for (0..total_pos) |i| dst_perm[i] = @intCast(i);
+        var pr1 = std.Random.DefaultPrng.init(0x5555_7711 + @as(u64, cs.l_out));
+        const rnd1 = pr1.random();
+        var kn: usize = total_pos;
+        while (kn > 1) {
+            kn -= 1;
+            const j = rnd1.uintLessThan(usize, kn + 1);
+            std.mem.swap(u32, &dst_perm[kn], &dst_perm[j]);
+        }
+
+        const slots_h = try a.alloc(u32, total_pos);
+        defer a.free(slots_h);
+        var wins_h: [16 * 3]u32 = undefined;
+        var pos_e: [512]usize = undefined;
+        var start_pos: usize = 0;
+        for (0..E) |e| {
+            wins_h[e * 3 + 0] = @intCast(e);
+            wins_h[e * 3 + 1] = @intCast(start_pos);
+            wins_h[e * 3 + 2] = @intCast(cs.lives[e]);
+            for (start_pos..start_pos + cs.lives[e]) |pos| pos_e[pos] = e;
+            start_pos += cs.lives[e];
+        }
+        for (0..total_pos) |i| slots_h[i] = dst_perm[i];
+
+        const x_host = try a.alloc(u8, total_pos * max_w);
+        defer a.free(x_host);
+        const xs_host = try a.alloc(f32, total_pos * (max_w / 32));
+        defer a.free(xs_host);
+        for (0..total_pos) |pos| {
+            for (0..max_w) |k| {
+                const raw_i: i32 = @mod(@as(i32, @intCast(pos)) * 13 + @as(i32, @intCast(k)) * 7 + 5, 61) - 30;
+                x_host[pos * max_w + k] = @bitCast(@as(i8, @intCast(raw_i)));
+            }
+            for (0..(max_w / 32)) |kb| {
+                xs_host[pos * (max_w / 32) + kb] = if ((pos + kb) % 3 == 0) 4.0 else 2.0;
+            }
+        }
+
+        const raw_scales = try api.newData(s_host.ptr, &.{@intCast(s_host.len)}, .uint8);
+        defer api.free(raw_scales);
+        const ar0 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        const dummy_u = try api.newData(&ar0, &.{8}, .uint8);
+        defer api.free(dummy_u);
+        const mode_zero = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        const modes_u = try api.newData(mode_zero[0..E].ptr, &.{@intCast(E)}, .uint8);
+        defer api.free(modes_u);
+        const zero32: [17]u32 = @splat(0);
+        const off_u = try api.newData(&zero32, &.{@intCast(E + 1)}, .uint32);
+        defer api.free(off_u);
+        const eidx_u = try api.newData(&zero32, &.{@intCast(E)}, .uint32);
+        defer api.free(eidx_u);
+        const sbase_u = try api.newData(s_base_h[0..E].ptr, &.{@intCast(E)}, .uint32);
+        defer api.free(sbase_u);
+        const dx = try api.newData(x_host.ptr, &.{ p_rows, pitch_c }, .int8);
+        defer api.free(dx);
+        const xs = try api.newData(xs_host.ptr, &.{ p_rows, @divExact(pitch_c, 32) }, .float32);
+        defer api.free(xs);
+        const slots_arr = try api.newData(slots_h.ptr, &.{p_rows}, .uint32);
+        defer api.free(slots_arr);
+        const wins_arr = try api.newData(wins_h[0 .. E * 3].ptr, &.{ @intCast(E), 3 }, .uint32);
+        defer api.free(wins_arr);
+
+        const highs_u = try api.newData(l_heights_h[0..E].ptr, &.{@intCast(E)}, .uint32);
+        defer api.free(highs_u);
+        const wb_arr = try api.newData(w_host.ptr, &.{@intCast(w_host.len)}, .uint8);
+        defer api.free(wb_arr);
+        const woff_u = try api.newData(w_off16_h[0..E].ptr, &.{@intCast(E)}, .uint32);
+        defer api.free(woff_u);
+
+        const scales_dummy = Scales{
+            .raw = raw_scales,
+            .codes = dummy_u,
+            .scale_mode = modes_u,
+            .lut = dummy_u,
+            .row_base = dummy_u,
+            .row_off = eidx_u,
+            .esc_off = off_u,
+            .esc_idx = eidx_u,
+            .esc_val = dummy_u,
+        };
+        const bank = RaggedBank{
+            .max_h = pitch_c,
+            .canonical_h = 0,
+            .expert_h = highs_u,
+            .w1_data = wb_arr,
+            .w2_data = wb_arr,
+            .w1_offs16 = woff_u,
+            .w2_offs16 = woff_u,
+            .ws1_offs = sbase_u,
+            .ws2_offs = sbase_u,
+            .ws1 = scales_dummy,
+            .ws2 = scales_dummy,
+        };
+        const p = Plan{
+            .bank = bank,
+            .ids = slots_arr,
+            .l = out_l,
+            .topk = 1,
+            .rows = p_rows,
+            .limit = 16.0,
+            .routes = .{ slots_arr, wins_arr },
+        };
+        const out = try p.int8Project(dx, xs, false);
+        defer for (out) |v| api.free(v);
+        const actual = try api.data(f32, out[2]);
+
+        const expected = try a.alloc(f32, total_pos * cs.l_out);
+        defer a.free(expected);
+        for (0..total_pos) |pos| {
+            const dst_row: usize = @intCast(dst_perm[pos]);
+            const e = pos_e[pos];
+            const h = cs.heights[e];
+            const blocks: usize = h / 32;
+            const base_wbytes = w_byte_off[e];
+            const base_sbytes: usize = @intCast(s_base_h[e]);
+            for (0..cs.l_out) |d| {
+                var acc_num2: i64 = 0;
+                for (0..blocks) |k| {
+                    var sum_i: i32 = 0;
+                    for (0..16) |bi| {
+                        const packed_b = w_host[base_wbytes + d * (h / 2) + k * 16 + bi];
+                        const xb0: i32 = @as(i8, @bitCast(x_host[pos * max_w + k * 32 + bi * 2]));
+                        const xb1: i32 = @as(i8, @bitCast(x_host[pos * max_w + k * 32 + bi * 2 + 1]));
+                        sum_i += xb0 * lut_nib[packed_b & 15] + xb1 * lut_nib[packed_b >> 4];
+                    }
+                    const s0: f32 = 0.5 * xs_host[pos * (max_w / 32) + k];
+                    const eb: u8 = s_host[base_sbytes + d * blocks + k];
+                    const sw_val: f32 = switch (eb) {
+                        126 => 0.5,
+                        127 => 1.0,
+                        128 => 2.0,
+                        else => unreachable,
+                    };
+                    const m2: i64 = @intFromFloat((s0 * sw_val) * 2.0);
+                    acc_num2 += @as(i64, sum_i) * m2;
+                }
+                expected[dst_row * cs.l_out + d] = @as(f32, @floatFromInt(acc_num2)) * 0.5;
+            }
+        }
+        try std.testing.expectEqual(total_pos * cs.l_out, actual.len);
+        try std.testing.expectEqualSlices(f32, expected, actual);
+    }
+}
+
+test "mistral5 ragged NAX fused up tiles match distinct CPU columns and requant" {
+    const lut_nib = [_]i32{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    if (!@import("sushi_device").current().has(.matrix_g17)) return;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const a = std.testing.allocator;
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const E = 4;
+    const in_k: usize = 96;
+    const blocks_in = in_k / 32;
+    const heights = [E]usize{ 32, 96, 160, 64 };
+    const lives = [E]usize{ 33, 64, 17, 63 };
+    const max_h: usize = 160;
+    const pitch: c_int = @intCast(max_h);
+    const total_pos: usize = lives[0] + lives[1] + lives[2] + lives[3];
+    const out_l: c_int = @intCast(in_k);
+
+    var w_host = try a.alloc(u8, E * max_h * (in_k / 2));
+    defer a.free(w_host);
+    var s_host = try a.alloc(u8, E * max_h * blocks_in);
+    defer a.free(s_host);
+    @memset(s_host, 127);
+    const w_off16: [E]u32 = blk: {
+        var off: [E]u32 = undefined;
+        for (0..E) |e| off[e] = @intCast((e * max_h * (in_k / 2)) / 16);
+        break :blk off;
+    };
+
+    for (0..E) |e| {
+        const h = heights[e];
+        for (0..h) |d| {
+            for (0..(in_k / 2)) |j| {
+                w_host[e * max_h * (in_k / 2) + d * (in_k / 2) + j] = @intCast((d * 53 + j * 131 + e * 97 + 29) % 256);
+            }
+            for (0..blocks_in) |kb| {
+                const scale_options = [_]u8{ 125, 126, 127, 128, 129 };
+                s_host[e * max_h * blocks_in + d * blocks_in + kb] = scale_options[(d * 3 + kb * 7 + e) % scale_options.len];
+            }
+        }
+    }
+
+    var dst_perm: [total_pos]u32 = undefined;
+    for (0..total_pos) |i| dst_perm[i] = @intCast(i);
+    var prng = std.Random.DefaultPrng.init(0x5A17_44D9);
+    const rnd = prng.random();
+    var kn: usize = total_pos;
+    while (kn > 1) {
+        kn -= 1;
+        const swap_idx = rnd.uintLessThan(usize, kn + 1);
+        std.mem.swap(u32, &dst_perm[kn], &dst_perm[swap_idx]);
+    }
+
+    var wins_h: [E * 3]u32 = undefined;
+    var pos_e: [total_pos]usize = undefined;
+    var start_pos: usize = 0;
+    for (0..E) |e| {
+        wins_h[e * 3 + 0] = @intCast(e);
+        wins_h[e * 3 + 1] = @intCast(start_pos);
+        wins_h[e * 3 + 2] = @intCast(lives[e]);
+        for (start_pos..start_pos + lives[e]) |pos| pos_e[pos] = e;
+        start_pos += lives[e];
+    }
+
+    const x_host = try a.alloc(u8, total_pos * in_k);
+    defer a.free(x_host);
+    const xs_host = try a.alloc(f32, total_pos * blocks_in);
+    defer a.free(xs_host);
+    for (0..total_pos) |src_row| {
+        for (0..in_k) |k| {
+            const raw_i: i32 = @mod(@as(i32, @intCast(src_row)) * 19 + @as(i32, @intCast(k)) * 23 + 7, 41) - 20;
+            x_host[src_row * in_k + k] = @bitCast(@as(i8, @intCast(raw_i)));
+        }
+        for (0..blocks_in) |kb| {
+            xs_host[src_row * blocks_in + kb] = if ((src_row + kb) % 2 == 0) 2.0 else 8.0;
+        }
+    }
+
+    const ar0 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    const dummy_u = try api.newData(&ar0, &.{8}, .uint8);
+    defer api.free(dummy_u);
+    const mode_zero = [_]u8{ 0, 0, 0, 0 };
+    const modes_u = try api.newData(&mode_zero, &.{E}, .uint8);
+    defer api.free(modes_u);
+    const off_u = try api.newData(&[_]u32{ 0, @intCast(max_h * blocks_in), @intCast(2 * max_h * blocks_in), @intCast(3 * max_h * blocks_in) }, &.{E}, .uint32);
+    defer api.free(off_u);
+    const zeros32: [E + 1]u32 = @splat(0);
+    const zeros_u32 = try api.newData(&zeros32, &.{@intCast(E + 1)}, .uint32);
+    defer api.free(zeros_u32);
+    const zeros_e = try api.newData(&zeros32, &.{@intCast(E)}, .uint32);
+    defer api.free(zeros_e);
+
+    const raw_scales = try api.newData(s_host.ptr, &.{@intCast(s_host.len)}, .uint8);
+    defer api.free(raw_scales);
+    const s_dummy_scales = Scales{
+        .raw = raw_scales,
+        .codes = dummy_u,
+        .scale_mode = modes_u,
+        .lut = dummy_u,
+        .row_base = dummy_u,
+        .row_off = zeros_e,
+        .esc_off = zeros_u32,
+        .esc_idx = zeros_e,
+        .esc_val = dummy_u,
+    };
+
+    const dx = try api.newData(x_host.ptr, &.{ @intCast(total_pos), out_l }, .int8);
+    defer api.free(dx);
+    const xs = try api.newData(xs_host.ptr, &.{ @intCast(total_pos), @as(c_int, @intCast(blocks_in)) }, .float32);
+    defer api.free(xs);
+    const ids_arr = try api.newData(&dst_perm, &.{@intCast(total_pos)}, .uint32);
+    defer api.free(ids_arr);
+    const wins_arr = try api.newData(&wins_h, &.{ E, 3 }, .uint32);
+    defer api.free(wins_arr);
+    const highs_u = try api.newData(&[_]u32{ @intCast(heights[0]), @intCast(heights[1]), @intCast(heights[2]), @intCast(heights[3]) }, &.{E}, .uint32);
+    defer api.free(highs_u);
+    const theta_w = w_host.ptr;
+    const wb_arr = try api.newData(theta_w, &.{@intCast(w_host.len)}, .uint8);
+    defer api.free(wb_arr);
+    const woff_u = try api.newData(&w_off16, &.{E}, .uint32);
+    defer api.free(woff_u);
+
+    const bank = RaggedBank{
+        .max_h = pitch,
+        .canonical_h = 0,
+        .expert_h = highs_u,
+        .w1_data = wb_arr,
+        .w2_data = wb_arr,
+        .w1_offs16 = woff_u,
+        .w2_offs16 = woff_u,
+        .ws1_offs = off_u,
+        .ws2_offs = off_u,
+        .ws1 = s_dummy_scales,
+        .ws2 = s_dummy_scales,
+    };
+    const p = Plan{
+        .bank = bank,
+        .ids = ids_arr,
+        .l = out_l,
+        .topk = 1,
+        .rows = @intCast(total_pos),
+        .limit = 16.0,
+        .routes = .{ ids_arr, wins_arr },
+    };
+    const out = try p.int8Project(dx, xs, true);
+    defer for (out) |v| api.free(v);
+    const got_q = try api.data(i8, out[0]);
+    const got_qs = try api.data(f32, out[1]);
+    try std.testing.expectEqual(@as(usize, total_pos * max_h), got_q.len);
+    try std.testing.expectEqual(@as(usize, total_pos * (max_h / 32)), got_qs.len);
+
+    const want_h = try a.alloc(f32, total_pos * max_h);
+    defer a.free(want_h);
+    const want_qs = try a.alloc(f32, total_pos * (max_h / 32));
+    defer a.free(want_qs);
+    for (0..total_pos) |pos| {
+        for (0..max_h) |d| want_h[pos * max_h + d] = -1;
+        for (0..(max_h / 32)) |kb| want_qs[pos * (max_h / 32) + kb] = -1;
+    }
+    for (0..total_pos) |pos| {
+        const src = dst_perm[pos];
+        const e = pos_e[pos];
+        const h = heights[e];
+        var hvals: [max_h]f32 = undefined;
+        for (0..h) |d| {
+            var acc: f32 = 0;
+            for (0..blocks_in) |kb| {
+                var sum_i: i32 = 0;
+                for (0..16) |bi| {
+                    const wb = w_host[e * max_h * (in_k / 2) + d * (in_k / 2) + kb * 16 + bi];
+                    const xb0: i32 = @as(i8, @bitCast(x_host[src * in_k + kb * 32 + bi * 2]));
+                    const xb1: i32 = @as(i8, @bitCast(x_host[src * in_k + kb * 32 + bi * 2 + 1]));
+                    sum_i += xb0 * lut_nib[wb & 15] + xb1 * lut_nib[wb >> 4];
+                }
+                const eb = s_host[e * max_h * blocks_in + d * blocks_in + kb];
+                const sw_val = std.math.pow(f32, 2.0, @as(f32, @floatFromInt(@as(i32, eb) - 127)));
+                const s0 = 0.5 * xs_host[src * blocks_in + kb];
+                acc = @mulAdd(f32, @floatFromInt(sum_i), s0 * sw_val, acc);
+            }
+            hvals[d] = activate(acc);
+            want_h[pos * max_h + d] = hvals[d];
+        }
+        var kb_block: usize = 0;
+        while (kb_block < h / 32) : (kb_block += 1) {
+            var peak: f32 = hvals[kb_block * 32];
+            for (hvals[kb_block * 32 + 1 .. kb_block * 32 + 32]) |val| peak = @max(peak, val);
+            want_qs[pos * (max_h / 32) + kb_block] = peak / 127.0;
+        }
+    }
+
+    // Each column's dequantized value must land near its own cpu activation (within two quant codes,
+    // absorbing a rare one-ULP libm tanh vs precise::tanh difference at a bfloat midpoint).
+    for (0..total_pos) |pos| {
+        for (0..heights[pos_e[pos]]) |d| {
+            const kb = pos * (max_h / 32) + d / 32;
+            const sx_g = got_qs[kb];
+            const sx_w = want_qs[kb];
+            try std.testing.expectApproxEqAbs(sx_w, sx_g, @max(@abs(sx_w) * 0.02, 1e-6));
+            const deq = @as(f32, @floatFromInt(got_q[pos * max_h + d])) * sx_g;
+            try std.testing.expectApproxEqAbs(want_h[pos * max_h + d], deq, 2.1 * sx_g + 1e-4);
+        }
     }
 }

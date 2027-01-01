@@ -2846,17 +2846,9 @@ fn shortNaxPairs(x: Arr, slots: []const CacheSlotId, bank: lossless.RaggedBank, 
     var q = try api.launch2(try kernel(lossless.specs[3]), &.{x}, &quant);
     defer for (q) |a| api.free(a);
     inline for (.{ true, false }) |up| {
-        const n = if (up) bank.max_h else l;
+        const n: c_int = if (up) bank.max_h else l;
         const s = if (up) bank.ws1 else bank.ws2;
-        var config: api.KernelConfig = .{ .grid = .{ @divTrunc(n + 63, 64) * 256, @intCast(count), 1 }, .group = .{ 256, 1, 1 } };
-        try config.addTemplate("TOPK", .{ .int = 1 });
-        try config.addTemplate("FUSE_ACT", .{ .boolean = up });
-        try config.addTemplate("CLAMP", .{ .int = @bitCast(limit) });
-        try config.addTemplate("L", .{ .int = l });
-        try config.addTemplate("PITCH", .{ .int = bank.max_h });
-        try config.addOutput(if (up) &.{ rows, n } else &.{1}, .int8);
-        try config.addOutput(if (up) &.{ rows, @divExact(n, 32) } else &.{1}, .float32);
-        try config.addOutput(if (up) &.{1} else &.{ rows, n }, .float32);
+        var config = try lossless.naxGemmConfig(up, l, bank.max_h, n, n, rows, @intCast(count), 1, limit);
         const out = try api.launch3(try kernel(lossless.specs[1]), &.{
             bank.expert_h, if (up) bank.w1_data else bank.w2_data, if (up) bank.w1_offs16 else bank.w2_offs16, if (up) bank.ws1_offs else bank.ws2_offs,
             s.raw,         s.codes,                                s.scale_mode,                               s.lut,
@@ -4603,4 +4595,112 @@ test "mistral5_stream: earlyRoutes gates and freePendingRoutes/freeHostRoutes id
     eng.freeHostRoutes(&hr);
     eng.freeHostRoutes(&hr);
     try t.expectEqual(@as(usize, 0), hr.ids.len);
+}
+
+test "mistral5_stream: ragged short NAX rows match permuted co-batches" {
+    if (!@import("sushi_device").current().has(.matrix_g17)) return;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const E: usize = 12;
+    const L: usize = 128;
+    const max_H: usize = 160;
+    const heights = [E]u32{ 32, 64, 96, 128, 160, 64, 32, 96, 128, 160, 64, 96 };
+
+    var shard = SynthShard{ .allocator = allocator };
+    defer shard.deinit();
+    var prng = std.Random.DefaultPrng.init(0x7DAD570001);
+    const rng = prng.random();
+    var offsets: [E + 1]u64 = undefined;
+    for (0..E) |e| {
+        offsets[e] = shard.data.items.len;
+        const h: usize = heights[e];
+        const mode: u8 = @intCast(e % 3);
+        try addSynthRaggedMatrix(allocator, rng, &shard, e, 1, h, L, mode);
+        try addSynthRaggedMatrix(allocator, rng, &shard, e, 2, L, h, mode);
+    }
+    offsets[E] = shard.data.items.len;
+    try shard.add("layers.0.experts.expert_h", "U32", &.{E}, std.mem.sliceAsBytes(&heights));
+    try shard.add("layers.0.experts.offsets", "U64", &.{E + 1}, std.mem.sliceAsBytes(&offsets));
+    try shard.write(io, tmp.dir, "ragged-00001.safetensors");
+
+    const c = synthConfig(E, 4, L, max_H, true);
+    var src = try store.Source.open(io, allocator, tmp.dir);
+    defer src.deinit();
+    var plan = store.Plan{ .src = &src };
+    _ = try plan.bank("layers.0.", c.moe);
+    var res_storage = try plan.load(allocator);
+    defer res_storage.deinit();
+    const bank = try @import("mistral5_weights.zig").bindRaggedBankForTest(&res_storage, "layers.0.", c.moe);
+
+    const nax_cap: usize = @intCast(lossless.naxMinRows());
+    const want = [3]usize{ nax_cap * 4 / 10, nax_cap * 7 / 10, nax_cap -| 1 };
+    for (want) |arc_raw| {
+        const arc = if (arc_raw > 60) 60 else arc_raw;
+        const rows = if (arc >= nax_cap) nax_cap -| 1 else arc;
+        if (rows < 2 or rows >= nax_cap) continue;
+
+        var xf: [64][L]f32 = undefined;
+        for (0..64) |r| {
+            for (0..L) |j| {
+                xf[r][j] = @as(f32, @floatFromInt(@as(i32, @intCast((r * 41 + j * 23 + 11) % 101)) - 50)) / 32.0;
+            }
+        }
+        const x_row = try api.newData(&xf, &.{ 64, L }, .float32);
+        defer api.free(x_row);
+        const x_bf = try api.astype(x_row, .bfloat16);
+        defer api.free(x_bf);
+        var sub_x: [64 * L]u16 = undefined;
+        const Xmlen = L * 64;
+        const bf_all: []const u16 = try api.data(u16, x_bf);
+        if (bf_all.len != Xmlen) return error.TestUnexpectedResult;
+        for (0..rows) |r| {
+            for (0..L) |j| sub_x[r * L + j] = bf_all[r * L + j];
+        }
+
+        var slots_a: [64]CacheSlotId = undefined;
+        for (0..64) |r| {
+            slots_a[r] = CacheSlotId.fromIndex((r * 7 + arc) % E);
+        }
+
+        const xa_arr = try api.newData(&sub_x, &.{ @intCast(rows), L }, .bfloat16);
+        defer api.free(xa_arr);
+        const out_a = try shortNaxPairs(xa_arr, slots_a[0..rows], bank, 16.0);
+        defer api.free(out_a);
+
+        var perm: [64]usize = undefined;
+        for (0..64) |r| perm[r] = r;
+        var prng_b = std.Random.DefaultPrng.init(0x77_1234_0000 + @as(u64, @intCast(rows)));
+        const rnd = prng_b.random();
+        var n: usize = rows;
+        while (n > 1) {
+            n -= 1;
+            const j = rnd.uintLessThan(usize, n + 1);
+            std.mem.swap(usize, &perm[n], &perm[j]);
+        }
+
+        var sub_b: [64 * L]u16 = undefined;
+        var slots_b: [64]CacheSlotId = undefined;
+        for (0..rows) |r| {
+            for (0..L) |j| sub_b[r * L + j] = sub_x[perm[r] * L + j];
+            slots_b[r] = slots_a[perm[r]];
+        }
+
+        const xb_arr = try api.newData(&sub_b, &.{ @intCast(rows), L }, .bfloat16);
+        defer api.free(xb_arr);
+        const out_b = try shortNaxPairs(xb_arr, slots_b[0..rows], bank, 16.0);
+        defer api.free(out_b);
+
+        const va = try api.data(f32, out_a);
+        const vb = try api.data(f32, out_b);
+        for (0..rows) |r| {
+            try std.testing.expectEqualSlices(f32, va[perm[r] * L .. perm[r] * L + L], vb[r * L .. (r + 1) * L]);
+        }
+    }
 }
