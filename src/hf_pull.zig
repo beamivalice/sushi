@@ -35,11 +35,14 @@ pub const CurlRetry = struct {
 };
 
 test "HF curl retries only transient failures and respects cancellation" {
-    for ([_]u16{ 408, 429, 500, 502, 503, 504 }) |st| try std.testing.expect(CurlRetry.transient(0, st));
-    for ([_]u16{ 401, 403, 404 }) |st| try std.testing.expect(!CurlRetry.transient(22, st));
+    for ([_]u16{ 408, 429, 500, 502, 503, 504, 522, 524 }) |st| try std.testing.expect(CurlRetry.transient(0, st));
+    for ([_]u16{ 401, 403, 404, 501, 505 }) |st| try std.testing.expect(!CurlRetry.transient(22, st));
     try std.testing.expect(!CurlRetry.transient(18, 200));
     try std.testing.expect(!CurlRetry.transient(1, 302));
     try std.testing.expect(CurlRetry.transient(28, null));
+    try std.testing.expect(CurlRetry.transient(28, 200));
+    try std.testing.expect(CurlRetry.transient(28, 503));
+    try std.testing.expect(!CurlRetry.transient(28, 404));
     var retry = CurlRetry{};
     const stop = std.atomic.Value(bool).init(true);
     try std.testing.expect(!retry.again(std.testing.io, 28, null, &stop));

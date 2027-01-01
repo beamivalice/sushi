@@ -476,7 +476,7 @@ fn curlCaptureTransfer(allocator: std.mem.Allocator, io: std.Io, argv: []const [
         else => return error.FetchFailed,
     };
     if (code != 0) {
-        if (retry.again(io, code, null, reporter.stop)) return error.RetryTransfer;
+        if (retry.again(io, code, readCurlTailStatus(io, out), reporter.stop)) return error.RetryTransfer;
         if (reporter.stop) |stop| if (stop.load(.monotonic)) return error.PullCancelled;
         return error.FetchFailed;
     }
@@ -1220,6 +1220,18 @@ fn reconcileParallelPartialForSingle(allocator: std.mem.Allocator, io: std.Io, p
 }
 
 const SingleDownloadResult = enum { ok, unauthorized_401, not_found_4xx, failed, cancelled };
+
+fn readCurlTailStatus(io: std.Io, path: []const u8) ?u16 {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    const size = (f.stat(io) catch return null).size;
+    if (size == 0) return null;
+    var buf: [16]u8 = undefined;
+    const n = f.readPositionalAll(io, &buf, size -| buf.len) catch return null;
+    const tail = buf[0..n];
+    const cut = std.mem.lastIndexOfScalar(u8, tail, '\n') orelse return null;
+    return parseCurlHttpCode(tail[cut + 1 ..]);
+}
 
 fn parseCurlHttpCode(raw: []const u8) ?u16 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
@@ -3470,4 +3482,94 @@ test "cli: V1-15 readPromptStream closes open think tag on reasoning-only DONE" 
 
     try readPromptStream(a, &r, &out.writer);
     try std.testing.expectEqualStrings("<think>\nhmm\n</think>\n", out.written());
+}
+
+test "cli: readCurlTailStatus extracts trailing HTTP code on non-zero curl exits" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/curl.out", .{dir});
+    defer std.testing.allocator.free(path);
+
+    const cases = [_]struct { data: []const u8, want: ?u16 }{
+        .{ .data = "", .want = null },
+        .{ .data = "\n000", .want = null },
+        .{ .data = "no-newline-404", .want = null },
+        .{ .data = "x\n404", .want = 404 },
+        .{ .data = "0123456789abcdefghijklmnopqrstuvwxyz\n403", .want = 403 },
+        .{ .data = "partial\n200", .want = 200 },
+    };
+    for (cases) |c| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "curl.out", .data = c.data });
+        try std.testing.expectEqual(c.want, readCurlTailStatus(io, path));
+    }
+}
+
+test "cli: curlDownloadSingleOnce preserves truncated HTTP 200 failure and HTTP 401 fallback status" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const StubServer = struct {
+        listener: std.Io.net.Server,
+        io: std.Io,
+        stop_srv: std.atomic.Value(bool) = .init(false),
+        trunc_hits: std.atomic.Value(u32) = .init(0),
+        unauth_hits: std.atomic.Value(u32) = .init(0),
+
+        fn serve(self: *@This()) void {
+            while (!self.stop_srv.load(.acquire)) {
+                var stream = self.listener.accept(self.io) catch break;
+                defer stream.close(self.io);
+                if (self.stop_srv.load(.acquire)) break;
+                var req_buf: [2048]u8 = undefined;
+                const n_raw = std.c.read(stream.socket.handle, &req_buf, req_buf.len);
+                if (n_raw <= 0) continue;
+                const req = req_buf[0..@intCast(n_raw)];
+                var wbuf: [1024]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                if (std.mem.indexOf(u8, req, "GET /trunc200 ") != null) {
+                    _ = self.trunc_hits.fetchAdd(1, .monotonic);
+                    writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nabcde") catch continue;
+                } else {
+                    _ = self.unauth_hits.fetchAdd(1, .monotonic);
+                    writer.interface.writeAll("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch continue;
+                }
+                writer.interface.flush() catch continue;
+            }
+        }
+    };
+
+    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try bind_addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.ip4.port;
+    var stub: StubServer = .{ .listener = listener, .io = io };
+    const srv_thread = try std.Thread.spawn(.{}, StubServer.serve, .{&stub});
+    defer {
+        stub.stop_srv.store(true, .release);
+        const wake_addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (std.Io.net.IpAddress.connect(&wake_addr, io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        srv_thread.join();
+        stub.listener.deinit(io);
+    }
+
+    const trunc_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/trunc200", .{port});
+    defer a.free(trunc_url);
+    const trunc_part = try std.fmt.allocPrint(a, "{s}/trunc.partial", .{dir});
+    defer a.free(trunc_part);
+    try std.testing.expectEqual(SingleDownloadResult.failed, try curlDownloadSingleOnce(a, io, trunc_url, trunc_part, false, .{}, stderr_reporter));
+    try std.testing.expectEqual(@as(u32, 1), stub.trunc_hits.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 5), (try tmp.dir.statFile(io, "trunc.partial", .{})).size);
+
+    const auth_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/unauth", .{port});
+    defer a.free(auth_url);
+    const auth_part = try std.fmt.allocPrint(a, "{s}/auth.partial", .{dir});
+    defer a.free(auth_part);
+    try std.testing.expectEqual(SingleDownloadResult.unauthorized_401, try curlDownloadSingleOnce(a, io, auth_url, auth_part, false, .{}, stderr_reporter));
+    try std.testing.expectEqual(@as(u32, 1), stub.unauth_hits.load(.monotonic));
 }
