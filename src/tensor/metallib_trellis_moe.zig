@@ -241,6 +241,10 @@ fn srcSingleCleanXFc(comptime raw: []const u8) ?custom.SourceFn {
     }.f;
 }
 
+const expand_inputs = [_]InputSlot{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("sc", common.fix(.float32)), common.inSlot("s_inner", common.par("SI")), common.inSlot("s_svh", common.fix(.float16)), common.inSlot("unit", common.fix(.float32)), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) };
+const expand_redo_inputs = expand_inputs ++ [_]InputSlot{ common.inSlot("part", common.fix(.float16)), common.inSlot("redo", common.fix(.int32)) };
+const expand_params = [_]ParamSpec{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") };
+
 const ReduceFcKind = enum {
     plain,
     shared,
@@ -847,17 +851,33 @@ const static_simd_specs_base = [_]KernelSpec{
     .{
         .name = "sushi_trellis_down_reduce_fused_expand",
         .source_fn = srcReduceFc(rg_kernels.REDUCE_EXPAND_SOURCE, .fused_expand),
-        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("sc", common.fix(.float32)), common.inSlot("s_inner", common.par("SI")), common.inSlot("s_svh", common.fix(.float16)), common.inSlot("unit", common.fix(.float32)), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
+        .inputs = &expand_inputs,
         .outputs = &.{common.outSlot("y", common.par("XT"))},
-        .params = &.{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },
+        .params = &expand_params,
         .fc_filter = common.capTopkFused,
     },
     .{
         .name = "sushi_trellis_down_reduce_fused_expand_fp32",
         .source_fn = srcReduceFc(rg_kernels.REDUCE_EXPAND_FP32_SOURCE, .fused_expand),
-        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("sc", common.fix(.float32)), common.inSlot("s_inner", common.par("SI")), common.inSlot("s_svh", common.fix(.float16)), common.inSlot("unit", common.fix(.float32)), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
+        .inputs = &expand_inputs,
         .outputs = &.{common.outSlot("y", common.par("XT"))},
-        .params = &.{ .{ .name = "T", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .fc_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },
+        .params = &expand_params,
+        .fc_filter = common.capTopkFused,
+    },
+    .{
+        .name = "sushi_trellis_down_reduce_fused_expand_redo",
+        .source_fn = srcReduceFc(rg_kernels.expandRedo(rg_kernels.REDUCE_EXPAND_SOURCE), .fused_expand),
+        .inputs = &expand_redo_inputs,
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &expand_params,
+        .fc_filter = common.capTopkFused,
+    },
+    .{
+        .name = "sushi_trellis_down_reduce_fused_expand_redo_fp32",
+        .source_fn = srcReduceFc(rg_kernels.expandRedo(rg_kernels.REDUCE_EXPAND_FP32_SOURCE), .fused_expand),
+        .inputs = &expand_redo_inputs,
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &expand_params,
         .fc_filter = common.capTopkFused,
     },
     .{

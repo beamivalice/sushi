@@ -987,6 +987,8 @@ const reduce_expand_fp32_mlx = src_f16.metalReplaceFound(
     "float4(post[row * 4u], post[row * 4u + 1u], post[row * 4u + 2u], post[row * 4u + 3u])",
 );
 var fused_reduce_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var fused_reduce_expand_redo_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var fused_reduce_expand_redo_fp32_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var fused_reduce_expand_fp32_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// The hyper-connection expand a decode reduce can write its sum through: the stream `x` `[rows, 4, hidden]`, the new
@@ -1591,11 +1593,22 @@ pub fn reduceFused(s: mlx.mlx_stream, down: mlx.mlx_array, rb: *const Ragged, sl
     };
     const ins = [_]mlx.mlx_array{ down, rb.svh[2], slots, scores, sdown, se.bank.down.svh, try unitScore(s) };
     if (expand) |e| {
-        const kernel = if (e.fp32)
-            try kernels.getNamedKernel(&fused_reduce_expand_fp32_kernel, "sushi_trellis_down_reduce_fused_expand_fp32", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, reduce_expand_fp32_mlx, "")
-        else
-            try kernels.getNamedKernel(&fused_reduce_expand_kernel, "sushi_trellis_down_reduce_fused_expand", &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" }, &.{"y"}, reduce_expand_mlx, "");
-        const ov = try kernels.applyOuts(s, kernel, &(ins ++ [_]mlx.mlx_array{ e.x, e.post, e.comb }), cfg, 1);
+        const names = [_][*:0]const u8{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb" };
+        const inputs = ins ++ [_]mlx.mlx_array{ e.x, e.post, e.comb };
+        const ov = if (redo) |r| blk: {
+            const replay_names = names ++ [_][*:0]const u8{ "part", "redo" };
+            const kernel = if (e.fp32)
+                try kernels.getNamedKernel(&fused_reduce_expand_redo_fp32_kernel, "sushi_trellis_down_reduce_fused_expand_redo_fp32", &replay_names, &.{"y"}, rg_kernels.expandRedo(reduce_expand_fp32_mlx), "")
+            else
+                try kernels.getNamedKernel(&fused_reduce_expand_redo_kernel, "sushi_trellis_down_reduce_fused_expand_redo", &replay_names, &.{"y"}, rg_kernels.expandRedo(reduce_expand_mlx), "");
+            break :blk try kernels.applyOuts(s, kernel, &(inputs ++ [_]mlx.mlx_array{ r.part, r.at }), cfg, 1);
+        } else blk: {
+            const kernel = if (e.fp32)
+                try kernels.getNamedKernel(&fused_reduce_expand_fp32_kernel, "sushi_trellis_down_reduce_fused_expand_fp32", &names, &.{"y"}, reduce_expand_fp32_mlx, "")
+            else
+                try kernels.getNamedKernel(&fused_reduce_expand_kernel, "sushi_trellis_down_reduce_fused_expand", &names, &.{"y"}, reduce_expand_mlx, "");
+            break :blk try kernels.applyOuts(s, kernel, &inputs, cfg, 1);
+        };
         defer _ = mlx.mlx_vector_array_free(ov);
         return getOut(ov, 0);
     }
@@ -2030,7 +2043,7 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
 /// flat positions `bad` only. Those picks run alone, one row each, and the reduce sums their planes with the kept ones:
 /// the bytes of the whole chain over `slots`, as a pick's plane depends on its expert and its row's input only.
 /// Null where the whole chain would not have been this one.
-pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, host_slots: []const u16, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, kept: Kept, bad: []const u32) anyerror!?mlx.mlx_array {
+pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, host_slots: []const u16, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, kept: Kept, bad: []const u32, expand: ?StreamExpand) anyerror!?mlx.mlx_array {
     const geo = raggedGeometry(rb, topk);
     var ov = raggedOverrides();
     if (kept.shared_nax_off) ov.shared_nax_off = true;
@@ -2075,7 +2088,7 @@ pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *cons
     defer _ = mlx.mlx_array_free(middle);
     const part = try downPreparedMixed(s, middle, rb, slots_b, downs, 0, dp.down_sgs);
     defer _ = mlx.mlx_array_free(part);
-    return try reduceFused(s, kept.down, rb, slots, scores, kept.shared, se, rows, topk, out_dtype, null, .{ .part = part, .at = redo_at }, kept.shared_nsplit);
+    return try reduceFused(s, kept.down, rb, slots, scores, kept.shared, se, rows, topk, out_dtype, expand, .{ .part = part, .at = redo_at }, kept.shared_nsplit);
 }
 
 /// Miss-only partial redo for chains whose shared-expert output (including any shared-expert LoRA) was precomputed
