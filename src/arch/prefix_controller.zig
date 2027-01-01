@@ -176,6 +176,30 @@ pub fn isParked(comptime Request: type, seats: []const Seat(Request), r: *const 
     return i < seats.len and &seats[i].req == r;
 }
 
+pub fn useSeatRam(seats_on: bool, snapshots_on: bool, enabled: bool, backing: @import("traits.zig").RamBacking) bool {
+    return seats_on or (enabled and !snapshots_on and backing == .seats);
+}
+
+/// Called in the model turn. Only parked bytes count here. Held seats are checked on return.
+/// The release hook flushes and trims when bytes are freed; returns true iff parked bytes dropped.
+pub fn enforceSeatBudget(comptime Ops: type, entry: anytype, cap: u64, ask: @import("sched_abi.zig").ParkedAsk) bool {
+    if (cap == 0) return false;
+    const parked = Ops.parkedBesideLive(entry);
+    if (parked <= cap) return false;
+    var excess = ask;
+    excess.bytes = parked - cap;
+    Ops.releaseParked(entry, excess);
+    return Ops.parkedBesideLive(entry) < parked;
+}
+
+/// Keep up to 16 KiB for short turns. Ordinary publication reuses its full buffer.
+pub fn clearSeatTokens(tokens: *std.ArrayList(u32), allocator: ?std.mem.Allocator) void {
+    if (tokens.capacity > 4096) {
+        if (allocator) |a| return tokens.clearAndFree(a);
+    }
+    tokens.clearRetainingCapacity();
+}
+
 /// Resets what seat `i` parks; a held seat's state belongs to its running request and stays.
 pub fn drop(comptime Request: type, seats: []Seat(Request), i: usize) void {
     if (i >= seats.len) return;
@@ -1521,7 +1545,7 @@ pub fn PointPrefix(comptime Spec: type) type {
             pub fn clear(self: *Live, m: State) void {
                 for (self.points.items) |*p| m.releasePoint(p);
                 self.points.clearRetainingCapacity();
-                self.tokens.clearRetainingCapacity();
+                clearSeatTokens(&self.tokens, self.gpa);
                 self.tokens_hash = 0;
                 self.media_chain.clearRetainingCapacity();
                 self.kv = .dense;
@@ -1739,16 +1763,8 @@ pub fn PointPrefix(comptime Spec: type) type {
         fn trimSeat(m: State, i: usize) u64 {
             const seat = &m.seats[i];
             const before = seatBytesMut(m, i);
-            {
-                const latch = Bridge.Latch.begin();
-                defer latch.drop();
-                const lent = m.lend(&seat.req);
-                defer lent.end();
-                const cap = mlx.engine.uncapped();
-                defer mlx.engine.capped(cap);
-                m.reserveFor(seat.req.pos) catch |e| log.warn(prefix_log_tag ++ " a parked seat keeps its reserve: {s}\n", .{@errorName(e)});
-                mlx.engine.sync() catch |e| log.warn(prefix_log_tag ++ " a parked seat's cut was not synced: {s}\n", .{@errorName(e)});
-            }
+            // A full execution reserve would rebuild the workspace just discarded on park.
+            m.trimReserve(&seat.req);
             seat.cached_bytes = null;
             return before -| seatBytesMut(m, i);
         }
@@ -4405,4 +4421,54 @@ test "PointPrefix.capture enters widePhase before calling capturePoint" {
     try testing.expectEqual(@as(usize, 1), FakeWide.entered);
     try testing.expectEqual(@as(usize, 1), FakeWide.exited);
     try testing.expect(!FakeWide.active);
+}
+
+test "group_sched seat budget: SSD-first enablement follows backing and a cap drop spares held seats" {
+    const Backing = @import("traits.zig").RamBacking;
+    try testing.expect(useSeatRam(false, false, true, Backing.seats));
+    try testing.expect(!useSeatRam(false, false, true, Backing.snapshots));
+    try testing.expect(!useSeatRam(false, false, false, Backing.seats));
+    const Ctrl = Controller(TestBridge, TestAdapter(.{ .require_ssd_first = false, .always_release_wt = true, .support_trim = false, .support_in_place = true, .support_clean = true }));
+    const Ops = struct {
+        m: *TestModel,
+        hc: *TestCache,
+        pub fn parkedBesideLive(self: @This()) u64 {
+            return Ctrl.seatsBytes(self.hc, self.m);
+        }
+        pub fn releaseParked(self: @This(), ask: @import("sched_abi.zig").ParkedAsk) void {
+            _ = Ctrl.releaseSeats(self.hc, self.m, ask.bytes, ask.prompt, ask.has_tools, .{}, ask.kv);
+        }
+    };
+    var disk: TestDisk = .{};
+    defer disk.deinit(testing.allocator);
+    var hc: TestCache = .{ .allocator = testing.allocator, .disk = &disk };
+    defer hc.deinit();
+    TestBridge.active_cache = &hc;
+    defer TestBridge.active_cache = null;
+    var seats = [_]TestSeat{
+        .{ .held = true, .used = 0, .bytes = 100, .req = .{ .pos = 200 } },
+        .{ .used = 2, .bytes = 100, .req = .{ .pos = 200 } },
+        .{ .used = 1, .bytes = 100, .req = .{ .pos = 200, .epoch = 1 } },
+    };
+    var m: TestModel = .{ .seats = &seats };
+    const ops = Ops{ .m = &m, .hc = &hc };
+    const rec = &hc.lives.recs[2];
+    rec.ready = true;
+    rec.epoch = 1;
+    try rec.tokens.appendNTimes(testing.allocator, 1, 200);
+    try rec.points.append(testing.allocator, .{ .pos = 180 });
+    try testing.expect(!enforceSeatBudget(Ops, ops, 0, .{}));
+    try testing.expect(enforceSeatBudget(Ops, ops, 100, .{}));
+    try testing.expectEqual(1, disk.flushes);
+    try testing.expectEqual(2, m.drop_seat_order[0]);
+    try testing.expectEqual(100, seats[0].bytes);
+    try testing.expect(!enforceSeatBudget(Ops, ops, 100, .{}));
+    seats[0].held = false;
+    try testing.expect(enforceSeatBudget(Ops, ops, 100, .{}));
+    try testing.expectEqual(0, seats[0].bytes);
+    try testing.expectEqual(100, seats[1].bytes);
+    // When excess bytes cannot be released (e.g. non-evictable seat), return false so callers do not skip trim.
+    seats[1].req.pos = 0;
+    try testing.expect(!enforceSeatBudget(Ops, ops, 50, .{}));
+    try testing.expectEqual(100, seats[1].bytes);
 }

@@ -1271,26 +1271,20 @@ pub fn SeatedPrefix(comptime H: type) type {
                 r.freeLogits();
                 need_trim = true;
             }
-            var released_seats = false;
             if (hc.seats_ram_enabled and hc.seat_ram_cap > 0) {
-                const parked = H.prefix.parkedBytes(m, hc);
-                if (parked > hc.seat_ram_cap) {
-                    const rule = prefix_cache.MediaRule{
-                        .vision_key = slot.vision_key,
-                        .media_start = slot.media_start,
-                        .chain = slot.media_chain,
-                    };
-                    const live_tokens = H.liveRec(hc, seat_idx).tokens.items;
-                    if (H.prefix.releaseSeats(hc, m, parked - hc.seat_ram_cap, live_tokens, slot.has_tools, rule.limits(), slot.cache.config) > 0) {
-                        need_trim = true;
-                        released_seats = true;
-                    }
-                }
+                const rule = prefix_cache.MediaRule{
+                    .vision_key = slot.vision_key,
+                    .media_start = slot.media_start,
+                    .chain = slot.media_chain,
+                };
+                if (@import("arch/prefix_controller.zig").enforceSeatBudget(@This(), slot.model, hc.seat_ram_cap, .{
+                    .prompt = live.tokens.items,
+                    .has_tools = slot.has_tools,
+                    .media_limits = rule.limits(),
+                    .kv = slot.cache.config,
+                })) return slot.model.syncParked();
             }
-            if (parkStateShouldSync(anyActiveSeat(m), released_seats, need_trim, mlx.engine.poolFree())) {
-                syncAndTrim();
-            }
-            if (released_seats) slot.model.syncParked();
+            if (parkStateShouldSync(anyActiveSeat(m), false, need_trim, mlx.engine.poolFree())) syncAndTrim();
         }
 
         pub fn publishLive(pub_ctx: PublishCtx, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {

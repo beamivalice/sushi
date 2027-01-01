@@ -385,6 +385,11 @@ pub const BudgetReviseTarget = struct {
     sync_parked: *const fn (*LoadedModel) callconv(.c) void,
 };
 
+pub fn enforceSeatBudget(entry: *LoadedModel) void {
+    const hc = if (entry.prefix_cache) |*h| h else return;
+    if (hc.seats_ram_enabled) _ = @import("../arch/prefix_controller.zig").enforceSeatBudget(@import("../arch/sched_parked.zig"), entry, hc.seat_ram_cap, .{});
+}
+
 /// Re-clamps every resident model's hot-cache budget after residency changed, using each model's own
 /// resolved RAM ask and excluding its own resident snapshot or parked-seat bytes.
 /// Snapshots ready models under `registry.mutex` and releases the lock before running `setBudget`
@@ -416,6 +421,7 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
                 const seated = if (target.residency.parked_beside_live) |f| f(entry) else 0;
                 const cap = callMemResolver(resolve, config, ram_ask, .{ .exclude_bytes = seated, .quiet = true }, &idle);
                 hc.seat_ram_cap = cap;
+                enforceSeatBudget(entry);
                 config.prefix_cache.setResolvedRamBytes(cap);
             } else {
                 hc.setBudget(callMemResolver(resolve, config, ram_ask, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle));

@@ -1879,6 +1879,7 @@ fn applyModelCacheBudget(sch: *scheduler.Scheduler, entry: *model_registry_mod.L
 pub const EntryReconfigResult = struct {
     applied: usize = 0,
     disk_settled: bool = false,
+    hot_changed: bool = false,
     detached_disk: ?kv_disk_cache.DiskTier = null,
 };
 
@@ -2322,11 +2323,28 @@ pub fn applyModelEditsOnEntryWithResolver(
             const ram_ask = settings_resolve.ramCacheAsk(&probe);
             if (entry.prefix_cache) |*hc| {
                 const kvp_disk_only = if (hc.disk) |d| d.kvp_required else false;
-                if (hc.seats_ram_enabled) {
-                    // `seat_ram_cap == 0` means uncapped, not disabled; turning parked-seat RAM off needs reload.
+                const backing: prefix_arch.RamBacking = if (xfm) |x| prefix_arch.ramBacking(x) else .snapshots;
+                if (@import("arch/prefix_controller.zig").useSeatRam(hc.seats_ram_enabled, hc.ram_enabled, ram_ask.enabled, backing)) {
+                    // A zero seat cap is uncapped. Disabling parked-seat RAM needs reload.
                     if (!ram_ask.enabled) continue;
-                    hc.seat_ram_cap = ram_ask.bytes;
-                    c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                    if (!hc.seats_ram_enabled) {
+                        const cps = bills_policy.effectiveSsmCheckpointStride(runtime_state.shared().ssm_checkpoint_stride, true, if (hc.disk != null) 1 else 0) > 0;
+                        if (!idle or !prefix_arch.shouldUse(c, cps) or !livePrefixFitsLedger(c, ram_ask, null)) continue;
+                        hc.seats_ram_enabled = true;
+                        const traits = prefix_arch.traits(c, false);
+                        hc.qsa_history_required = traits.qsa_history_required;
+                        hc.cp_thin = traits.ram_cp_thin;
+                        hc.arrays_on = prefix_arch.arraysOn(c);
+                        if (hc.disk) |*d| {
+                            d.arrays_on = hc.arrays_on;
+                            d.qsa_history_required = hc.qsa_history_required;
+                        }
+                    }
+                    var unused_idle: u64 = 0;
+                    const parked = @import("arch/sched_parked.zig").parkedBesideLive(entry);
+                    hc.seat_ram_cap = resolveLiveRamBudget(c, ram_ask, parked, false, mem_resolver, &unused_idle);
+                    scheduler.control_plane.enforceSeatBudget(entry);
+                    c.prefix_cache.setResolvedRamBytes(hc.seat_ram_cap);
                     c.prefix_cache.setRamActive(true);
                 } else if (kvp_disk_only) {
                     // Under SSD KV-offload (`kvp_required`), RAM snapshots stay disabled while the disk tier is attached.
@@ -2452,6 +2470,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                 x.config.overrides.prefix_cache_mem_tenths = tenths;
                 syncTrunkRam(x, c);
             }
+            out.hot_changed = true;
             out.applied += 1;
         } else if (eql(u8, e.key, "prefix_cache_disk_gb")) {
             // Positive live resize is handled before `applyModelEditsOnEntry` via `applyModelCacheBudget`;
@@ -2486,6 +2505,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                 x.config.overrides.prefix_cache_disk_gb = 0;
             }
             out.disk_settled = true;
+            out.hot_changed = true;
             out.applied += 1;
         } else if (eql(u8, e.key, "max_concurrent")) {
             if (isLocked(locks, e.key) or !idle) continue;
@@ -2566,6 +2586,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                 if (entry.prefix_cache) |*hc| {
                     hc.invalidateAll("loop params reconfigured");
                     static_bill.syncParked(entry);
+                    out.hot_changed = true;
                 }
                 c.overrides.loop_depth = next_loop_depth;
                 c.overrides.loop_cd_omega = next_loop_omega;
@@ -2596,6 +2617,7 @@ const ReconfigWork = struct {
         const w: *ReconfigWork = @ptrCast(@alignCast(ctx));
         const io = w.sch.localIo();
         var detached: ?kv_disk_cache.DiskTier = null;
+        var hot_changed = false;
         {
             w.sch.registry.mutex.lockUncancelable(io);
             defer w.sch.registry.mutex.unlock(io);
@@ -2605,6 +2627,7 @@ const ReconfigWork = struct {
                 const res = applyModelEditsOnEntryWithResolver(w.sch.allocator, w.entry, w.edits, &model_settings.shared().launch_locks, w.sch.prefix_cache_mem_resolver);
                 w.applied = res.applied;
                 w.disk_settled = res.disk_settled;
+                hot_changed = res.hot_changed;
                 detached = res.detached_disk;
                 if (res.disk_settled) {
                     var declined: u32 = 0;
@@ -2621,7 +2644,13 @@ const ReconfigWork = struct {
             }
         }
         if (detached) |*d| d.deinit();
+        if (hot_changed) publishHotCacheResidency(w.sch);
         w.done.set(io);
+    }
+
+    fn publishHotCacheResidency(sch: *scheduler.Scheduler) void {
+        if (comptime split.call_scheduler_extern) return @import("scheduler_call.zig").schedulerPublishHotCacheResidency(sch);
+        @import("module_root").scheduler_backend.scheduler.publishHotCacheResidency(sch);
     }
 
     fn cancel(ctx: *anyopaque) callconv(.c) void {
@@ -6818,6 +6847,35 @@ test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, s
     try testing.expectEqual(@as(u32, 0), bills_policy.effectiveSsmCheckpointStride(256, bills_policy.ramTierOn(&cfg), bills_policy.diskBytesFor(&cfg)));
     try testing.expectEqual(prefix_policy.DiskCacheAsk.Mode.off, xfm.config.prefix_cache.diskAsk().mode);
     try testing.expectEqual(@as(u64, 0), xfm.config.prefix_cache.diskAsk().bytes);
+
+    // 5. Seated RAM cache resolves seat_ram_cap via mem_resolver, marks hot_changed, and refuses live disable.
+    entry.prefix_cache.?.ram_enabled = false;
+    entry.prefix_cache.?.seats_ram_enabled = true;
+    entry.prefix_cache.?.seat_ram_cap = 20 << 30;
+    const r_seat_drop = applyModelEditsOnEntryWithResolver(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }},
+        &empty_locks,
+        clamp_half,
+    );
+    try testing.expectEqual(@as(usize, 1), r_seat_drop.applied);
+    try testing.expect(r_seat_drop.hot_changed);
+    try testing.expect(entry.prefix_cache.?.seats_ram_enabled);
+    try testing.expect(!entry.prefix_cache.?.ram_enabled);
+    try testing.expectEqual(@as(u64, 1 << 30), entry.prefix_cache.?.seat_ram_cap);
+    try testing.expectEqual(@as(u64, 1 << 30), cfg.prefix_cache.resolvedRamBytes());
+    try testing.expectEqual(@as(u64, 1 << 30), xfm.config.prefix_cache.resolvedRamBytes());
+    const r_seat_off = applyModelEditsOnEntryWithResolver(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 0 } }},
+        &empty_locks,
+        clamp_half,
+    );
+    try testing.expectEqual(@as(usize, 0), r_seat_off.applied);
+    try testing.expect(entry.prefix_cache.?.seats_ram_enabled);
+    try testing.expectEqual(@as(u64, 1 << 30), entry.prefix_cache.?.seat_ram_cap);
 }
 
 test "settings api: live prefix_cache_mem_gb configures and clears checkpoint stride, max, and lean_points on Mistral 5 and SSM" {

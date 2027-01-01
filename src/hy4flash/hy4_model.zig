@@ -316,44 +316,56 @@ pub const Request = struct {
         self.epoch += 1;
         self.dropLive();
         for (&self.state) |*st| hy4_kv.freeLayer(st);
-        self.history.clearRetainingCapacity();
+        arch_seats.clearSeatTokens(&self.history, self.gpa);
         self.pos = 0;
         self.reach = 0;
         self.end_bound = 0;
         self.rows_base = 0;
         if (self.last_hidden) |h| api.free(h);
         self.last_hidden = null;
-        self.dropPicks();
         if (self.hidden_fixed) |h| api.free(h);
         self.hidden_fixed = null;
-        for (&self.picks_fixed) |*pf| for (pf) |*b| if (b.*) |a| {
-            api.free(a);
-            b.* = null;
-        };
-        for (&self.picks_rows) |*pf| for (pf) |*b| if (b.*) |a| {
-            api.free(a);
-            b.* = null;
-        };
-        for (&self.key_journal) |*b| if (b.*) |a| {
-            api.free(a);
-            b.* = null;
-        };
-        if (self.rows_streams) |h| api.free(h);
-        self.rows_streams = null;
-        hy4_kv.freeArrays(&self.mark_fixed);
-        if (self.mark_hidden) |h| api.free(h);
-        self.mark_hidden = null;
         self.marked = false;
-        for (&self.point_fixed, &self.point_hidden) |*slot, *h| {
-            hy4_kv.freeArrays(slot);
-            if (h.*) |a| api.free(a);
-            h.* = null;
-        }
         self.point_take = @splat(0);
+        _ = self.releaseWorkspace(null);
         self.freeLogits();
         if (self.model) |m| {
             if (m.bound == self) m.bound = null;
         }
+    }
+
+    /// A reset drops all owners. A parked request can still back live points and shared checkpoints.
+    fn releaseWorkspace(self: *Request, parked_layers: ?usize) bool {
+        std.debug.assert(self.verify == null and !self.marked);
+        var freed = false;
+        for (self.last_picks) |pk| if (pk != null) {
+            freed = true;
+            break;
+        };
+        self.dropPicks();
+        for (&self.picks_fixed, &self.picks_rows, &self.key_journal) |*fixed, *rows, *journal| {
+            for (fixed) |*b| releaseOwner(b, &freed);
+            for (rows) |*b| releaseOwner(b, &freed);
+            releaseOwner(journal, &freed);
+        }
+        releaseOwner(&self.rows_streams, &freed);
+        for (&self.mark_fixed) |*row| for (row) |*b| releaseOwner(b, &freed);
+        releaseOwner(&self.mark_hidden, &freed);
+        for (&self.point_fixed, &self.point_hidden, 0..) |*slot, *hidden, i| {
+            if (parked_layers) |layers| {
+                if (!(hy4_kv.pointAvailable(self.kvConst(), i, layers) catch false)) continue;
+            }
+            for (slot) |*row| for (row) |*b| releaseOwner(b, &freed);
+            releaseOwner(hidden, &freed);
+        }
+        return freed;
+    }
+
+    fn releaseOwner(owner: *?Arr, freed: *bool) void {
+        const a = owner.* orelse return;
+        api.free(a);
+        owner.* = null;
+        freed.* = true;
     }
 
     pub fn freeLogits(self: *Request) void {
@@ -651,7 +663,7 @@ pub const Model = struct {
         var trimmed = false;
         hy4_kv.trimStores(self.kvEnv(), r.kvMut(), r.pos, &trimmed) catch |e|
             log.warn("[hy4-prefix] could not trim parked stores: {s}\n", .{@errorName(e)});
-        return trimmed;
+        return r.releaseWorkspace(self.config.layers) or trimmed;
     }
 
     pub fn parkSeat(self: *Model, r: *Request) void {
