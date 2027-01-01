@@ -169,8 +169,9 @@ async function api(path, options = {}) {
   const { silentAuth = false, ...fetchOptions } = options;
   const headers = new Headers(fetchOptions.headers ?? {}), sent = apiKey;
   if (sent) headers.set("Authorization", `Bearer ${sent}`);
-  // "omit": the server's 401 carries a Basic challenge that would open the browser's own login box.
-  const response = await fetch(path, { ...fetchOptions, headers, credentials: "omit", cache: "no-store" });
+  // Forwarding proxies may require a cookie. Ask for a non-interactive challenge on 401.
+  headers.set("X-Requested-With", "XMLHttpRequest");
+  const response = await fetch(path, { ...fetchOptions, headers, credentials: "same-origin", cache: "no-store" });
   // A 401 judges the key the request carried: when a key was entered since, it says nothing about the new one.
   if (response.status === 401) {
     if (!silentAuth && sent === apiKey) {

@@ -225,6 +225,138 @@ async function main() {
   }
   try {
     {
+      // Forwarding cookie + X-Requested-With reach /v1/models, /v1/settings, /metrics.json, and /props.
+      const server = makeServer();
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+      const page = await context.newPage();
+      const errors = [];
+      const seen = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      page.on('dialog', (dialog) => { errors.push(`native dialog: ${dialog.message()}`); dialog.dismiss(); });
+      await context.addCookies([{ url: ORIGIN, name: 'forward', value: 'ok', httpOnly: true }]);
+      await page.route(`${ORIGIN}/**`, async (route) => {
+        const req = route.request();
+        const cookie = await req.headerValue('cookie');
+        const xrw = await req.headerValue('x-requested-with');
+        if (cookie !== 'forward=ok') return route.fulfill({ status: 403 });
+        seen.push({ path: new URL(req.url()).pathname, cookie, xrw });
+        return server.handle(route);
+      });
+      await page.goto(`${ORIGIN}/models`);
+      await page.waitForSelector('#modelsList .row, #modelsAlert:not([hidden])');
+      assert.match(await page.innerText('#modelsList'), /Qwen-A/, 'a forwarding cookie reaches the model list');
+      await page.click('#navDashboard');
+      await page.waitForFunction(() => document.getElementById('dashPanel') && !document.getElementById('dashPanel').hidden);
+      await page.waitForTimeout(300);
+      for (const p of ['/v1/models', '/v1/settings', '/metrics.json', '/props']) {
+        const hits = seen.filter((s) => s.path === p);
+        assert.ok(hits.length >= 1, `expected at least one request to ${p}`);
+        for (const h of hits) {
+          assert.equal(h.cookie, 'forward=ok', `${p} carries the forwarding cookie`);
+          assert.equal(h.xrw, 'XMLHttpRequest', `${p} carries X-Requested-With: XMLHttpRequest`);
+        }
+      }
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    {
+      // Strict --api-key behind a forwarding cookie: Bearer challenge opens #keyOverlay, submit sends both cookie and Bearer key.
+      const server = makeServer();
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      const authSeen = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      page.on('dialog', (dialog) => { errors.push(`native dialog: ${dialog.message()}`); dialog.dismiss(); });
+      await context.addCookies([{ url: ORIGIN, name: 'forward', value: 'ok', httpOnly: true }]);
+      await page.route(`${ORIGIN}/**`, async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const cookie = await req.headerValue('cookie');
+        if (cookie !== 'forward=ok') return route.fulfill({ status: 403 });
+        if (/^\/(chat|dashboard|models|settings|downloads)?$/.test(url.pathname)) return server.handle(route);
+        const xrw = await req.headerValue('x-requested-with');
+        const auth = await req.headerValue('authorization');
+        authSeen.push({ path: url.pathname, cookie, xrw, auth });
+        if (auth !== 'Bearer S') {
+          return route.fulfill({
+            status: 401,
+            contentType: 'application/json',
+            headers: { 'WWW-Authenticate': 'Bearer realm="sushi"' },
+            body: JSON.stringify({ error: { message: 'missing or invalid API key', type: 'authentication_error', param: null, code: 401 } }),
+          });
+        }
+        return server.handle(route);
+      });
+      await page.goto(`${ORIGIN}/models`);
+      await page.waitForFunction(() => !document.getElementById('keyOverlay').hidden);
+      assert.ok(authSeen.some((r) => r.path === '/v1/models' && r.cookie === 'forward=ok' && r.xrw === 'XMLHttpRequest' && !r.auth), 'initial 401 request carried cookie + X-Requested-With');
+      await page.fill('#keyInput', 'S');
+      await page.press('#keyInput', 'Enter');
+      await page.waitForFunction(() => document.getElementById('keyOverlay').hidden);
+      await page.waitForSelector('#modelsList .row');
+      assert.match(await page.innerText('#modelsList'), /Qwen-A/, 'unlocked request renders the model list');
+      assert.ok(authSeen.some((r) => r.path === '/v1/models' && r.cookie === 'forward=ok' && r.xrw === 'XMLHttpRequest' && r.auth === 'Bearer S'), 'retry sends cookie, X-Requested-With, and Bearer key');
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    {
+      // waitForRestart sends the forwarding cookie on /health during self-update restart polling.
+      const server = makeServer();
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      const healthCookies = [];
+      let updateAccepted = false;
+      let healthCalls = 0;
+      let version = '2.0.0';
+      let available = true;
+      page.on('pageerror', (error) => errors.push(error.message));
+      page.on('dialog', (dialog) => { errors.push(`native dialog: ${dialog.message()}`); dialog.dismiss(); });
+      await context.addCookies([{ url: ORIGIN, name: 'forward', value: 'ok', httpOnly: true }]);
+      await page.route(`${ORIGIN}/**`, async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const cookie = await req.headerValue('cookie');
+        if (cookie !== 'forward=ok') return route.fulfill({ status: 403 });
+        if (url.pathname === '/props') {
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              settings: { version, mtp: {}, prefix_cache: {} },
+              update: { current: version, latest: '2.0.1', available, url: 'https://example.test/notes', error: null, command: null },
+              memory: { available_bytes: 5e9, total_bytes: 128 * GiB },
+              batching: {},
+            }),
+          });
+        }
+        if (url.pathname === '/v1/update' && req.method() === 'POST') {
+          assert.equal(await req.headerValue('x-requested-with'), 'XMLHttpRequest', '/v1/update carries X-Requested-With');
+          updateAccepted = true;
+          return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ status: 'updating', from: '2.0.0', to: '2.0.1' }) });
+        }
+        if (url.pathname === '/health') {
+          healthCalls += 1;
+          healthCookies.push(cookie);
+          if (healthCalls === 1) return route.fulfill({ status: 503, contentType: 'application/json', body: '{"status":"restarting"}' });
+          version = '2.0.1';
+          available = false;
+          return route.fulfill({ status: 200, contentType: 'application/json', body: '{"status":"ok"}' });
+        }
+        return server.handle(route);
+      });
+      await page.goto(`${ORIGIN}/chat`);
+      await page.waitForSelector('#updateButton:not([hidden])');
+      await page.click('#updateButton');
+      await page.waitForFunction(() => document.getElementById('brandVersion')?.textContent === 'v2.0.1');
+      assert.equal(updateAccepted, true, 'POST /v1/update was sent and accepted');
+      assert.ok(healthCookies.length >= 2, 'waitForRestart polled /health down and back up');
+      assert.ok(healthCookies.every((c) => c === 'forward=ok'), 'every /health restart probe carried the forwarding cookie');
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    {
       // An edit in progress survives the polls, keeps focus, and an unchanged answer touches no DOM.
       const server = makeServer();
       const { page, context, errors } = await open(browser, server, '/models#Qwen-A');

@@ -978,12 +978,12 @@ fn handleInternal(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
     const rt = adaptive.currentPtr().* orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
     const key = rt.controller.key orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
     const auth: ?[]const u8 = if (head.parsed) |p| blk: {
-        if (p.authorization_multi or !internal.authorized(key, p.authorization)) return http_conn.sendUnauthorized(a, stream);
+        if (p.authorization_multi or !internal.authorized(key, p.authorization)) return http_conn.sendUnauthorized(a, stream, head.head());
         break :blk p.authorization;
     } else blk: {
         var fields = http_head.fields(head.head(), "Authorization");
         const v = fields.next();
-        if (fields.next() != null or !internal.authorized(key, v)) return http_conn.sendUnauthorized(a, stream);
+        if (fields.next() != null or !internal.authorized(key, v)) return http_conn.sendUnauthorized(a, stream, head.head());
         break :blk v;
     };
     const raw = switch (try http_conn.readBodyWithinLimit(a, stream, head, http_conn.REQUEST_READ_LIMIT_MS, head.header_end + internal.max_body)) {
@@ -1069,7 +1069,7 @@ pub fn handleConnection(
         raw_path,
     )) {
         log.debug("{s} {s} -> 401 (missing/invalid {s})\n", .{ method, path, if (is_admin and server_state.shared().g_admin_key != null) "admin key" else "API key" });
-        try http_conn.sendUnauthorized(allocator, stream);
+        try http_conn.sendUnauthorized(allocator, stream, req_head.head());
         return;
     }
 

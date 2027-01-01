@@ -2142,10 +2142,13 @@ pub fn requestAuthorized(
     return true;
 }
 
-/// A 401 with a Basic-auth challenge, so browsers prompt for the key on the index and metrics pages; API clients
-/// read the error envelope of the request's API.
-pub fn sendUnauthorized(allocator: std.mem.Allocator, stream: *Conn) !void {
-    try sendErrorResponseWithHeaders(allocator, stream, "401 Unauthorized", "authentication_error", "missing or invalid API key", 401, "WWW-Authenticate: Basic realm=\"sushi\"\r\n");
+/// The Web UI prompts for the key itself; keep the browser's Basic prompt for direct navigation.
+pub fn sendUnauthorized(allocator: std.mem.Allocator, stream: *Conn, headers: []const u8) !void {
+    const challenge = if (http_head.hasToken(headers, "X-Requested-With", "XMLHttpRequest"))
+        "WWW-Authenticate: Bearer realm=\"sushi\"\r\n"
+    else
+        "WWW-Authenticate: Basic realm=\"sushi\"\r\n";
+    try sendErrorResponseWithHeaders(allocator, stream, "401 Unauthorized", "authentication_error", "missing or invalid API key", 401, challenge);
 }
 
 /// A connection on one end of a socket pair, for a test that reads what a stream writes: silence grows by `advance`

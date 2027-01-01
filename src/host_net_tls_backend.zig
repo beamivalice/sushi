@@ -46,7 +46,7 @@ pub fn handleUpdatePost(
     };
     if (update.guard(ask)) |r| {
         log.info("[update] POST /v1/update -> {d}: {s}\n", .{ r.code, r.message });
-        if (r.code == 401) return http_conn.sendUnauthorized(allocator, stream);
+        if (r.code == 401) return http_conn.sendUnauthorized(allocator, stream, headers);
         return http_conn.sendErrorResponse(allocator, stream, r.status, r.kind, r.message, r.code);
     }
     const cur = update.version();

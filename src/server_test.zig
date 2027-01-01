@@ -4725,9 +4725,11 @@ test "chat page: --api-key leaves the page open and keeps the API behind the key
 test "self-update: /v1/update refuses by name over the wire and never shuts the server down" {
     const t = std.testing;
     const prev_key = server_state.shared().g_api_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
     const old_port = server_state.shared().listen_port;
     defer {
         server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_api_key_strict = prev_strict;
         server_state.shared().listen_port = old_port;
     }
     // The Origin cases name this port; a server test earlier in the binary leaves its own bound port behind.
@@ -4749,11 +4751,20 @@ test "self-update: /v1/update refuses by name over the wire and never shuts the 
         try t.expect(std.mem.startsWith(u8, response, c.status));
         try t.expect(std.mem.indexOf(u8, responseBody(response), c.says) != null);
     }
-    // The key binds this route from loopback too: loopback is otherwise exempt.
+    // The key binds this route from loopback too: loopback is otherwise exempt, so this exercises handleUpdatePost's 401.
     server_state.shared().g_api_key = "s3cret";
+    server_state.shared().g_api_key_strict = false;
     const keyless = try serveOneForTest("POST /v1/update HTTP/1.1\r\nOrigin: http://localhost:12345\r\n\r\n");
     defer t.allocator.free(keyless);
     try t.expect(std.mem.startsWith(u8, keyless, "HTTP/1.1 401 "));
+    try t.expect(std.mem.indexOf(u8, keyless, "WWW-Authenticate: Basic realm=\"sushi\"\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, keyless, "WWW-Authenticate: Bearer") == null);
+    const keyless_ui = try serveOneForTest("POST /v1/update HTTP/1.1\r\nOrigin: http://localhost:12345\r\nX-Requested-With: XMLHttpRequest\r\n\r\n");
+    defer t.allocator.free(keyless_ui);
+    try t.expect(std.mem.startsWith(u8, keyless_ui, "HTTP/1.1 401 "));
+    try t.expect(std.mem.indexOf(u8, keyless_ui, "WWW-Authenticate: Bearer realm=\"sushi\"\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, keyless_ui, "WWW-Authenticate: Basic") == null);
+    try t.expectEqualStrings(responseBody(keyless), responseBody(keyless_ui));
     try t.expect(!update_mod.relaunch_requested.load(.acquire));
     try t.expect(!runtime_state.shared().shutdown_requested.load(.acquire));
 }
@@ -4992,6 +5003,22 @@ test "the 401 takes the error envelope every other error takes, and a HEAD's 401
     defer t.allocator.free(chat);
     try t.expectEqualStrings("{\"error\":{\"message\":\"missing or invalid API key\",\"type\":\"authentication_error\",\"param\":null,\"code\":401}}", responseBody(chat));
     try t.expect(std.mem.indexOf(u8, chat, "WWW-Authenticate: Basic realm=\"sushi\"\r\n") != null);
+    const ui = try serveOneForTest("GET /v1/models HTTP/1.1\r\nX-Requested-With: XMLHttpRequest\r\n\r\n");
+    defer t.allocator.free(ui);
+    try t.expect(std.mem.startsWith(u8, ui, "HTTP/1.1 401 "));
+    try t.expect(std.mem.indexOf(u8, ui, "WWW-Authenticate: Bearer realm=\"sushi\"\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, ui, "WWW-Authenticate: Basic") == null);
+    try t.expectEqualStrings(responseBody(chat), responseBody(ui));
+    const ui_lower = try serveOneForTest("GET /v1/models HTTP/1.1\r\nx-requested-with: xmlhttprequest\r\n\r\n");
+    defer t.allocator.free(ui_lower);
+    try t.expect(std.mem.startsWith(u8, ui_lower, "HTTP/1.1 401 "));
+    try t.expect(std.mem.indexOf(u8, ui_lower, "WWW-Authenticate: Bearer realm=\"sushi\"\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, ui_lower, "WWW-Authenticate: Basic") == null);
+    const other_xrw = try serveOneForTest("GET /v1/models HTTP/1.1\r\nX-Requested-With: Fetch\r\n\r\n");
+    defer t.allocator.free(other_xrw);
+    try t.expect(std.mem.startsWith(u8, other_xrw, "HTTP/1.1 401 "));
+    try t.expect(std.mem.indexOf(u8, other_xrw, "WWW-Authenticate: Basic realm=\"sushi\"\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, other_xrw, "WWW-Authenticate: Bearer") == null);
     const head = try serveOneForTest("HEAD /v1/models HTTP/1.1\r\n\r\n");
     defer t.allocator.free(head);
     try t.expect(std.mem.startsWith(u8, head, "HTTP/1.1 401 "));
