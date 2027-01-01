@@ -3272,6 +3272,38 @@ test "a streamed STQ load reserves what its plans make within a quarter, never u
         try t.expect(reserve >= (c.held_mib + 2) << 20);
         try t.expect(reserve <= (c.held_mib * 5 / 4) << 20);
     }
+
+    // Dynamic vision also records `p.encode` into the wide arena, so it falls back to the generic reserve
+    // just like a resident tower (`keeps_tower`).
+    const qb = @import("qwen4_bill.zig");
+    const env_4k: bills_policy.BillingEnv = .{ .ctx_size = 32_768, .mtp_flag = true };
+    var dyn = flash_next;
+    dyn.vision_dynamic = true;
+    try t.expectEqual(@as(?u64, null), qb.transientReserveEnv(&dyn, 8, 4096, 32_768, env_4k.termsEnv()));
+    var kept = flash_next;
+    kept.keeps_tower = true;
+    try t.expectEqual(@as(?u64, null), qb.transientReserveEnv(&kept, 8, 4096, 32_768, env_4k.termsEnv()));
+    try t.expectEqual(
+        bills_policy.prefillTransientReserveEnv(&kept, 8, 4096, env_4k),
+        bills_policy.prefillTransientReserveEnv(&dyn, 8, 4096, env_4k),
+    );
+    try t.expect(bills_policy.prefillTransientReserveEnv(&dyn, 8, 4096, env_4k) >
+        bills_policy.prefillTransientReserveEnv(&flash_next, 8, 4096, env_4k));
+
+    // At chunk 16384, `ids_fixed` allocates 16 * 64 KiB (1 MiB), not 16 * 32 KiB (512 KiB).
+    var fn_mtp = flash_next;
+    fn_mtp.overrides.mtp = true;
+    const r_8k = qb.transientReserveEnv(&fn_mtp, 8, 8192, 32_768, env_4k.termsEnv()).?;
+    const r_16k = qb.transientReserveEnv(&fn_mtp, 8, 16_384, 32_768, env_4k.termsEnv()).?;
+    const r_16k_wide_block = qb.chunkBlockBytes(&fn_mtp, 16_384).? - qb.chunkBlockBytes(&fn_mtp, 8192).?;
+    try t.expect(r_16k >= r_8k + r_16k_wide_block + (512 << 10));
+    var c8 = flash_next;
+    c8.max_concurrent = 8;
+    const r_c1 = qb.transientReserveEnv(&flash_next, 8, 4096, 32_768, env_4k.termsEnv()).?;
+    const r_c8 = qb.transientReserveEnv(&c8, 8, 4096, 32_768, env_4k.termsEnv()).?;
+    try t.expect(r_c8 > r_c1);
+    const env_no_mtp: bills_policy.BillingEnv = .{ .ctx_size = 32_768, .mtp_flag = false };
+    try t.expect(qb.transientReserveEnv(&flash_next, 8, 4096, 32_768, env_no_mtp.termsEnv()).? < r_c1);
 }
 
 test "on Sushi Cooler qwen4 ledgerTerms covers every Metal pool buffer reserveFor allocates across kv_bits and context reaches" {

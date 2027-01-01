@@ -485,7 +485,7 @@ pub fn transientReserveCredit(config: *const model_mod.ModelConfig, fwd: u64) ?u
 }
 
 /// The arena a streamed STQ load runs in and the blocks made beside it, priced before its plans are recorded. Null
-/// (the generic reserve) for a load whose arena also holds an image encode, and under an adapter.
+/// (the generic reserve) for a load whose arena also holds an image encode (resident or dynamic tower), and under an adapter.
 pub fn transientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64) ?u64 {
     return streamedArenaBytes(config, kv_bits, chunk, seq, bills_ledger.expertStreamingPlannedSeq(config), bills_policy.mtpHeadDefaultOn(config));
 }
@@ -502,7 +502,7 @@ const SAMPLER_LOGIT_PLANES: u64 = 7;
 /// One layer's scratch, not a window of layers': Cooler hands a layer's bytes to the next one. The rows are never fewer
 /// than the narrowest rung, and the keys are the context's, because a plan records its forwards to the end of it.
 fn streamedArenaBytes(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64, context: u64, mtp_on: bool) ?u64 {
-    if (!config.expert_streaming or config.expert_layout != .trellis_k4 or config.keeps_tower) return null;
+    if (!config.expert_streaming or config.expert_layout != .trellis_k4 or config.visionEnabled()) return null;
     if (config.lora.billedActive() or config.loop.billedActive()) return null;
     const ladder = bills_policy.PREFILL_CHUNK_LADDER;
     const rows = @max(@min(chunk, @max(seq, 1)), ladder[ladder.len - 1]);
@@ -529,7 +529,7 @@ fn streamedArenaBytes(config: *const model_mod.ModelConfig, kv_bits: u64, chunk:
     const narrow_layout: plan_region.Layout = .{ .g = narrow.scratch, .h = narrow.host };
     const wide_layout: plan_region.Layout = .{ .g = @max(narrow.scratch, wide.scratch), .h = @max(narrow.host, wide.host) };
     return narrow_layout.arenaBytes() +| wide_layout.arenaBytes() +| config.expert_fill_peak_bytes +|
-        passBlockBytes(config, mtp_on) +| wideBlockBytes(config, rows, mtp_on);
+        passBlockBytes(config, rows, mtp_on) +| wideBlockBytes(config, rows, mtp_on);
 }
 
 /// `qsaMaskBytes` as the solver asks it, before the load has probed the score kernel.
@@ -560,7 +560,7 @@ pub fn chunkBlockBytes(config: *const model_mod.ModelConfig, chunk: u64) ?u64 {
 
 /// The blocks every other pass leaves its output in, whatever the chunk (`Plans.makeLogitsBlocks`, `makeIdsBlock` and
 /// `makePassFixed`, whose slot counts these are). Recording the plans makes them.
-fn passBlockBytes(config: *const model_mod.ModelConfig, mtp_on: bool) u64 {
+fn passBlockBytes(config: *const model_mod.ModelConfig, rows: u64, mtp_on: bool) u64 {
     const requests: u64 = @max(config.max_concurrent, 1);
     const verify: u64 = mtp_depth_bounds.MAX_DEPTH + 1;
     const span: u64 = @max(prefill_plan.final_span_rows, 2 * transient_peak.max_verify_rows + 1);
@@ -572,7 +572,7 @@ fn passBlockBytes(config: *const model_mod.ModelConfig, mtp_on: bool) u64 {
         (if (mtp_on) @max(requests, 8) +| 2 else 2) *| poolBytes(verify *| logits);
     bytes +|= @max(requests +| 5, 16) *| poolBytes(stream) +| 4 *| poolBytes(64 *| stream) +|
         ((if (mtp_on) @max(requests +| 5, 16) else 4) +| 8) *| poolBytes(verify *| stream);
-    bytes +|= 16 *| poolBytes(8192 * 4) +| small_ring;
+    bytes +|= 16 *| poolBytes(@max(rows, 8192) *| 4) +| small_ring;
     if (!mtp_on) return bytes;
     const head_streams = poolBytes((verify + 1) *| stream);
     bytes +|= @max(requests, 8) *| (2 *| poolBytes(logits) +| 4 *| head_streams +| 4 *| poolBytes(@as(u64, config.hidden_size) *| 2));
