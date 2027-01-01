@@ -20,6 +20,9 @@ const ledger = @import("../billing/ledger.zig");
 const kv_cache = @import("../kv_cache.zig");
 const kv_disk_cache = @import("../kv_disk_client.zig");
 const pool_class = @import("../tensor/pool_class.zig");
+const plan_region = @import("../tensor/plan/plan_region.zig");
+const mtp_depth_bounds = @import("../mtp_depth_bounds.zig");
+const transient_peak = @import("../transient_peak.zig");
 const kv_offload_types = @import("../kv_offload/types.zig");
 const slab_layout = @import("qwen4_slab_layout.zig");
 
@@ -479,6 +482,103 @@ pub fn qwen4ProducerFusionSavedBytes(config: *const model_mod.ModelConfig, fwd: 
 pub fn transientReserveCredit(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
     const saved = qwen4ProducerFusionSavedBytes(config, fwd);
     return if (saved == 0) null else saved;
+}
+
+/// The arena a streamed STQ load runs in and the blocks made beside it, priced before its plans are recorded. Null
+/// (the generic reserve) for a load whose arena also holds an image encode (resident or dynamic tower), and under an adapter.
+pub fn transientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64) ?u64 {
+    return streamedArenaBytes(config, kv_bits, chunk, seq, bills_ledger.expertStreamingPlannedSeq(config), bills_policy.mtpHeadDefaultOn(config));
+}
+
+/// Pure `TermsEnv` variant of `transientReserve`.
+pub fn transientReserveEnv(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64, tenv: ledger.TermsEnv) ?u64 {
+    const env: bills_policy.BillingEnv = .{ .ctx_size = tenv.ctx_size, .mtp_flag = tenv.mtp_flag };
+    return streamedArenaBytes(config, kv_bits, chunk, seq, bills_ledger.expertStreamingPlannedSeqEnv(config, env), bills_policy.mtpHeadDefaultOnEnv(config, env));
+}
+
+/// f32 planes over the verified rows' logits the sampler and the draft gate hold at once.
+const SAMPLER_LOGIT_PLANES: u64 = 7;
+
+/// One layer's scratch, not a window of layers': Cooler hands a layer's bytes to the next one. The rows are never fewer
+/// than the narrowest rung, and the keys are the context's, because a plan records its forwards to the end of it.
+fn streamedArenaBytes(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, seq: u64, context: u64, mtp_on: bool) ?u64 {
+    if (!config.expert_streaming or config.expert_layout != .trellis_k4 or config.visionEnabled()) return null;
+    if (config.lora.billedActive() or config.loop.billedActive()) return null;
+    const ladder = bills_policy.PREFILL_CHUNK_LADDER;
+    const rows = @max(@min(chunk, @max(seq, 1)), ladder[ladder.len - 1]);
+    const keys = @max(@max(seq, context), rows);
+    const row_bytes = @as(u64, config.hidden_size) *| 2;
+
+    // The hyper-connection streams entering and leaving the layer, and the row it computes.
+    const streams = rows *| (2 *| @max(@as(u64, config.hc_count), 1) +| 1) *| row_bytes;
+    // f32 q and gate, and bf16 q and output; the keys and values rebuilt dense; the indexer's score sheet.
+    const attention = rows *| 6 *| @as(u64, config.num_attention_heads) *| config.head_dim *| 2 +|
+        (if (kv_bits < 16) bills_policy.kvDequantScratchBytes(config, keys, rows) else 0) +|
+        plannedSheetBytes(config, rows, keys);
+    // Over every routed row in f16: the gate and up inputs and the one down plane all rate groups write, then the gate, up
+    // and SwiGLU planes. The INT8 route holds less, but a narrow tail of any chunk may not take it.
+    const experts = rows *| @max(@as(u64, config.num_experts_per_tok), 1) *| 3 *| (@as(u64, config.hidden_size) +| config.moe_intermediate_size) *| 2;
+    const wide = plan_region.withWideHeadroom(.{
+        .scratch = streams +| @max(attention, experts),
+        // The embedding rows, and as much again for ids, positions and routes.
+        .host = rows *| 2 *| row_bytes,
+    }, plan_region.default_alignment);
+
+    const logits = @as(u64, if (mtp_on) mtp_depth_bounds.MAX_DEPTH + 1 else 1) *| config.vocab_size *| 4;
+    const narrow = plan_region.withNarrowHeadroom(.{ .scratch = SAMPLER_LOGIT_PLANES *| logits, .host = logits }, plan_region.default_alignment);
+    const narrow_layout: plan_region.Layout = .{ .g = narrow.scratch, .h = narrow.host };
+    const wide_layout: plan_region.Layout = .{ .g = @max(narrow.scratch, wide.scratch), .h = @max(narrow.host, wide.host) };
+    return narrow_layout.arenaBytes() +| wide_layout.arenaBytes() +| config.expert_fill_peak_bytes +|
+        passBlockBytes(config, rows, mtp_on) +| wideBlockBytes(config, rows, mtp_on);
+}
+
+/// `qsaMaskBytes` as the solver asks it, before the load has probed the score kernel.
+fn plannedSheetBytes(config: *const model_mod.ModelConfig, rows: u64, keys: u64) u64 {
+    if (config.indexer_budget == 0 or !qwen4_qsa_gather.qsaGatherEnabled()) return bills_policy.qsaMaskBytes(config, rows, keys);
+    return qwen4_qsa_select.qsaPlannedTransientBytes(config.indexer_n_heads, rows, keys, config.indexer_compress_ratio, config.indexer_head_dim, config.indexer_budget);
+}
+
+fn poolBytes(bytes: u64) u64 {
+    return pool_class.poolBytes(std.math.cast(usize, bytes) orelse return bytes);
+}
+
+fn streamRowBytes(config: *const model_mod.ModelConfig) u64 {
+    return @max(@as(u64, config.hc_count), 1) *| config.hidden_size *| 2;
+}
+
+/// The blocks a wide forward of `rows` leaves its output in, made with the arena at the chunk the load fixes: the final
+/// rows, and both turns of the streams the MTP head reads (`Plans.wide_final_fixed`, `wide_hidden_all_fixed`).
+fn wideBlockBytes(config: *const model_mod.ModelConfig, rows: u64, mtp_on: bool) u64 {
+    const streams = if (mtp_on) 2 *| poolBytes(rows *| streamRowBytes(config)) else 0;
+    return poolBytes(rows *| config.hidden_size *| 2) +| streams;
+}
+
+/// `wideBlockBytes` as the chunk chooser asks it (`BillingTraits.chunk_block_bytes`).
+pub fn chunkBlockBytes(config: *const model_mod.ModelConfig, chunk: u64) ?u64 {
+    return wideBlockBytes(config, chunk, bills_policy.mtpHeadDefaultOn(config));
+}
+
+/// The blocks every other pass leaves its output in, whatever the chunk (`Plans.makeLogitsBlocks`, `makeIdsBlock` and
+/// `makePassFixed`, whose slot counts these are). Recording the plans makes them.
+fn passBlockBytes(config: *const model_mod.ModelConfig, rows: u64, mtp_on: bool) u64 {
+    const requests: u64 = @max(config.max_concurrent, 1);
+    const verify: u64 = mtp_depth_bounds.MAX_DEPTH + 1;
+    const span: u64 = @max(prefill_plan.final_span_rows, 2 * transient_peak.max_verify_rows + 1);
+    const logits = @as(u64, config.vocab_size) *| 2;
+    const stream = streamRowBytes(config);
+    const small_ring: u64 = 128 * pool_class.page_bytes;
+
+    var bytes = @max(2 *| requests, 16) *| poolBytes(logits) +| poolBytes(span *| logits) +|
+        (if (mtp_on) @max(requests, 8) +| 2 else 2) *| poolBytes(verify *| logits);
+    bytes +|= @max(requests +| 5, 16) *| poolBytes(stream) +| 4 *| poolBytes(64 *| stream) +|
+        ((if (mtp_on) @max(requests +| 5, 16) else 4) +| 8) *| poolBytes(verify *| stream);
+    bytes +|= 16 *| poolBytes(@max(rows, 8192) *| 4) +| small_ring;
+    if (!mtp_on) return bytes;
+    const head_streams = poolBytes((verify + 1) *| stream);
+    bytes +|= @max(requests, 8) *| (2 *| poolBytes(logits) +| 4 *| head_streams +| 4 *| poolBytes(@as(u64, config.hidden_size) *| 2));
+    bytes +|= @min(requests *| mtp_depth_bounds.MAX_DEPTH, 96) *| poolBytes(2 *| logits) +|
+        @max(requests, 2) *| poolBytes(2 *| verify *| logits);
+    return bytes +| @max(requests +| 4, 12) *| head_streams +| 7 *| small_ring;
 }
 
 /// FP8 block dequant/activation scratch hook for FP8-trunk Qwen4 checkpoints.

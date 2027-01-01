@@ -64,6 +64,8 @@ pub fn beginPipelines(io: std.Io, a: std.mem.Allocator, config: *const ModelConf
 /// The arena a load on the ledger holds at a candidate chunk, from the plans it recorded (`arch/cooler.zig` `planArena`).
 pub const PlanArena = struct {
     xfm: *Trunk,
+    /// Adds the output blocks made with the arena: set while the chunk is chosen, before they are held.
+    with_blocks: bool = false,
 
     pub fn arena(self: *PlanArena) bills.ArenaAt {
         return .{ .ctx = self, .at = at };
@@ -71,7 +73,10 @@ pub const PlanArena = struct {
 
     fn at(ctx: *anyopaque, chunk: u32) anyerror!u64 {
         const self: *PlanArena = @ptrCast(@alignCast(ctx));
-        return (try arch_cooler.planArena(self.xfm, chunk)) orelse error.LedgerLoadRecordedNoPlans;
+        const bytes = (try arch_cooler.planArena(self.xfm, chunk)) orelse return error.LedgerLoadRecordedNoPlans;
+        if (!self.with_blocks) return bytes;
+        const config = &self.xfm.config;
+        return bytes +| (if (bills_policy.billingOf(config).chunk_block_bytes) |f| (f(config, chunk) orelse 0) else 0);
     }
 };
 
@@ -81,8 +86,8 @@ pub const PlanArena = struct {
 pub fn openLedger(config: *ModelConfig, xfm: *Trunk, before: static_bill.Before, warms: bool, tower: ?*arch_media.Tower) !void {
     const plan_t0 = load_clock.now();
     defer load_clock.planDone(plan_t0);
-    const room: ?u64 = if (static_bill.onLedger(config, warms)) try static_bill.open(config, before) else null;
-    var measured: PlanArena = .{ .xfm = xfm };
+    var room: ?u64 = if (static_bill.onLedger(config, warms)) try static_bill.open(config, before) else null;
+    var measured: PlanArena = .{ .xfm = xfm, .with_blocks = true };
     if (room) |r| {
         try bills.refuseStaticChunkBeforePlans(config, r);
         const prev_ledger = xfm.config.static_ledger;
@@ -91,7 +96,10 @@ pub fn openLedger(config: *ModelConfig, xfm: *Trunk, before: static_bill.Before,
             xfm.config.static_ledger = l;
         }
         defer xfm.config.static_ledger = prev_ledger;
+        const held = gpu_mem.engineHeld().pool;
         try arch_cooler.planRecord(xfm, tower);
+        // Recording makes the passes' fixed blocks, which the room read at the open does not know.
+        room = r -| (gpu_mem.engineHeld().pool -| held);
     }
     const chunk = try bills.fixStaticPrefillChunk(config, if (room) |r| .{ .room = r, .arena = measured.arena() } else null);
     if (chunk == 0) return;

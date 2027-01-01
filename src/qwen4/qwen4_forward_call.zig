@@ -132,6 +132,7 @@ pub const qsaScoreFusedConfigured = attn_call.qsaScoreFusedConfigured;
 pub const qsaScoreSheetBudget = attn_call.qsaScoreSheetBudget;
 pub const qsaScorePeakBlocks = attn_call.qsaScorePeakBlocks;
 pub const qsaPrefillTransientBytesEngineFor = attn_call.qsaPrefillTransientBytesEngineFor;
+pub const qsaPlannedTransientBytes = attn_call.qsaPlannedTransientBytes;
 pub const warmQsaEnvCaches = attn_call.warmQsaEnvCaches;
 pub const qsaScoreFusedOverridePtr = attn_call.qsaScoreFusedOverridePtr;
 pub const qsaScoreSheetMbOverridePtr = attn_call.qsaScoreSheetMbOverridePtr;

@@ -768,11 +768,20 @@ pub fn qsaPrefillTransientBytesEngine(n_idx: u64, fwd: u64, kv: u64, ratio: u64,
 }
 
 pub fn qsaPrefillTransientBytesEngineFor(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64, budget: u64) u64 {
+    return engineSheetBytes(n_idx, fwd, kv, ratio, budget, qsaScoreFusedActiveFor(1, @intCast(n_idx), @intCast(idx_hd)));
+}
+
+/// The same bytes asked before the load has probed the score kernel: on the fused arm unless it is off or declined.
+pub fn qsaPlannedTransientBytes(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64, budget: u64) u64 {
+    const fused = qsaScoreFusedConfigured() and !qsaScoreFusedProbeFailed() and qsaScoreFusedShape(@intCast(n_idx), @intCast(idx_hd));
+    return engineSheetBytes(n_idx, fwd, kv, ratio, budget, fused);
+}
+
+fn engineSheetBytes(n_idx: u64, fwd: u64, kv: u64, ratio: u64, budget: u64, fused: bool) u64 {
     if (ratio == 0) return 0;
     const nb = kv / ratio;
     const block_topk = if (budget > 0) budget / ratio else 0;
     const selection = fwd *| @min(nb, block_topk) *| 4;
-    const fused = qsaScoreFusedActiveFor(1, @intCast(n_idx), @intCast(idx_hd));
     const cells = qsaBilledSheetCells(n_idx, nb, fwd, fused);
     const sheet: u64 = if (fused) cells *| 4 else cells *| 4 *| (2 *| n_idx +| 1);
     return sheet +| selection;
@@ -928,7 +937,11 @@ pub fn qsaScoreFusedArm(s: mlx.mlx_stream) !void {
 }
 
 pub fn qsaScoreFusedActiveFor(batch: c_int, n_idx: c_int, idx_hd: c_int) bool {
-    return qsaScoreFusedActive() and batch == 1 and n_idx == 4 and (idx_hd == 128 or idx_hd == 256);
+    return qsaScoreFusedActive() and batch == 1 and qsaScoreFusedShape(n_idx, idx_hd);
+}
+
+fn qsaScoreFusedShape(n_idx: c_int, idx_hd: c_int) bool {
+    return n_idx == 4 and (idx_hd == 128 or idx_hd == 256);
 }
 
 fn qsaScoreTf32Enabled() bool {

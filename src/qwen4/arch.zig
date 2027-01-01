@@ -913,6 +913,7 @@ pub const memory_bill = struct {
 };
 
 pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTraits, .{
+    .chunk_block_bytes = bill.chunkBlockBytes,
     .commit_bytes = bill.commitBytes,
     .cooler_pipeline_scope = coolerPipelineScope,
     .dense_rebuild_rows = bill.denseRebuildRows,
@@ -930,7 +931,9 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
     .load_fused_stream_key = load.fusedStreamKey,
     .resident_checkpoint_cap = bill.residentCheckpointCap,
     .thought_point = bill.thoughtPoint,
+    .transient_reserve = bill.transientReserve,
     .transient_reserve_credit = bill.transientReserveCredit,
+    .transient_reserve_env = bill.transientReserveEnv,
 });
 
 pub const kernel_traits: traits.KernelTraits = traits.make(traits.KernelTraits, .{

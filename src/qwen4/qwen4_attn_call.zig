@@ -46,6 +46,7 @@ pub const HostPolicySigs = struct {
     pub const qsaScoreSheetBudget = fn () u64;
     pub const qsaScorePeakBlocks = fn (u64, u64, u64, bool, *[4]u64) []const u64;
     pub const qsaPrefillTransientBytesEngineFor = fn (u64, u64, u64, u64, u64, u64) u64;
+    pub const qsaPlannedTransientBytes = fn (u64, u64, u64, u64, u64, u64) u64;
     pub const warmQsaEnvCaches = fn () void;
     pub const qsaScoreFusedOverridePtr = fn () *?bool;
     pub const qsaScoreSheetMbOverridePtr = fn () *?u64;
@@ -146,6 +147,9 @@ pub fn qsaScorePeakBlocks(n_idx: u64, rows: u64, nb_max: u64, fused: bool, buf: 
 }
 pub fn qsaPrefillTransientBytesEngineFor(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64, budget: u64) u64 {
     return callPolicy("qsaPrefillTransientBytesEngineFor", .{ n_idx, fwd, kv, ratio, idx_hd, budget });
+}
+pub fn qsaPlannedTransientBytes(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64, budget: u64) u64 {
+    return callPolicy("qsaPlannedTransientBytes", .{ n_idx, fwd, kv, ratio, idx_hd, budget });
 }
 pub fn warmQsaEnvCaches() void {
     return callPolicy("warmQsaEnvCaches", .{});
