@@ -2005,3 +2005,97 @@ test "hy4 packed prefill: rollbackRows clears appended spans and preserves prior
     try testing.expectEqual(@as(usize, 0), r1.n_spans);
     try testing.expectEqual(@as(usize, 0), r1.spans[0].len);
 }
+
+test "hy4 KV reserve bounds prompt slack and steps past decode boundaries" {
+    const kv = @import("hy4_kv.zig");
+    try testing.expectEqual(612, kv.initialReserveGoal(100, 1_000_100, 0));
+    try testing.expectEqual(100_512, kv.initialReserveGoal(100_000, 1_100_000, 0));
+    try testing.expectEqual(124, kv.initialReserveGoal(100, 124, 0));
+    try testing.expectEqual(712, kv.initialReserveGoal(100, 1000, 200));
+    try testing.expectEqual(1024, kv.incrementalReserveGoal(64, 1, 0, 64));
+    try testing.expectEqual(4096, kv.incrementalReserveGoal(2048, 1, 0, 2048));
+    try testing.expectEqual(8192, kv.incrementalReserveGoal(4095, 1, 0, 4095));
+    try testing.expectEqual(69_632, kv.incrementalReserveGoal(65_536, 1, 1_000_000, 65_536));
+    try testing.expectEqual(4100, kv.incrementalReserveGoal(4096, 1, 4100, 4096));
+    try testing.expect(kv.incrementalReserveGoal(4096, 8, 4100, 4096) >= 4104);
+}
+
+test "hy4 KV rollback cuts stale reach and parked seats keep only live rows" {
+    const kv = @import("hy4_kv.zig");
+    const hm = @import("hy4_model.zig");
+    const store = @import("../row_store.zig");
+    const api = @import("../tensor/api.zig");
+    var c = try hy4_config.parseText(hy4_config.release_config);
+    c.layers = 1;
+    var m: hm.Model = .{
+        .gpa = testing.allocator,
+        .config = c,
+        .s = .{ .ctx = null },
+        .embed = api.none,
+        .lm_head = api.none,
+        .final_norm = api.none,
+        .head_mix = .{ .fn_ = api.none, .base = api.none, .scale = api.none },
+    };
+    m.layers[0].indexer = std.mem.zeroes(@import("hy4_forward_types.zig").Indexer);
+    try m.setSeats(1);
+    defer testing.allocator.free(m.seats);
+    var r: hm.Request = .{};
+    m.takeSeat(&r, 0);
+    m.bind(&r);
+    try testing.expect(r.needsReserve(1));
+    try testing.expectEqual(1024, m.forwardReserveGoal(&r, 1_000_100, 100));
+    // Zero planes exercise real capacity transitions without creating tensors.
+    var rows = store.Store.init(&.{}, kv.rows_grow_div);
+    rows.cap = 8192;
+    rows.used = 512;
+    var pooled = rows;
+    pooled.used = 128;
+    r.state[0] = .{ .sparse = .{ .rows = rows, .pooled = pooled, .open_buf = api.none } };
+    r.pos = rows.used;
+    r.reach = 8192;
+    var history: [512]u32 = @splat(0);
+    r.history.items = &history;
+    try testing.expectEqual(0, m.forwardReserveGoal(&r, 1_000_100, 1));
+    try testing.expectEqual(8192, kv.minSparseRowCap(r.kvConst(), c.layers, &m.layers));
+    r.state[0].sparse.pooled.?.cap = 128;
+    try testing.expect(!r.needsReserve(515));
+    try testing.expect(r.needsReserve(516));
+    try testing.expect(r.needsReserve(8193));
+    m.keep_hidden = true;
+    try testing.expect(r.needsReserve(512));
+    m.keep_hidden = false;
+    r.point_take[0] = 1;
+    const point = kv.Point{ .pos = 256, .slot = 0, .take = 1 };
+    try m.rollbackPoint(&point, 300);
+    try testing.expectEqual(300, r.reach);
+    try testing.expect(!m.storesExceed(300));
+    try testing.expect(!r.needsReserve(300));
+    for (&r.point_fixed) |*slot| slot[0][4] = api.none;
+    const prefix = @import("hy4_prefix.zig");
+    try prefix.reserveRequest(&m, 300, 1_000_000, 0);
+    try testing.expectEqual(812, r.reach);
+    try testing.expectEqual(1_000_300, r.end_bound);
+    try prefix.reserveRequest(&m, 100, 16, 8);
+    try testing.expectEqual(124, r.reach);
+    try testing.expectEqual(256, r.pos);
+    r.state[0].sparse.rows.?.cap = 8192;
+    r.state[0].sparse.pooled.?.cap = 2048;
+    r.reach = 8192;
+    m.parkSeat(&r);
+    const parked = &m.seats[0].req;
+    try testing.expect(parked.holdsPoint(&point));
+    try testing.expectEqual(256, parked.reach);
+    try testing.expectEqual(store.capBound(256, kv.rows_grow_div), parked.state[0].sparse.rows.?.cap);
+    try testing.expectEqual(store.capBound(64, kv.rows_grow_div), parked.state[0].sparse.pooled.?.cap);
+
+    m.takeSeat(&r, 0);
+    r.pos = 3;
+    r.state[0].sparse.rows.?.used = 3;
+    r.state[0].sparse.pooled.?.used = 0;
+    r.marked = true;
+    m.trimReserve(&r);
+    try testing.expect(r.state[0].sparse.pooled != null);
+    r.marked = false;
+    try testing.expect(m.parkSeatTrimmed(&r));
+    try testing.expect(parked.state[0].sparse.pooled == null);
+}

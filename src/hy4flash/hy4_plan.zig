@@ -737,6 +737,12 @@ fn measurePackedWide(m: *Model, p: *const Plans, most: *plan.region.Need, rows: 
 }
 
 const ExecSpec = struct {
+    pub const reserve_joined_requests = true;
+
+    pub fn reserveJoinedGoal(m: *hy4_model.Model, req: *hy4_model.Request, add_rows: usize) usize {
+        return req.reserveGoal(m, add_rows, req.end_bound);
+    }
+
     pub const Model = hy4_model.Model;
     pub const Request = hy4_model.Request;
     pub const Plans = @import("hy4_plan.zig").Plans;

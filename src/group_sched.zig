@@ -1263,7 +1263,9 @@ pub fn SeatedPrefix(comptime H: type) type {
                 live.clear(m);
                 m.reset();
             }
-            m.parkSeat(r);
+            if (comptime @hasDecl(@TypeOf(m.*), "parkSeatTrimmed")) {
+                if (m.parkSeatTrimmed(r)) need_trim = true;
+            } else m.parkSeat(r);
             const had_logits = r.logits_fixed[0] != null or r.logits_fixed[1] != null;
             if (had_logits) {
                 r.freeLogits();

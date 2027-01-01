@@ -264,6 +264,10 @@ pub fn drafterOn(config: *const Config) bool {
 pub const resetColdRequest = HostSpec.resetColdRequest;
 
 const HostSpec = struct {
+    pub const reserveWhenPlanned = true;
+
+    pub const reserveGoal = @This().Model.forwardReserveGoal;
+
     pub const arch_field = "hy4flash";
     pub const Model = @import("hy4_model.zig").Model;
     pub const plan_mod = @import("hy4_plan.zig");
@@ -414,16 +418,13 @@ fn warmupLocal(xfm: Model) !void {
     cooler_pipelines.recordWarmMarker("hy4 arch warm", marker);
 }
 
-/// Computes the KV reserve goal for a Hy4.1-Flash TP follower token chunk, honoring any explicit
-/// `reserve_tokens` hint broadcast on `.prefill` so chunked prefills allocate once on chunk 0 in
-/// parallel with Rank 0 rather than reallocating on every subsequent chunk. Returns 0 when existing
-/// capacity already satisfies the request.
-pub fn followerReserveTarget(has_plans: bool, current_pos: usize, current_reach: usize, rows: usize, reserve_tokens: u32) usize {
-    const need = @max(@as(usize, reserve_tokens), current_pos + rows);
-    if ((reserve_tokens > 0 or has_plans) and need > current_reach) {
-        return need;
-    }
-    return 0;
+/// Rank 0 broadcasts its bounded goal. Without a hint, grow locally before a planned decode.
+pub fn followerReserveTarget(has_plans: bool, current_pos: usize, current_cap: usize, rows: usize, reserve_tokens: u32) usize {
+    const need = current_pos +| rows;
+    if (current_cap >= @max(need, reserve_tokens)) return 0;
+    if (reserve_tokens >= need) return reserve_tokens;
+    if (!has_plans and reserve_tokens == 0) return 0;
+    return @import("hy4_kv.zig").incrementalReserveGoal(current_pos, rows, 0, current_cap);
 }
 
 fn followerGetOrCreateReq(gpa: std.mem.Allocator, cfg: *const Config, st: *State, rid: u64) !*State.FollowerReq {
@@ -483,9 +484,10 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
                 fr.verify_ids.clearRetainingCapacity();
                 m.reset();
             }
-            const reserve_target = followerReserveTarget(m.plans != null, fr.req.pos, fr.req.reach, ids_u32.len, reserve_tokens);
-            if (reserve_target > 0) {
-                try m.reserveFor(reserve_target);
+            const need = @max(fr.req.pos +| ids_u32.len, reserve_tokens);
+            if (fr.req.needsReserve(need)) {
+                const goal = followerReserveTarget(m.plans != null, fr.req.pos, 0, ids_u32.len, reserve_tokens);
+                if (goal > 0) try m.reserveFor(goal);
             }
             if (fr.mark != null and fr.verify_ids.items.len == 0) {
                 try fr.verify_ids.appendSlice(xfm.allocator, ids_u32);
@@ -527,11 +529,6 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
                 if (sg.ids.len != 1) all_single = false;
                 total_rows += sg.ids.len;
                 const fr = try getOrCreateReq(xfm, st, sg.rid.toU64());
-                if (m.plans != null and fr.req.pos + sg.ids.len > fr.req.reach) {
-                    const lent = m.lend(fr.req);
-                    defer lent.end();
-                    try m.reserveFor(@max(fr.req.reach, fr.req.pos + sg.ids.len));
-                }
                 if (fr.mark != null and fr.verify_ids.items.len == 0) {
                     try fr.verify_ids.appendSlice(xfm.allocator, sg.ids);
                 }
@@ -868,12 +865,7 @@ pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i
         try HostSpec.resetColdRequest(m, r, ctx.cache.config);
     }
     if (r.pos != ctx.cache.step) return error.Hy4CachePositionMismatch;
-    const reserve_goal: usize = if (ctx.cache.end_tokens > 0)
-        @max(ctx.cache.end_tokens, r.pos + ids.len)
-    else if (m.plans != null and r.pos + ids.len > r.reach)
-        @max(r.reach, r.pos + ids.len)
-    else
-        0;
+    const reserve_goal = HostSpec.reserveGoal(m, r, ctx.cache.end_tokens, ids.len);
     if (reserve_goal > 0) try m.reserveFor(reserve_goal);
     try @import("hy4_macro.zig").forward(xfm, ctx, ids);
     return api.none;
@@ -1858,10 +1850,10 @@ test "hy4 arch: followerReserveTarget reserves full prompt once on chunk 0 and a
     // Chunks 1..3 (pos=4096/8192/12288, reach=16384): zero reallocation.
     try testing.expectEqual(@as(usize, 0), followerReserveTarget(true, 4096, 16384, 4096, 16384));
     try testing.expectEqual(@as(usize, 0), followerReserveTarget(true, 12288, 16384, 4096, 16384));
-    // Decode past initial reserve (pos=16384, rows=1, reserve_tokens=0): grows to 16385.
-    try testing.expectEqual(@as(usize, 16385), followerReserveTarget(true, 16384, 16384, 1, 0));
-    // Fallback without reserve_tokens hint: planned reserves pos+rows, unplanned skips.
-    try testing.expectEqual(@as(usize, 4096), followerReserveTarget(true, 0, 0, 4096, 0));
+    // Decode past initial reserve (pos=16384, rows=1, reserve_tokens=0): grows one step.
+    try testing.expectEqual(@as(usize, 20480), followerReserveTarget(true, 16384, 16384, 1, 0));
+    // Fallback without reserve_tokens hint: planned leaves decode slack, unplanned skips.
+    try testing.expectEqual(@as(usize, 8192), followerReserveTarget(true, 0, 0, 4096, 0));
     try testing.expectEqual(@as(usize, 0), followerReserveTarget(false, 0, 0, 4096, 0));
 }
 

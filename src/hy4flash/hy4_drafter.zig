@@ -191,6 +191,11 @@ const Spec = struct {
         return if (hy4_state.ofConst(xfm).model) |m| m.config.vocab else 0;
     }
 
+    pub fn ensureVerifyReserve(m: *hy4_model.Model, r: *hy4_model.Request, ctx: *trunk_mod.ForwardCtx, rows: usize) !void {
+        const goal = m.forwardReserveGoal(r, ctx.cache.end_tokens, rows);
+        if (goal > 0) try m.reserveFor(goal);
+    }
+
     pub fn verifyRowsCap(m: *const hy4_model.Model) usize {
         return @max(@as(usize, @intCast(hy4_forward.verify_rows_max)), @as(usize, m.verify_rows_cap));
     }

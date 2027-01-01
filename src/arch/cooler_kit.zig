@@ -352,7 +352,9 @@ pub fn PlanHost(comptime Spec: type) type {
             const shape = mlx.getShape(ids);
             if (shape.len != 2 or shape[0] != 1) return Spec.InvalidInputErr;
             const n: usize = @intCast(shape[1]);
-            const reserve_goal: usize = if (ctx.cache.end_tokens > 0)
+            const reserve_goal: usize = if (comptime @hasDecl(Spec, "reserveGoal"))
+                Spec.reserveGoal(m, r, ctx.cache.end_tokens, n)
+            else if (ctx.cache.end_tokens > 0)
                 @max(ctx.cache.end_tokens, r.pos + n)
             else if (comptime @hasDecl(Spec, "reserveWhenPlanned"))
                 (if (m.plans != null and r.needsReserve(r.pos + n)) @max(r.reach, r.pos + n) else 0)
@@ -531,7 +533,10 @@ pub fn PlanExec(comptime Spec: type) type {
                 for (segs) |sg| if (sg.request.needsReserve(sg.request.pos + 1)) {
                     const lent = m.lend(sg.request);
                     defer lent.end();
-                    try m.reserveFor(@max(sg.request.reach, sg.request.pos + 1));
+                    try m.reserveFor(if (comptime @hasDecl(Spec, "reserveJoinedGoal"))
+                        Spec.reserveJoinedGoal(m, sg.request, 1)
+                    else
+                        @max(sg.request.reach, sg.request.pos + 1));
                 };
             }
             if (m.logits_fixed[0] != null) for (segs) |sg| try m.makeRequestLogits(sg.request);
@@ -564,7 +569,10 @@ pub fn PlanExec(comptime Spec: type) type {
                 for (groups) |g| if (g.request.needsReserve(g.request.pos + g.ids.len)) {
                     const lent = m.lend(g.request);
                     defer lent.end();
-                    try m.reserveFor(@max(g.request.reach, g.request.pos + g.ids.len));
+                    try m.reserveFor(if (comptime @hasDecl(Spec, "reserveJoinedGoal"))
+                        Spec.reserveJoinedGoal(m, g.request, g.ids.len)
+                    else
+                        @max(g.request.reach, g.request.pos + g.ids.len));
                 };
             }
             if (m.logits_fixed[0] != null) for (groups) |g| try m.makeRequestLogits(g.request);
