@@ -398,7 +398,7 @@ const curl_doc_bounds = [_][]const u8{ "--connect-timeout", "5", "--max-time", "
 
 /// Appends the shared curl argv prefix and the Hugging Face credentials.
 fn curlBaseArgs(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator, auth: HfAuth) !void {
-    try list.appendSlice(allocator, &.{ "curl", "-fL", "--retry", "3", "--retry-delay", "2" });
+    try list.appendSlice(allocator, &.{ "curl", "-fL" });
     try list.appendSlice(allocator, &curl_stall_bounds);
     try auth.appendArgs(list, allocator);
 }
@@ -440,7 +440,17 @@ var curl_out_seq = std.atomic.Value(u32).init(0);
 
 /// Runs one curl to completion with its stdout in a temp file: a listing runs to megabytes, and a pipe nobody drains
 /// while the wait runs would block curl. The pid reaches the reporter while it runs, so a stop ends it.
-fn curlCapture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, reporter: Reporter) ![]u8 {
+fn curlCapture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, reporter: Reporter, quick: bool) ![]u8 {
+    var retry = hf_pull.CurlRetry{ .remaining = if (quick) 0 else 3 };
+    while (true) {
+        return curlCaptureTransfer(allocator, io, argv, reporter, &retry) catch |err| switch (err) {
+            error.RetryTransfer => continue,
+            else => return err,
+        };
+    }
+}
+
+fn curlCaptureTransfer(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, reporter: Reporter, retry: *hf_pull.CurlRetry) ![]u8 {
     const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
     const out = try std.fmt.allocPrint(allocator, "{s}/sushi-curl-{d}-{d}", .{ tmp_dir, std.c.getpid(), curl_out_seq.fetchAdd(1, .monotonic) });
     defer allocator.free(out);
@@ -461,11 +471,26 @@ fn curlCapture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u
         error.PullCancelled => return error.PullCancelled,
         else => return error.FetchFailed,
     };
-    switch (term) {
-        .exited => |code| if (code != 0) return error.FetchFailed,
+    const code = switch (term) {
+        .exited => |code| code,
         else => return error.FetchFailed,
+    };
+    if (code != 0) {
+        if (retry.again(io, code, null, reporter.stop)) return error.RetryTransfer;
+        if (reporter.stop) |stop| if (stop.load(.monotonic)) return error.PullCancelled;
+        return error.FetchFailed;
     }
-    return std.Io.Dir.cwd().readFileAlloc(io, out, allocator, .limited(64 * 1024 * 1024)) catch return error.FetchFailed;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, out, allocator, .limited(64 * 1024 * 1024)) catch return error.FetchFailed;
+    const http_status = if (std.mem.lastIndexOfScalar(u8, bytes, '\n')) |cut| parseCurlHttpCode(bytes[cut + 1 ..]) else null;
+    if (!retry.again(io, code, http_status, reporter.stop)) {
+        if (reporter.stop) |stop| if (stop.load(.monotonic)) {
+            allocator.free(bytes);
+            return error.PullCancelled;
+        };
+        return bytes;
+    }
+    allocator.free(bytes);
+    return error.RetryTransfer;
 }
 
 fn curlGetOnce(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: bool, auth: HfAuth, reporter: Reporter) !struct { status: u16, body: []u8 } {
@@ -476,11 +501,10 @@ fn curlGetOnce(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick:
         try argv.appendSlice(allocator, &.{ "--connect-timeout", "3", "--max-time", "6" });
     } else {
         try argv.appendSlice(allocator, &curl_doc_bounds);
-        try argv.appendSlice(allocator, &.{ "--retry", "3", "--retry-delay", "2" });
     }
     try auth.appendArgs(&argv, allocator);
     try argv.appendSlice(allocator, &.{ "-w", "\n%{http_code}", url });
-    const stdout = try curlCapture(allocator, io, argv.items, reporter);
+    const stdout = try curlCapture(allocator, io, argv.items, reporter, quick);
     defer allocator.free(stdout);
     const cut = std.mem.lastIndexOfScalar(u8, stdout, '\n') orelse return error.FetchFailed;
     const code = std.fmt.parseInt(u16, std.mem.trim(u8, stdout[cut + 1 ..], " \r\n"), 10) catch return error.FetchFailed;
@@ -530,10 +554,9 @@ fn curlGetPageOnce(allocator: std.mem.Allocator, io: std.Io, url: []const u8, au
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{ "curl", "-sL", "-D", hdr_path });
     try argv.appendSlice(allocator, &curl_doc_bounds);
-    try argv.appendSlice(allocator, &.{ "--retry", "3", "--retry-delay", "2" });
     try auth.appendArgs(&argv, allocator);
     try argv.appendSlice(allocator, &.{ "-w", "\n%{http_code}", url });
-    const stdout = try curlCapture(allocator, io, argv.items, reporter);
+    const stdout = try curlCapture(allocator, io, argv.items, reporter, false);
     defer allocator.free(stdout);
     const cut = std.mem.lastIndexOfScalar(u8, stdout, '\n') orelse return error.FetchFailed;
     const code = std.fmt.parseInt(u16, std.mem.trim(u8, stdout[cut + 1 ..], " \r\n"), 10) catch return error.FetchFailed;
@@ -1215,6 +1238,25 @@ fn curlDownloadSingleOnce(
     auth: HfAuth,
     reporter: Reporter,
 ) !SingleDownloadResult {
+    var retry = hf_pull.CurlRetry{};
+    while (true) {
+        return curlDownloadTransfer(allocator, io, url, partial, show_progress, auth, reporter, &retry) catch |err| switch (err) {
+            error.RetryTransfer => continue,
+            else => return err,
+        };
+    }
+}
+
+fn curlDownloadTransfer(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    partial: []const u8,
+    show_progress: bool,
+    auth: HfAuth,
+    reporter: Reporter,
+    retry: *hf_pull.CurlRetry,
+) !SingleDownloadResult {
     const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
     const seq = curl_out_seq.fetchAdd(1, .monotonic);
     const hdr_path = try std.fmt.allocPrint(allocator, "{s}/sushi-dl-hdr-{d}-{d}.hdr", .{
@@ -1263,17 +1305,19 @@ fn curlDownloadSingleOnce(
         error.PullCancelled => return .cancelled,
         else => return .failed,
     };
-    const ok = switch (term) {
-        .exited => |code| code == 0,
-        else => false,
+    const code = switch (term) {
+        .exited => |code| code,
+        else => return .failed,
     };
-    if (ok) return .ok;
+    if (code == 0) return .ok;
     const status_bytes = std.Io.Dir.cwd().readFileAlloc(io, status_path, allocator, .limited(64)) catch null;
     defer if (status_bytes) |b| allocator.free(b);
     const hdr_bytes = std.Io.Dir.cwd().readFileAlloc(io, hdr_path, allocator, .limited(256 * 1024)) catch null;
     defer if (hdr_bytes) |b| allocator.free(b);
     const http_status: ?u16 = (if (status_bytes) |b| parseCurlHttpCode(b) else null) orelse
         (if (hdr_bytes) |b| pull_chunks.parseFinalHttpStatus(b) else null);
+    if (retry.again(io, code, http_status, reporter.stop)) return error.RetryTransfer;
+    if (reporter.stop) |stop| if (stop.load(.monotonic)) return .cancelled;
     if (http_status == 401) return .unauthorized_401;
     if (http_status == 403 or http_status == 404) return .not_found_4xx;
     return .failed;

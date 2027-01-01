@@ -1059,6 +1059,30 @@ fn downloadOneAttempt(
     status_out: *?u16,
     detail: ?*FailDetail,
 ) !DownloadedFile {
+    var retry = hf_pull.CurlRetry{};
+    while (true) {
+        return downloadOneTransfer(allocator, io, job, staged_dir, url, dest_path, capture_commit, allow_not_found, auth, status_out, detail, &retry) catch |err| switch (err) {
+            error.RetryTransfer => continue,
+            else => return err,
+        };
+    }
+}
+
+fn downloadOneTransfer(
+    allocator: Allocator,
+    io: std.Io,
+    job: *Job,
+    staged_dir: []const u8,
+    url: []const u8,
+    dest_path: []const u8,
+    capture_commit: bool,
+    allow_not_found: bool,
+    auth: HfAuth,
+    status_out: *?u16,
+    detail: ?*FailDetail,
+    retry: *hf_pull.CurlRetry,
+) !DownloadedFile {
+    status_out.* = null;
     const part_path = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
     defer allocator.free(part_path);
     errdefer std.Io.Dir.cwd().deleteFile(io, part_path) catch {};
@@ -1102,13 +1126,11 @@ fn downloadOneAttempt(
     }
 
     // Omit `-f`: on HTTP/2 404, `-f` aborts the stream mid-flight with CURLE_RECV_ERROR (56) and
-    // forces reliance on `-D` header flushing. `--retry 3` still retries 408/429/5xx without `-f`.
+    // forces reliance on `-D` header flushing.
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
         "curl",              "-L",
-        "--retry",           "3",
-        "--retry-delay",     "2",
         "--connect-timeout", "5",
         "--speed-limit",     "1024",
         "--speed-time",      "60",
@@ -1173,6 +1195,8 @@ fn downloadOneAttempt(
 
     const http_status = parseCurlStatus(status_raw) orelse
         parseLastHttpStatus(readHdrs(allocator, io, hdr_path, &hdrs_owned));
+    if (term == .exited and retry.again(io, term.exited, http_status, &job.cancel)) return error.RetryTransfer;
+    if (job.cancel.load(.monotonic)) return error.Cancelled;
     status_out.* = http_status;
 
     switch (term) {
