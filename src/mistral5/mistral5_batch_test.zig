@@ -526,23 +526,24 @@ test "mistral5 captureCheckpoint and bindRows enforce live headroom cap over sta
     }
     try std.testing.expect(api.engine.poolFree() >= 4 * MiB);
 
-    // With 2 MiB of live headroom, bindRows (~708 KiB) must evict stale pool_free rather than stack on top.
+    // With 2 MiB of live headroom, binding 512 rows must evict stale pool_free.
     gpu_mem.shared().active_bytes_override = base_room - 2 * MiB;
     try std.testing.expectEqual(@as(u64, 2 * MiB), bills_policy.headroomNow(&xfm.config, 0).bound());
     try prefix_arch.bindRows(&xfm, &ctx, 1024);
     try std.testing.expect(api.engine.poolFree() < 4 * MiB);
     try std.testing.expect(!xfm.cooler_budget.wide and xfm.cooler_budget.cap == null);
 
-    // Seed 4 MiB of stale pool_free again and verify captureCheckpoint (~708 KiB) stays inside the 2 MiB cap.
-    r.cache.pos = 1024;
-    cache.step = 1024;
+    // Seed stale pool_free again and capture the entire bound prefix under the same cap.
+    try std.testing.expectEqual(512, r.cache.capacity);
+    r.cache.pos = r.cache.capacity;
+    cache.step = r.cache.pos;
     {
         const scratch = try api.zeros(&.{1 << 20}, .float32);
         try api.evalAll(&.{scratch});
         api.free(scratch);
     }
     try std.testing.expect(api.engine.poolFree() >= 4 * MiB);
-    var cp = (try prefix.captureCheckpoint(a, &xfm, &ctx, 1024, false)).?;
+    var cp = (try prefix.captureCheckpoint(a, &xfm, &ctx, cache.step, false)).?;
     defer cp.deinit(a);
     try std.testing.expect(api.engine.poolFree() < 4 * MiB);
     try std.testing.expect(!xfm.cooler_budget.wide and xfm.cooler_budget.cap == null);
@@ -550,7 +551,7 @@ test "mistral5 captureCheckpoint and bindRows enforce live headroom cap over sta
     // Under a 64 KiB headroom, both captureCheckpoint and growing bindRows refuse with PoolOverBudget and unwind.
     gpu_mem.shared().active_bytes_override = base_room - 64 * 1024;
     try std.testing.expectEqual(@as(u64, 64 * 1024), bills_policy.headroomNow(&xfm.config, 0).bound());
-    try expectError(error.PoolOverBudget, prefix.captureCheckpoint(a, &xfm, &ctx, 1024, false));
+    try expectError(error.PoolOverBudget, prefix.captureCheckpoint(a, &xfm, &ctx, cache.step, false));
     try std.testing.expect(!xfm.cooler_budget.wide and xfm.cooler_budget.cap == null);
     try expectError(error.PoolOverBudget, prefix_arch.bindRows(&xfm, &ctx, 4096));
     try std.testing.expect(!xfm.cooler_budget.wide and xfm.cooler_budget.cap == null);
@@ -1193,4 +1194,290 @@ test "mistral5 macro prefill pickGroup, K=16 boundary, resolveMacroWidth, and na
     }
     // K=17 overflows MAX_CHUNKS cleanly.
     try expectError(error.TooManyChunks, macro_math.partitionChunks(16385, 1024, 0, 4096, macro.MAX_CHUNKS, &buf));
+}
+
+test "mistral5 bounded DSA reservation and verify boundary" {
+    const t = std.testing;
+    var r: model.Request = .{ .limit = 1_048_576, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
+    const end = 1_000_035;
+    const types = @import("mistral5_types.zig");
+    try r.reserve(types.reserveGoal(0, 0, r.limit, end));
+    try t.expectEqual(512, r.cache.capacity);
+    try r.reserve(r.reserveGoal(35, end));
+    try t.expectEqual(547, r.cache.capacity);
+    try r.cache.advance(35);
+    try t.expectEqual(547, r.reserveGoal(36, end));
+    // Lower end bound must never drop reserveGoal below needed when already covered.
+    try t.expectEqual(547, types.reserveGoal(545, 547, r.limit, 540));
+    try r.cache.advance(512);
+    try t.expectEqual(600, r.reserveGoal(548, 600));
+    try t.expectEqual(2048, r.reserveGoal(548, end));
+    // Stepped growth past 2048 -> 4096 -> 8192 -> 12288 respects limit and end bounds.
+    try t.expectEqual(4096, types.reserveGoal(2049, 2048, r.limit, end));
+    try t.expectEqual(8192, types.reserveGoal(4097, 4096, r.limit, end));
+    try t.expectEqual(12288, types.reserveGoal(8193, 8192, r.limit, end));
+    try t.expectEqual(r.limit + 1, types.reserveGoal(r.limit + 1, 8192, r.limit, end));
+    try r.beginVerify(&.{ 1, 2 });
+    try expectError(error.Mistral5VerifyOpen, r.reserve(550));
+    try r.reserve(r.reserveGoal(549, end));
+    try t.expectEqual(549, r.cache.capacity);
+    try t.expectEqual(547, r.cache.pos);
+    // Recorded verify round cannot grow even at the mark boundary.
+    r.verify.?.recorded = true;
+    try expectError(error.Mistral5VerifyOpen, r.reserve(550));
+    r.abortVerify();
+    // MTP layout mismatch on an already-allocated cache is rejected cleanly.
+    r.mtp_enabled = true;
+    try expectError(error.Mistral5CacheLayoutMismatch, r.reserve(550));
+    r.mtp_enabled = false;
+    r.cache.deinit();
+}
+
+test "mistral5 shard writer releases partial entries" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, @import("mistral5_macro.zig").testShardAdd, .{});
+}
+
+test "mistral5 DSA plane growth keeps committed rows across failure and retry" {
+    const state = @import("mistral5_state.zig");
+    const api = @import("../tensor/api.zig");
+    const t = std.testing;
+    const Host = struct {
+        const Plane = struct {
+            cap: usize = 0,
+            data: [8]u8 = @splat(0),
+        };
+        planes: [16]Plane = @splat(.{}),
+        next: usize = 0,
+        fail_at: usize = 3,
+        live: usize = 0,
+        peak: usize = 0,
+
+        fn plane(a: api.Arr) *Plane {
+            return @ptrCast(@alignCast(a.ctx.?));
+        }
+        pub fn rowCount(_: *@This(), a: api.Arr) usize {
+            return if (a.ctx == null) 0 else plane(a).cap;
+        }
+        pub fn alloc(h: *@This(), n: c_int, _: c_int) !api.Arr {
+            if (h.next == h.fail_at) return error.OutOfMemory;
+            defer h.next += 1;
+            h.planes[h.next] = .{ .cap = @intCast(n), .data = @splat(0) };
+            h.live += 1;
+            h.peak = @max(h.peak, h.live);
+            return .{ .ctx = &h.planes[h.next] };
+        }
+        pub fn copy(_: *@This(), dst: api.Arr, src: api.Arr, n: usize) !void {
+            @memcpy(plane(dst).data[0..n], plane(src).data[0..n]);
+        }
+        pub fn finish(_: *@This()) !void {}
+        pub fn free(h: *@This(), a: api.Arr) void {
+            if (a.ctx == null) return;
+            const p = plane(a);
+            p.cap = 0;
+            @memset(&p.data, 0xff);
+            h.live -= 1;
+        }
+    };
+    for ([_]bool{ false, true }) |offload| {
+        var h: Host = .{};
+        var c: state.Cache = .{ .spec = .{ .gdp_count = 1, .dsa_count = 1 }, .pos = 4, .capacity = 4, .mtp = true, .offload_kv = offload };
+        var old: [4]Host.Plane = @splat(.{ .cap = 4, .data = @splat(7) });
+        c.gdp[0].state.ctx = &c;
+        for (c.dsaSlice(), 0..) |*d, i| {
+            d.index.ctx = &old[2 * i];
+            if (!offload) d.kv.ctx = &old[2 * i + 1];
+        }
+        const count: usize = if (offload) 2 else 4;
+        h.live = count;
+        h.fail_at = count - 1;
+        try expectError(error.OutOfMemory, c.growRows(8, offload, &h));
+        try t.expectEqual(count, h.live);
+        try t.expectEqual(4, c.capacity);
+        try t.expectEqual(4, c.pos);
+        try t.expect(c.mixed_capacity);
+        for (c.dsaConst(), 0..) |d, i| {
+            try t.expectEqual(7, Host.plane(d.index).data[3 - i]);
+            if (!offload) try t.expectEqual(7, Host.plane(d.kv).data[3 - i]);
+        }
+        // Retry at same target skips already-grown layer 0 (allocates only layer 1).
+        const allocs_before_retry = h.next;
+        h.fail_at = 99;
+        try c.growRows(8, offload, &h);
+        try t.expectEqual(allocs_before_retry + (if (offload) @as(usize, 1) else 2), h.next);
+        try t.expectEqual(8, c.capacity);
+        try t.expect(!c.mixed_capacity);
+        try t.expectEqual(count, h.live);
+        try t.expect(h.peak <= count + count / 2);
+        try t.expect(c.gdp[0].state.ctx == @as(*anyopaque, &c));
+        for (c.dsaConst(), 0..) |d, i| {
+            try t.expectEqual(offload, d.kv.ctx == null);
+            for ([_]api.Arr{ d.kv, d.index }) |a| {
+                if (a.ctx == null) continue;
+                try t.expectEqual(@as(usize, 8), Host.plane(a).cap);
+                try t.expectEqual(7, Host.plane(a).data[3 - i]);
+                try t.expectEqual(0, Host.plane(a).data[4 - i]);
+            }
+        }
+    }
+
+    // Partial failure at 8 followed by retry at smaller target 6 re-uniformizes all layers cleanly.
+    {
+        var h: Host = .{};
+        var c: state.Cache = .{ .spec = .{ .gdp_count = 1, .dsa_count = 1 }, .pos = 4, .capacity = 4, .mtp = true, .offload_kv = false };
+        var old: [4]Host.Plane = @splat(.{ .cap = 4, .data = @splat(5) });
+        for (c.dsaSlice(), 0..) |*d, i| {
+            d.index.ctx = &old[2 * i];
+            d.kv.ctx = &old[2 * i + 1];
+        }
+        h.live = 4;
+        h.fail_at = 3;
+        try expectError(error.OutOfMemory, c.growRows(8, false, &h));
+        try t.expectEqual(@as(usize, 8), Host.plane(c.dsa[0].kv).cap);
+        try t.expectEqual(@as(usize, 4), Host.plane(c.dsa[1].kv).cap);
+        h.fail_at = 99;
+        try c.growRows(6, false, &h);
+        try t.expectEqual(@as(usize, 6), c.capacity);
+        try t.expect(!c.mixed_capacity);
+        try t.expectEqual(@as(usize, 4), h.live);
+        for (c.dsaConst(), 0..) |d, i| {
+            try t.expectEqual(@as(usize, 6), Host.plane(d.kv).cap);
+            try t.expectEqual(@as(usize, 6), Host.plane(d.index).cap);
+            try t.expectEqual(@as(u8, 5), Host.plane(d.kv).data[3 - i]);
+            try t.expectEqual(@as(u8, 5), Host.plane(d.index).data[3 - i]);
+        }
+    }
+
+    // Offload transitions at pos=0: true->false rolls back KV on mid-loop failure without leaking;
+    // false->true at same capacity drops KV with zero index reallocations; pos!=0 mismatch errors.
+    {
+        var h: Host = .{};
+        var c: state.Cache = .{ .spec = .{ .gdp_count = 0, .dsa_count = 2 }, .pos = 0, .capacity = 4, .mtp = false, .offload_kv = true };
+        var old: [2]Host.Plane = @splat(.{ .cap = 4, .data = @splat(0) });
+        for (c.dsaSlice(), 0..) |*d, i| d.index.ctx = &old[i];
+        h.live = 2;
+        h.fail_at = 3; // layer 0 kv+idx succeed (0,1), layer 1 kv succeeds (2), layer 1 idx fails (3)
+        try expectError(error.OutOfMemory, c.growRows(8, false, &h));
+        try t.expect(c.offload_kv);
+        try t.expectEqual(@as(usize, 4), c.capacity);
+        try t.expectEqual(@as(usize, 2), h.live);
+        for (c.dsaConst()) |d| try t.expect(d.kv.ctx == null);
+        // Retry succeeds and reuses layer 0's already-grown index plane (3 allocs: L0 kv, L1 kv, L1 idx).
+        const allocs_before = h.next;
+        h.fail_at = 99;
+        try c.growRows(8, false, &h);
+        try t.expectEqual(allocs_before + 3, h.next);
+        try t.expect(!c.offload_kv);
+        try t.expectEqual(@as(usize, 8), c.capacity);
+        try t.expectEqual(@as(usize, 4), h.live);
+
+        // Switching back false->true at same capacity=8 performs zero allocations and drops KV.
+        const allocs_before_off = h.next;
+        try c.growRows(8, true, &h);
+        try t.expectEqual(allocs_before_off, h.next);
+        try t.expect(c.offload_kv);
+        try t.expectEqual(@as(usize, 2), h.live);
+        for (c.dsaConst()) |d| try t.expect(d.kv.ctx == null);
+
+        c.pos = 1;
+        try expectError(error.Mistral5CacheLayoutMismatch, c.growRows(8, false, &h));
+    }
+}
+
+test "mistral5 mixed_capacity cache reports exact residentBytes and never donates oversized layers" {
+    const state = @import("mistral5_state.zig");
+    const api = @import("../tensor/api.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const t = std.testing;
+    const a = t.allocator;
+
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    const spec: state.Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+    var r: state.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 64 };
+    defer r.deinit();
+    try r.reserve(4);
+    r.cache.gdp[0].cold = false;
+    r.hidden = try api.zeros(&.{ 1, 4 }, .bfloat16);
+    r.cache.pos = 4;
+
+    // Simulate a partial growRows(8) failure after layer 0 already grew to 8 while layer 1 stayed at 4.
+    const big_kv = api.core_mod.handle(try api.ops_mod.reserve(&.{ 8, spec.kvWidth(0) }, .uint8));
+    const big_idx = api.core_mod.handle(try api.ops_mod.reserve(&.{ 8, state.index_width }, .uint8));
+    api.free(r.cache.dsa[0].kv);
+    api.free(r.cache.dsa[0].index);
+    r.cache.dsa[0].kv = big_kv;
+    r.cache.dsa[0].index = big_idx;
+    r.cache.mixed_capacity = true;
+
+    const want_bytes = spec.fixedBytes() + 8 * @as(u64, @intCast(spec.kvWidth(0) + state.index_width)) + 4 * @as(u64, @intCast(spec.kvWidth(1) + state.index_width));
+    try t.expectEqual(want_bytes, r.cache.residentBytes());
+
+    var cp = try prefix.captureLeanRequest(a, &r, 4);
+    defer cp.deinit(a);
+    try prefix.attachRowsFromRequest(a, &r, &cp, true, true);
+    try t.expect(!cp.lean);
+    // Layer 0 was 8 rows (> n=4), so donate must slice exact 4 rows instead of donating 8.
+    try t.expectEqual(@as(c_int, 4), api.getShape(cp.layers[1].conv_state)[0]);
+    try t.expectEqual(@as(c_int, 4), api.getShape(cp.layers[1].ssm_state)[0]);
+    // MTP layer (slot 1) commits pos - 1 = 3 rows.
+    try t.expectEqual(@as(c_int, 3), api.getShape(cp.layers[2].conv_state)[0]);
+    try t.expectEqual(@as(c_int, 3), api.getShape(cp.layers[2].ssm_state)[0]);
+    try t.expect(!r.cache.mixed_capacity);
+    try t.expectEqual(@as(usize, 0), r.cache.capacity);
+}
+
+test "mistral5 beginGroupVerify grows stepped capacity before opening verify boundary" {
+    const state = @import("mistral5_state.zig");
+    const drafter = @import("mistral5_drafter.zig");
+    const api = @import("../tensor/api.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const t = std.testing;
+    const a = t.allocator;
+
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    var m: model.Model = undefined;
+    m.s = api.stream();
+    m.kv_offload = null;
+    m.mtp_enabled = false;
+    var r: state.Request = .{ .limit = 1_048_576, .end_tokens = 1_000_035, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
+    defer r.deinit();
+    try r.reserve(547);
+    r.cache.pos = 547;
+
+    var xfm: Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.config = .{ .model_type = "mistral5" };
+    xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
+    state.of(&xfm).model = @ptrCast(&m);
+
+    var cache = try @import("../trunk.zig").KVCache.init(a, 0);
+    defer cache.deinit();
+    cache.step = 547;
+    var moe_offset: usize = 0;
+    var ctx: @import("../trunk.zig").ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &moe_offset,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+    state.ctxOf(&ctx).request = &r;
+
+    try drafter.beginGroupVerify(&xfm, &ctx, &.{ 1, 2, 3, 4 });
+    defer r.abortVerify();
+    try t.expect(r.verify != null);
+    try t.expectEqual(@as(usize, 2048), r.cache.capacity);
+    try t.expectEqual(@as(usize, 547), r.cache.pos);
 }

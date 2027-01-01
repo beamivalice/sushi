@@ -1431,7 +1431,7 @@ pub const Model = struct {
         for (ids[0..total]) |id| if (id >= self.config.vocab_size) return error.InvalidMistral5Input;
         for (groups) |g| {
             try self.ensureOffload(g.req);
-            try g.req.reserve(g.req.cache.pos + g.ids.len);
+            try g.req.reserve(g.req.reserveGoal(g.req.cache.pos + g.ids.len, g.req.end_tokens));
         }
         if (tp.canLeadLive()) try types.callUpper("tpLeadForwardGroups", .{ @as(*const types.ModelOpaque, @ptrCast(self)), @as(*const anyopaque, @ptrCast(groups.ptr)), groups.len });
         const emb = try self.embed(ids[0..total]);
@@ -1646,7 +1646,7 @@ pub const Model = struct {
     fn reserveForward(self: *Model, r: *Request, n: usize) !void {
         if (r.mtp_enabled != self.mtp_enabled) return error.Mistral5CacheLayoutMismatch;
         try self.ensureOffload(r);
-        try r.reserve(r.cache.pos + n);
+        try r.reserve(r.reserveGoal(r.cache.pos + n, r.end_tokens));
     }
 
     fn forwardChunk(self: *Model, r: *Request, ids: []const u32, vision: ?types.VisionRows, mode: Mode, rest: usize, suppress: ?Arr) !Arr {
@@ -1781,13 +1781,15 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     defer api.free(flat);
     const mode = headMode(ctx, m.greedyEnabled(), xfm.suppress_mask != null);
     const n: usize = @intCast(shape[1]);
-    const reserve_need = if (ctx.cache.end_tokens > 0) @min(r.limit, ctx.cache.end_tokens) else r.cache.pos +| n;
+    const end_bound = ctx.cache.end_tokens;
+    const reserve_need = r.reserveGoal(r.cache.pos +| n, end_bound);
     const will_reserve = reserve_need > 0 and (reserve_need > r.cache.capacity or r.cache.offload_kv != (r.offload_rt != null));
     // Arm BEFORE `r.reserve` so cache growth cannot stack on top of stale wide `pool_free`;
     // `in_use_0 + (ceiling - active_0)` yields the exact same `pool_limit` after `r.reserve` allocates.
     const wide_cap = try ScopedWideCap.enterIf(xfm, n > verify_max or will_reserve);
     defer wide_cap.end();
     if (reserve_need > 0) try r.reserve(reserve_need);
+    r.end_tokens = end_bound;
     const vision: ?types.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
     const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{
         .kind = if (shape[1] > 1) .prefill else .decode,
@@ -2690,4 +2692,32 @@ test "mistral5 plain tick rejects duplicate requests at the slot ceiling" {
     reqs[reqs.len - 1] = reqs[0];
     const ids: [reqs.len]u32 = @splat(1);
     try expectError(error.InvalidMistral5Input, m.joinPlain(&reqs, &ids, false));
+}
+
+test "mistral5 reserveForward uses stepped growth and honors verify boundary" {
+    const t = std.testing;
+    var m: Model = undefined;
+    m.mtp_enabled = false;
+    m.kv_offload = null;
+
+    var r: Request = .{ .limit = 1_048_576, .end_tokens = 1_000_035, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
+    defer r.deinit();
+    try r.reserve(547);
+    r.cache.pos = 547;
+    try m.reserveForward(&r, 1);
+    try t.expectEqual(@as(usize, 2048), r.cache.capacity);
+
+    // Logical end bound still caps stepped growth on plain decode.
+    r.cache.pos = 2048;
+    r.end_tokens = 2100;
+    try m.reserveForward(&r, 1);
+    try t.expectEqual(@as(usize, 2100), r.cache.capacity);
+
+    // Open verify round grows only to its exact boundary.
+    r.cache.pos = 2100;
+    r.end_tokens = 1_000_035;
+    try r.beginVerify(&.{ 1, 2, 3 });
+    defer r.abortVerify();
+    try m.reserveForward(&r, 3);
+    try t.expectEqual(@as(usize, 2103), r.cache.capacity);
 }

@@ -532,7 +532,8 @@ pub fn draftSampled(m: *Model, req: *Request, pending: u32, limit: usize, sampli
 
 fn draftCapacity(m: *Model, req: *Request, limit: usize) !usize {
     if (!m.mtp_enabled or req.cache.pos == 0 or req.hidden.ctx == null) return error.Mistral5MissingHistory;
-    try req.reserve(@min(req.limit, req.cache.pos + @min(depth, limit) + 1));
+    const need = @min(req.limit, req.cache.pos + @min(depth, limit) + 1);
+    try req.reserve(req.reserveGoal(need, req.end_tokens));
     return @min(depth, limit, req.cache.capacity -| (req.cache.pos + 1));
 }
 

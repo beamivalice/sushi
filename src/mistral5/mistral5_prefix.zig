@@ -80,9 +80,22 @@ pub fn bindRows(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, end: usize) !vo
     }
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
     try fwd_call.modelEnsureOffload(m, r);
-    const target = @min(r.limit, end);
+    const target = types.reserveGoal(ctx.cache.step, 0, r.limit, end);
     const will_reserve = target > r.cache.capacity or r.cache.offload_kv != (r.offload_rt != null);
     const cap = try ScopedLiveCap.enter(xfm, s, will_reserve);
+    defer cap.end();
+    try r.reserve(target);
+    r.end_tokens = end;
+}
+
+/// Grows `r` to its stepped goal for `needed` rows under a live headroom cap only when growth
+/// or an offload-layout transition is actually needed.
+pub fn reserveForStep(xfm: *trunk.Trunk, m: *fwd_call.ModelOpaque, r: *native.Request, needed: usize) !void {
+    try fwd_call.modelEnsureOffload(m, r);
+    const target = r.reserveGoal(needed, r.end_tokens);
+    const will_reserve = target > r.cache.capacity or r.cache.offload_kv != (r.offload_rt != null);
+    if (!will_reserve) return;
+    const cap = try ScopedLiveCap.enter(xfm, fwd_call.modelStream(m), true);
     defer cap.end();
     try r.reserve(target);
 }
@@ -193,8 +206,9 @@ fn captureRows(a: api.Arr, n: usize) !api.Arr {
     return api.copyOwned(view);
 }
 
-fn takeOrCopyRows(src: *api.Arr, n: usize, capacity: usize, donate: bool) !api.Arr {
-    if (donate and n == capacity) {
+fn takeOrCopyRows(src: *api.Arr, n: usize, donate: bool) !api.Arr {
+    const actual: usize = @intCast(api.getShape(src.*)[0]);
+    if (donate and n == actual) {
         const owned = src.*;
         src.* = api.none;
         return owned;
@@ -241,7 +255,6 @@ pub fn attachRowsFromRequest(a: Allocator, r: State, cp: *Checkpoint, include_of
     if (cp.pos == 0 or cp.pos > r.cache.pos or cp.layers.len != count(r) or r.cache.capacity == 0 or
         r.cache.layerCount() != cp.layers.len - gdp_n or r.cache.offload_kv != (r.offload_rt != null))
         return error.Mistral5CachePositionMismatch;
-    const cap = r.cache.capacity;
     errdefer {
         for (cp.layers[gdp_n..]) |*l| {
             if (l.conv_state.ctx != null) api.free(l.conv_state);
@@ -268,9 +281,9 @@ pub fn attachRowsFromRequest(a: Allocator, r: State, cp: *Checkpoint, include_of
                 l.conv_state = api.none;
             }
         } else {
-            l.conv_state = try takeOrCopyRows(&r.cache.dsaSlice()[i].kv, n, cap, donate);
+            l.conv_state = try takeOrCopyRows(&r.cache.dsaSlice()[i].kv, n, donate);
         }
-        l.ssm_state = try takeOrCopyRows(&r.cache.dsaSlice()[i].index, n, cap, donate);
+        l.ssm_state = try takeOrCopyRows(&r.cache.dsaSlice()[i].index, n, donate);
         l.initialized = true;
     }
     cp.lean = false;

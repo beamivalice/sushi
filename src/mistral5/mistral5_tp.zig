@@ -786,7 +786,7 @@ const Mistral5Follower = struct {
         const goal: usize = frame.goal;
         const reset_needed = frame.reset_needed != 0;
         const n_ids: usize = frame.ids_len;
-        if (payload.len - forward_frame_words < n_ids) return error.Mistral5InvalidTpPayload;
+        if (n_ids == 0 or payload.len - forward_frame_words < n_ids) return error.Mistral5InvalidTpPayload;
         const ids = payload[forward_frame_words..][0..n_ids];
 
         const scope = api.enter(fwd_call.modelStream(f.m));
@@ -810,7 +810,8 @@ const Mistral5Follower = struct {
         const r = try resolveFollowerReq(f.gpa, f.m, &f.req_map, rid);
         if (reset_needed) r.reset();
         try fwd_call.modelEnsureOffload(f.m, r);
-        if (goal > 0) try r.reserve(@min(r.limit, goal));
+        try r.reserve(r.reserveGoal(r.cache.pos + n_ids, goal));
+        r.end_tokens = goal;
         const h = try fwd_call.modelForward(f.m, r, ids, vision, .hidden);
         defer api.free(h);
         try api.eval(h);
@@ -822,11 +823,20 @@ const Mistral5Follower = struct {
         defer scope.end();
         const r = try resolveFollowerReq(f.gpa, f.m, &f.req_map, rid);
         if ((hdr.flags & verify_flag_plain) != 0) {
+            if (r.verify != null) return error.Mistral5VerifyOpen;
+            try fwd_call.modelEnsureOffload(f.m, r);
+            try r.reserve(r.reserveGoal(r.cache.pos + 1, r.end_tokens));
             const h = try fwd_call.modelForward(f.m, r, ids[0..1], null, .hidden);
             defer api.free(h);
             try api.eval(h);
             r.verify = .{ .mark_pos = r.cache.pos, .hidden = api.none, .n = 1 };
         } else {
+            if (r.verify != null) return error.Mistral5VerifyOpen;
+            if (ids.len > types.verify_max) return error.SpecDecodeUnsupported;
+            if (r.cache.pos + ids.len > r.limit) return error.Mistral5ContextExceeded;
+            if (r.spec.gdp_count > state.max_gdp) return error.TensorShape;
+            try fwd_call.modelEnsureOffload(f.m, r);
+            try r.reserve(r.reserveGoal(r.cache.pos + ids.len, r.end_tokens));
             try r.beginVerify(ids);
             errdefer r.abortVerify();
             const h = try fwd_call.modelForward(f.m, r, ids, null, .hidden);
@@ -847,6 +857,12 @@ const Mistral5Follower = struct {
         const scope = api.enter(fwd_call.modelStream(f.m));
         defer scope.end();
         const r = try resolveFollowerReq(f.gpa, f.m, &f.req_map, rid);
+        if (r.verify != null) return error.Mistral5VerifyOpen;
+        if (hdr.rows > types.verify_max) return error.SpecDecodeUnsupported;
+        if (r.cache.pos + hdr.rows > r.limit) return error.Mistral5ContextExceeded;
+        if (r.spec.gdp_count > state.max_gdp) return error.TensorShape;
+        try fwd_call.modelEnsureOffload(f.m, r);
+        try r.reserve(r.reserveGoal(r.cache.pos + hdr.rows, r.end_tokens));
         try r.beginVerify(payload[0..hdr.rows]);
     }
 
@@ -893,7 +909,8 @@ const Mistral5Follower = struct {
                 const r = try resolveFollowerReq(f.gpa, f.m, &f.req_map, rid);
                 if (do_reset) r.reset();
                 try fwd_call.modelEnsureOffload(f.m, r);
-                try r.reserve(@max(r.cache.pos + n_ids, @min(r.limit, goal)));
+                try r.reserve(r.reserveGoal(r.cache.pos + n_ids, goal));
+                r.end_tokens = goal;
                 @memcpy(ids_buf[total..][0..n_ids], payload[at..][0..n_ids]);
                 batch[i] = .{ .req = r, .rows = n_ids };
                 total += n_ids;

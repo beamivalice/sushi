@@ -421,24 +421,35 @@ fn chunkOffloadActive(config: *const ModelConfig, c: *const Config, mtp_on: bool
     return config.kv_offload_active and pageGeometryFor(c, mtp_on).offloaded_layers > 0;
 }
 
-/// Bytes allocated when growing Mistral 5's request cache past `room.rows[0]` to hold `kv_len + width`.
+fn chunkGoal(c: *const Config, width: u64, kv_len: u64, room: @import("../trunk_types.zig").Room) u64 {
+    return @import("mistral5_types.zig").reserveGoal(kv_len +| width, if (kv_len == 0) 0 else room.rows[0], c.max_pos, room.hold.end);
+}
+
+/// Growth holds the new rows plus at most one old layer while its copies retire.
 /// Zero once `bindRows` (or an earlier chunk) has already reserved enough rows.
 pub fn chunkGrowthBytes(config: *const ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: @import("../trunk_types.zig").Room) ?u64 {
     const c = Config.ofPtr(config) orelse return null;
-    const end = kv_len +| width;
-    if (end <= room.rows[0]) return 0;
+    if (width == 0) return 0;
+    const end = chunkGoal(c, width, kv_len, room);
+    const current: u64 = room.rows[0];
+    if (end <= current) return 0;
     const mtp_on = config.stream_mtp_head and c.mtp != null;
     const per_tok = if (chunkOffloadActive(config, c, mtp_on))
         indexBytesPerToken(c, mtp_on)
     else
         stateBytesPerToken(c, kv_bits) +| if (mtp_on) drafterBytesPerToken(c) else 0;
-    return gdpStateBytes(c) +| per_tok *| end;
+    if (current == 0) return gdpStateBytes(c) +| per_tok *| end;
+    const offload = chunkOffloadActive(config, c, mtp_on);
+    const trunk = if (c.num_dsa_blocks == 0) 0 else if (offload) indexEntryBytes(c.dsa) else kvRowBytes(c, kv_bits);
+    const head = if (!mtp_on) 0 else if (offload) indexEntryBytes(c.mtp.?.dsa) else drafterBytesPerToken(c);
+    return per_tok *| (end - current) +| @max(trunk, head) *| current;
 }
 
 /// Room seen by the next chunk once a chunk of `width` rows from `kv_len` has grown `room.rows[0]`.
 pub fn roomAfter(config: *const ModelConfig, width: u64, kv_len: u64, room: @import("../trunk_types.zig").Room) ?@import("../trunk_types.zig").Room {
-    if (Config.ofPtr(config) == null) return null;
-    const end = kv_len +| width;
+    const c = Config.ofPtr(config) orelse return null;
+    if (width == 0) return room;
+    const end = chunkGoal(c, width, kv_len, room);
     var after = room;
     if (end > after.rows[0]) after.rows[0] = @intCast(@min(end, std.math.maxInt(u32)));
     return after;
@@ -823,6 +834,10 @@ test "mistral5 chunkGrowthBytes and roomAfter honor pre-reserved rows and kv off
     var mc: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .stream_mtp_head = true };
     Config.set(&mc, c);
 
+    // Zero-width chunks pay zero growth and leave room unchanged.
+    try t.expectEqual(@as(u64, 0), policy.chunkGrowthBytes(&mc, 8, 0, 0, .{}));
+    try t.expectEqual(@as(u32, 0), policy.roomAfter(&mc, 0, 0, .{}).rows[0]);
+
     // Pre-reserved rows pay zero growth, even at kv_bits = 16.
     var reserved: @import("../trunk_types.zig").Room = .{};
     reserved.rows[0] = 32_768;
@@ -831,19 +846,26 @@ test "mistral5 chunkGrowthBytes and roomAfter honor pre-reserved rows and kv off
     // Unreserved growth uses Mistral 5's own per-token bytes (ignoring kv_bits = 16).
     const res_8 = policy.chunkGrowthBytes(&mc, 8, 8192, 4096, .{});
     const res_16 = policy.chunkGrowthBytes(&mc, 16, 8192, 4096, .{});
-    try t.expectEqual(gdpStateBytes(&c) + (stateBytesPerToken(&c, 8) + drafterBytesPerToken(&c)) * 12_288, res_8);
+    try t.expectEqual(gdpStateBytes(&c) + (stateBytesPerToken(&c, 8) + drafterBytesPerToken(&c)) * 12_800, res_8);
     try t.expectEqual(res_8, res_16);
 
     // roomAfter records the grown row capacity so a following chunk within it pays zero.
     const after = policy.roomAfter(&mc, 8192, 4096, .{});
-    try t.expectEqual(@as(u32, 12_288), after.rows[0]);
+    try t.expectEqual(@as(u32, 12_800), after.rows[0]);
     try t.expectEqual(@as(u64, 0), policy.chunkGrowthBytes(&mc, 16, 4096, 8192, after));
+
+    var bounded = after;
+    bounded.hold.end = 13_000;
+    const grown = policy.roomAfter(&mc, 1, 12_800, bounded);
+    try t.expectEqual(13_000, grown.rows[0]);
+    const per_row = stateBytesPerToken(&c, 8) + drafterBytesPerToken(&c);
+    try t.expectEqual(200 * per_row + 12_800 * drafterBytesPerToken(&c), policy.chunkGrowthBytes(&mc, 8, 1, 12_800, bounded));
 
     // Under kv_offload, unreserved growth bills index-only bytes plus fixed GDP state.
     mc.kv_offload_active = true;
     const off_growth = policy.chunkGrowthBytes(&mc, 16, 8192, 65_536, .{});
-    const res_long = gdpStateBytes(&c) + (stateBytesPerToken(&c, 8) + drafterBytesPerToken(&c)) * 73_728;
-    try t.expectEqual(gdpStateBytes(&c) + indexBytesPerToken(&c, true) * 73_728, off_growth);
+    const res_long = gdpStateBytes(&c) + (stateBytesPerToken(&c, 8) + drafterBytesPerToken(&c)) * 74_240;
+    try t.expectEqual(gdpStateBytes(&c) + indexBytesPerToken(&c, true) * 74_240, off_growth);
     try t.expect(off_growth < res_long / 3);
 }
 

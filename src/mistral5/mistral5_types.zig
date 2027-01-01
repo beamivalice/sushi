@@ -20,6 +20,22 @@ pub const OffloadRuntimeOpaque = opaque {};
 pub const RequestOpaque = opaque {};
 pub const CheckpointOpaque = opaque {};
 
+const INITIAL_DECODE_SLACK = 512;
+const growth_step = 4096;
+
+/// Binding knows only the prefix position. The first forward includes the prompt rows.
+pub fn reserveGoal(needed: usize, current: usize, limit: usize, end: usize) usize {
+    if (needed > limit) return needed;
+    const bound = if (end == 0) limit else @min(limit, end);
+    if (current != 0 and needed <= current) return current;
+    const target = needed +| INITIAL_DECODE_SLACK;
+    const stepped = if (current == 0) target else if (target <= growth_step)
+        std.math.ceilPowerOfTwo(usize, @max(target, @min(current *| 2, growth_step))) catch unreachable
+    else
+        std.mem.alignBackward(usize, target +| (growth_step - 1), growth_step);
+    return @max(needed, @min(bound, stepped));
+}
+
 // ── Shared constants ──
 pub const mtp_checkpoint_depth: usize = 3;
 pub const mtp_depth: usize = 7;

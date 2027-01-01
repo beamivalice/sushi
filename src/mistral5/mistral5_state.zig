@@ -48,6 +48,7 @@ pub const Request = struct {
     verify: ?Verify = null,
     mtp_enabled: bool = false,
     limit: usize = 0,
+    end_tokens: usize = 0,
     offload_rt: ?*OffloadRuntimeOpaque = null,
     offload_slot: ?u8 = null,
     last_kvp_restored_entry: u64 = 0,
@@ -94,6 +95,11 @@ pub const Request = struct {
         return total;
     }
 
+    pub fn reserveGoal(self: *const Request, needed: usize, end: usize) usize {
+        if (self.verify != null) return needed;
+        return types.reserveGoal(needed, if (self.cache.pos == 0) 0 else self.cache.capacity, self.limit, end);
+    }
+
     pub fn reserve(self: *Request, need: usize) !void {
         if (need > self.limit) return error.Mistral5ContextExceeded;
         if (self.offload_rt) |rt| {
@@ -103,24 +109,15 @@ pub const Request = struct {
         if (need <= self.cache.capacity and self.cache.offload_kv == want_offload) return;
         // Only the initial forward may grow an open round, before any trace runs.
         if (self.verify) |*v| {
-            if (need != v.mark_pos + v.n) return error.Mistral5VerifyOpen;
+            if (v.recorded or need != v.mark_pos + v.n) return error.Mistral5VerifyOpen;
         }
         if (self.cache.pos != 0 and self.cache.capacity == 0) return error.Mistral5CachePositionMismatch;
-        var next = try Cache.initWithOffload(self.spec, need, self.mtp_enabled, want_offload);
-        errdefer next.deinit();
-        if (self.cache.pos != 0) {
-            for (self.cache.dsaSlice(), next.dsaSlice(), 0..) |src, dst, i| {
-                if (src.index.ctx == null) continue;
-                const committed = self.cache.pos - @as(usize, @intFromBool(i == self.spec.dsa_count));
-                if (committed == 0) continue;
-                if (src.kv.ctx != null and dst.kv.ctx != null) try types.copyRows(dst.kv, src.kv, committed);
-                try types.copyRows(dst.index, src.index, committed);
-            }
-            for (next.gdpSlice(), self.cache.gdpSlice()) |*dst, *src| std.mem.swap(@TypeOf(dst.*), dst, src);
-            next.pos = self.cache.pos;
+        if (self.cache.capacity == 0) {
+            self.cache = try Cache.initWithOffload(self.spec, need, self.mtp_enabled, want_offload);
+            return;
         }
-        self.cache.deinit();
-        self.cache = next;
+        if (self.cache.mtp != self.mtp_enabled) return error.Mistral5CacheLayoutMismatch;
+        try self.cache.growRows(need, want_offload, DevicePlanes{});
     }
 
     pub fn dropVerify(self: *Request) void {
@@ -140,6 +137,7 @@ pub const Request = struct {
         // Free GPU KV/index/GDP buffers immediately on `releaseState -> request.reset()` so idle/draining
         // slots return GPU KV memory before HTTP response teardown calls `Slot.deinit()`.
         self.cache.deinit();
+        self.end_tokens = 0;
         self.last_kvp_restored_entry = 0;
         // Release the offload slot immediately on `releaseState -> request.reset()` so the next
         // queued request can acquire it before HTTP response teardown calls `Slot.deinit()`.
@@ -379,6 +377,27 @@ pub const Snapshot = struct {
     }
 };
 
+const DevicePlanes = struct {
+    pub fn rowCount(_: DevicePlanes, a: Arr) usize {
+        if (a.ctx == null) return 0;
+        const sh = api.getShape(a);
+        return if (sh.len >= 1 and sh[0] > 0) @intCast(sh[0]) else 0;
+    }
+    pub fn alloc(_: DevicePlanes, n: c_int, width: c_int) !Arr {
+        return reserve(&.{ n, width }, .uint8);
+    }
+    pub fn copy(_: DevicePlanes, dst: Arr, src: Arr, rows: usize) !void {
+        try types.copyRows(dst, src, rows);
+    }
+    pub fn finish(_: DevicePlanes) !void {
+        // Queued copies retain their sources until completion.
+        if (!api.core_mod.dryOn()) try api.core_mod.sync();
+    }
+    pub fn free(_: DevicePlanes, a: Arr) void {
+        api.free(a);
+    }
+};
+
 pub const Cache = struct {
     spec: Spec = .{},
     gdp: [max_gdp]GdpCache = @splat(.{}),
@@ -387,6 +406,53 @@ pub const Cache = struct {
     pos: usize = 0,
     mtp: bool = false,
     offload_kv: bool = false,
+
+    mixed_capacity: bool = false,
+
+    /// Publish capacity only after the last layer. On failure, larger layers still
+    /// contain the entire committed prefix and remain usable at the old capacity.
+    pub fn growRows(self: *Cache, need: usize, offload: bool, planes: anytype) !void {
+        if (self.offload_kv != offload and self.pos != 0) return error.Mistral5CacheLayoutMismatch;
+        if (need == 0 or need > std.math.maxInt(c_int) or need < self.pos) return error.TensorShape;
+        const target = @max(need, self.capacity);
+        const n: c_int = @intCast(target);
+        errdefer if (self.offload_kv and !offload) self.dropKv(planes);
+        for (self.dsaSlice(), 0..) |*layer, i| {
+            const need_kv = !offload and (layer.kv.ctx == null or planes.rowCount(layer.kv) != target);
+            const need_index = layer.index.ctx == null or planes.rowCount(layer.index) != target;
+            if (!need_kv and !need_index) continue;
+            const rows = if (i == self.spec.dsa_count) self.pos -| 1 else self.pos;
+            const kv = if (need_kv) try planes.alloc(n, self.kvWidth(i)) else api.none;
+            errdefer if (need_kv) planes.free(kv);
+            const index = if (need_index) try planes.alloc(n, index_width) else api.none;
+            errdefer if (need_index) planes.free(index);
+            if (rows != 0) {
+                if (need_kv) try planes.copy(kv, layer.kv, rows);
+                if (need_index) try planes.copy(index, layer.index, rows);
+                try planes.finish();
+            }
+            if (need_kv) {
+                planes.free(layer.kv);
+                layer.kv = kv;
+            }
+            if (need_index) {
+                planes.free(layer.index);
+                layer.index = index;
+            }
+            self.mixed_capacity = true;
+        }
+        if (offload and !self.offload_kv) self.dropKv(planes);
+        self.offload_kv = offload;
+        self.capacity = target;
+        self.mixed_capacity = false;
+    }
+
+    fn dropKv(self: *Cache, planes: anytype) void {
+        for (self.dsaSlice()) |*layer| {
+            planes.free(layer.kv);
+            layer.kv = api.none;
+        }
+    }
 
     fn allocateRows(spec: Spec, capacity: usize, mtp: bool, offload_kv: bool) !Cache {
         if (capacity == 0 or capacity > std.math.maxInt(c_int) or spec.gdp_count > max_gdp or spec.dsa_count > max_dsa or spec.gdp_heads == 0)
@@ -462,6 +528,7 @@ pub const Cache = struct {
         self.capacity = 0;
         self.mtp = false;
         self.offload_kv = false;
+        self.mixed_capacity = false;
     }
 
     pub fn position(self: *const Cache) usize {
@@ -470,6 +537,11 @@ pub const Cache = struct {
 
     pub fn residentBytes(self: *const Cache) u64 {
         if (self.capacity == 0) return 0;
+        if (self.mixed_capacity) {
+            var total = self.fixedBytes();
+            for (self.dsaConst()) |layer| total += types.bytes(layer.kv) + types.bytes(layer.index);
+            return total;
+        }
         return if (self.offload_kv) self.spec.offloadedBytesFor(self.capacity, self.mtp) else self.spec.bytesFor(self.capacity, self.mtp);
     }
 
