@@ -1082,6 +1082,8 @@ pub const host_prefix_traits: PrefixTypes = traits.make(
 pub const prefix_traits: PrefixTypes = traits.make(
     PrefixTypes,
     .{
+        // Default snapshot backing keeps RAM-only checkpoint restore. Live seats share its remaining cap.
+        .ram_backing = null,
         .restore_point_model = prefix.restorePointModel,
         .capture_checkpoint = prefix.captureCheckpoint,
         .borrow_checkpoint = prefix.borrowCheckpoint,

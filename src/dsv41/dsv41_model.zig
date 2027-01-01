@@ -694,14 +694,14 @@ pub fn prepareUnboundForward(m: *Model, n: usize) !void {
         // With SSD KV offload the compressed store lives in the offload runtime, not in
         // `ls.comp` (its buffer is `.none`); only grow the index-key store.
         if (st.offload_rt == null) if (ls.comp) |*rows| {
-            if (rows.used + add > rows.cap) {
+            if (rows.used + add > rows.cap or try rows.needsDetach()) {
                 store_mod.shared().store_grows += 1;
                 const cap = cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal);
                 try rows.growTo(cap, s, true);
             }
         };
         if (ls.idx_k) |*rows| {
-            if (rows.used + add > rows.cap) {
+            if (rows.used + add > rows.cap or try rows.needsDetach()) {
                 store_mod.shared().store_grows += 1;
                 const cap = cfg_mod.grownRows(rows.cap, rows.used, add, rows.goal);
                 try rows.growTo(cap, s, true);
@@ -710,18 +710,18 @@ pub fn prepareUnboundForward(m: *Model, n: usize) !void {
     }
 }
 
-/// Binds the request that ends at token `end` to the state the model runs: every row store is made the rows it holds at
-/// that last row (and a verify block past it) before the first forward, so no append grows one. `fresh`: the request
-/// starts at position 0, so the state it runs is made new here and its first forward keeps it. Between forwards, with no
-/// cap, as a restore makes its slack (`restoreState`).
+/// Bind the logical limit and reserve only the restored position plus decode slack,
+/// preserving any larger bounded prompt reservation already sized by `restoreEnd`.
 pub fn bindRequest(m: *Model, end: usize, fresh: bool) !void {
     const cap = mlx.engine.uncapped();
     defer mlx.engine.capped(cap);
     if (fresh) resetState(m);
     const st = try ensureState(m);
     st.bound_fresh = fresh;
-    try store_mod.reserveStateWith(st, &m.cfg, m.act, m.dspark != null, m.hasVerifySlack(), end, stateStream(m));
-    if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
+    st.end_tokens = end;
+    const base_reach = store_mod.initialReach(end, st.n);
+    const reach = if (fresh) base_reach else @min(end, @max(st.reach, base_reach));
+    try reserveFor(m, reach);
 }
 
 /// Whether the state the model runs was made for the request whose first forward this is (`bindRequest`); the forward

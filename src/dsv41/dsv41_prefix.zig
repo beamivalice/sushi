@@ -57,6 +57,12 @@ pub const State = *dsv41_model.Model;
 /// turns, which the next turn's state can be rolled back to.
 pub const CacheState = Lives;
 
+pub fn parkAllowance(hc: *const pc.HotPrefixCache) u64 {
+    const retention = @import("dsv41_retention.zig");
+    if (hc.seats_ram_enabled) return retention.parkAllowance(true, hc.seat_ram_cap, hc.residentBytes());
+    return retention.parkAllowance(hc.ram_enabled, hc.max_kv_bytes, hc.residentBytes());
+}
+
 pub fn lives(hc: *pc.HotPrefixCache) *Lives {
     return hc.arch.ensure(.dsv41, Lives, hc.allocator) catch unreachable;
 }
@@ -732,11 +738,9 @@ pub fn setDiskGrownSpecWithExtra(allocator: std.mem.Allocator, config: *const @i
     try disk.setGrownSpec(row_span, divs, c.stateBytesPerToken());
 }
 
-/// Reserves `m`'s state for a request of `prompt` tokens and `max_tokens` (`past_end` speculative rows past reply)
-/// before lookup, so a Cooler restore into it asks the pool for nothing. A deeper parked state keeps `cur.reach`
-/// clamped to `end` so `restoreBegin` never preserves a deeper evicted conversation's reach.
+/// Reserve the prompt and bounded decode slack before lookup. A deeper parked state waits for rollback.
 pub fn reserveRequest(m: State, prompt: usize, max_tokens: u64, past_end: u64) !void {
-    return Ctrl.reserveRequest(m, prompt, max_tokens, past_end);
+    return Adapter.reserveToEnd(m, Bridge.requestEndPos(prompt, max_tokens, past_end), prompt);
 }
 
 /// SSD bytes one cached token adds to an entry: its rows once, and its share of the fixed arrays of the restore
@@ -1469,6 +1473,22 @@ fn seatBytes(self: *pc.HotPrefixCache, m: *const dsv41_model.Model, i: usize) u6
     return store.heldBytes(state) + @as(u64, Adapter.livesOf(self).recs[i].tokens.len) * @sizeOf(u32);
 }
 
+/// Flushes and drops a parked seat (e.g., when oversized or when parking shrink failed).
+pub fn dropSeatWithFlush(hc: *pc.HotPrefixCache, m: State, i: usize) void {
+    {
+        const lent = Adapter.lendSeat(m, i);
+        defer lent.end();
+        releaseLive(hc, m, "park");
+    }
+    model.dropSeat(m, i);
+}
+
+/// A seat that cannot fit alone would evict healthy siblings before itself in LRU order.
+pub fn dropOversizedSeat(hc: *pc.HotPrefixCache, m: State, i: usize, allowance: u64) void {
+    if (seatBytes(hc, m, i) <= allowance) return;
+    dropSeatWithFlush(hc, m, i);
+}
+
 /// Every parked seat's bytes (`seatBytes`): what the model keeps for its conversations' next turns.
 pub fn seatsBytes(self: *pc.HotPrefixCache, m: *const dsv41_model.Model) u64 {
     return Ctrl.seatsBytes(self, m);
@@ -1653,9 +1673,11 @@ const Adapter = struct {
         if (liveFor(hc, m)) |live| live.keepRestored(hc.allocator, m, cp, null) catch latch.drop();
     }
 
-    pub fn reserveToEnd(m: State, end: usize) !void {
-        const cur = if ((try model.liveSlot(m)).*) |*st| st else return try model.reserveNew(m, end);
-        if (end >= cur.n) try model.reserveFor(m, end) else cur.reach = end;
+    pub fn reserveToEnd(m: State, end: usize, prompt: usize) !void {
+        const reach = @import("dsv41_retention.zig").initialReach(end, prompt);
+        const cur = try model.ensureState(m);
+        cur.end_tokens = end;
+        if (reach >= cur.n) try model.reserveFor(m, reach) else cur.reach = reach;
     }
 
     pub fn usesDirectDiskRestore(_: State) bool {

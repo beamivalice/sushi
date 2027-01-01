@@ -3944,3 +3944,83 @@ test "dsv41: tpActiveForConfig, verifySlackForConfig, and scopeKey match --tp 2 
     try t.expectEqualStrings(&cli_loop_key, &env_loop_key);
     try t.expect(!std.mem.eql(u8, &single_loop_key, &env_loop_key));
 }
+
+test "dsv41 retention clears idle workspace and preserves continuation metadata without a device" {
+    const store = @import("dsv41_store.zig");
+    const cfg = @import("dsv41_config.zig");
+    const t = std.testing;
+    var st: store.State = .{ .gpa = t.allocator, .layers = &.{}, .n = 35, .id = 7 };
+    defer st.deinit();
+    const pts = try t.allocator.create(store.Points);
+    // Intentionally leave pts.gpa == null to verify compactForPark falls back to st.gpa without leaking extra_rings.
+    pts.* = .{ .cap = 2, .gpa = null };
+    st.points = pts;
+    for (pts.slots[0..pts.cap]) |*slot| {
+        slot.extra_rings = try t.allocator.alloc([3]?store.A, 1);
+        slot.extra_rings[0] = @splat(null);
+    }
+    st.spec_undo.win.cap = 128;
+    st.verify_extra_rings = try t.allocator.alloc(store.Ring, 1);
+    st.verify_extra_rings[0] = st.spec_undo.win;
+    st.compactForPark();
+    try t.expectEqual(35, st.n);
+    try t.expectEqual(7, st.id);
+    try t.expectEqual(0, st.spec_undo.win.cap);
+    try t.expectEqual(0, st.verify_extra_rings.len);
+    try t.expect(st.points == pts);
+    for (pts.slots[0..pts.cap]) |slot| try t.expectEqual(0, slot.extra_rings.len);
+
+    // hasFixedOwners / needsReserve detect compacted slots, missing spec_undo, and undersized row stores.
+    var c: cfg.Config = .{ .layers = 1, .window = 8, .head_dim = 4, .kv_sources = 1, .index_sources = 1 };
+    c.ratios[0] = 2;
+    const layers = try t.allocator.alloc(store.LState, 1);
+    defer t.allocator.free(layers);
+    var sentinel: u8 = 0;
+    const dummy: store.A = .{ .ctx = @ptrCast(&sentinel) };
+    layers[0] = .{
+        .win = .{ .buf = .none, .cap = 8, .width = 4, .dt = .bfloat16 },
+        .comp = .{ .width = 4, .dtype = .bfloat16, .cap = 64, .used = 10 },
+        .idx_k = .{ .width = 4, .dtype = .bfloat16, .cap = 64, .used = 10 },
+        .pend_kv_buf = dummy,
+        .pend_gate_buf = dummy,
+    };
+    var st2: store.State = .{ .gpa = t.allocator, .layers = layers, .reach = 100, .n = 20 };
+    try t.expect(!st2.hasFixedOwners(&c, false, false));
+    try t.expect(st2.needsReserve(&c, false, false, 21));
+    var pts2: store.Points = .{ .cap = 1 };
+    st2.points = &pts2;
+    st2.spec_undo.win.cap = 8;
+    st2.spec_undo.pend_kv_buf = dummy;
+    st2.spec_undo.pend_gate_buf = dummy;
+    // Point slot still compacted (null) -> must require reserve even when need <= reach.
+    try t.expect(!st2.hasFixedOwners(&c, false, false));
+    try t.expect(st2.needsReserve(&c, false, false, 21));
+    pts2.slots[0].layers[0] = .{ dummy, dummy, dummy };
+    try t.expect(st2.hasFixedOwners(&c, false, false));
+    try t.expect(!st2.needsReserve(&c, false, false, 21));
+    // Verify slack requires verify_pend_* and verify_kv_buf/verify_gate_buf.
+    try t.expect(!st2.hasFixedOwners(&c, false, true));
+    // Undersized row store triggers needsReserve even when need <= reach.
+    layers[0].comp.?.cap = 5;
+    try t.expect(st2.needsReserve(&c, false, false, 21));
+    // Offloaded state skips comp.cap check and checks idx_k.cap only.
+    var dummy_rt: @import("dsv41_offload.zig").Runtime = undefined;
+    st2.offload_rt = &dummy_rt;
+    try t.expect(!st2.needsReserve(&c, false, false, 21));
+    layers[0].idx_k.?.cap = 5;
+    try t.expect(st2.needsReserve(&c, false, false, 21));
+    st2.points = null;
+    st2.layers = &.{};
+
+    // Rows.trim computes plane widths directly from width/dtype/pack even when buf.capacity_bytes == 0.
+    var rows: store.Rows = .{ .width = 16, .dtype = .float32, .cap = 96, .used = 65, .goal = 96 };
+    try rows.trim(.{});
+    try t.expectEqual(96, rows.cap);
+    try t.expectEqual(0, rows.goal);
+    rows.used = 96;
+    try rows.trim(.{});
+    try t.expectEqual(96, rows.cap);
+    rows.used = 0;
+    try rows.trim(.{});
+    try t.expectEqual(0, rows.cap);
+}

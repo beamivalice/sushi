@@ -1157,7 +1157,7 @@ pub fn cancelledNeedsCheckpoints() bool {
 
 /// With joined rows the restore installs into the slot's own request, lent until `restoreEnd`: it first takes the seat
 /// its prompt continues (`dsv41_prefix.seatRequest`), whose parked state the lookup then rolls back in place.
-/// On Cooler, reserves the state to the request's end before lookup so a restore asks the pool for nothing.
+/// Reserve the prompt and bounded decode slack before lookup.
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const dsv = dsv41_state.modelOf(xfm) orelse return null;
     dsv.lookup_ablation = if (slotRequest(slot)) |r| r.ablation else null;
@@ -1199,48 +1199,71 @@ pub fn parkedBesideLive(entry: LoadedView) u64 {
     return if (entry.prefix_cache) |hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
 }
 
-/// A joined request's end, before its state parks on its seat (`Request.reset`): empty, unpublished, errored, or
-/// orphan states park nothing (freeing `r.state` and clearing `live`, including any orphan prefill points).
+/// Publish only usable continuations. Measure after transfer so the seat and its compacted owners count.
 pub fn parkState(slot: *Slot) void {
     const r = slotRequest(slot) orelse return;
+    const m = r.model orelse return;
     const had = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had);
-    const seat = r.seat orelse {
-        const m = r.model orelse return;
-        if (!m.serves_rows) return;
-        const had_state = r.state != null;
-        r.dropState();
-        if (had_state or mlx.engine.poolFree() > 0) group_sched.syncAndTrim();
-        return;
-    };
-    const hc = slot.model.prefix_cache orelse {
-        const has_model = r.model != null;
-        const had_state = r.state != null;
-        r.dropState();
-        if (has_model and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
-        return;
-    };
-    const live = &dsv41_prefix.lives(hc).recs[seat];
+    const hc = slot.model.prefix_cache;
+    const live = if (hc) |cache| blk: {
+        const i = r.seat orelse if (m.serves_rows) break :blk null else 0;
+        break :blk &dsv41_prefix.lives(cache).recs[i];
+    } else null;
     const reusable = blk: {
-        if (slot.error_code.* != null) break :blk false;
+        const cache = hc orelse break :blk false;
+        const rec = live orelse break :blk false;
         const st = &(r.state orelse break :blk false);
-        if (st.n == 0 or !live.ready or live.state_id != st.id or live.tokens.len == 0) break :blk false;
-        const bound = @min(live.tokens.len, st.n);
-        for (live.points.items) |p| if (p.pos <= bound) break :blk true;
-        break :blk false;
+        const enabled = cache.ram_enabled or cache.seats_ram_enabled or cache.disk != null;
+        break :blk @import("dsv41_retention.zig").reusable(enabled, slot.error_code.* != null, slot.no_store_prefix_cache, st, rec);
     };
     if (!reusable) {
-        live.clear(hc.allocator);
-        const has_model = r.model != null;
-        const had_state = r.state != null;
+        if (live) |rec| rec.clear(hc.?.allocator);
+        const held = r.state != null;
         r.dropState();
-        if (has_model and (had_state or mlx.engine.poolFree() > 0)) group_sched.syncAndTrim();
+        var evicted = false;
+        if (m.serves_rows) if (hc) |cache| {
+            const allowance = dsv41_prefix.parkAllowance(cache);
+            const parked = dsv41_prefix.seatsBytes(cache, m);
+            if (parked > allowance) {
+                const rule: prefix_cache.MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
+                evicted = dsv41_prefix.releaseSeatsFor(cache, m, parked - allowance, slot.full_prompt, slot.has_tools, rule.limits(), r.ablation) > 0;
+            }
+        };
+        if (held or evicted or mlx.engine.poolFree() > 0) group_sched.syncAndTrim();
+        if (evicted) slot.model.syncParked();
         return;
     }
-    if (live.open) {
-        live.dropPointsPast(hc.allocator, @min(live.tokens.len, r.state.?.n));
-        live.open = false;
+    const cache = hc.?;
+    const rec = live.?;
+    if (rec.open) {
+        rec.dropPointsPast(cache.allocator, @min(rec.tokens.len, r.state.?.n));
+        rec.open = false;
     }
+    const seat = r.seat;
+    const trim_ok = r.parkReusable();
+    const allowance = dsv41_prefix.parkAllowance(cache);
+    if (m.serves_rows) {
+        if (!trim_ok) {
+            dsv41_prefix.dropSeatWithFlush(cache, m, seat.?);
+        } else if (dsv41_prefix.seatsBytes(cache, m) <= allowance) {
+            return;
+        } else {
+            dsv41_prefix.dropOversizedSeat(cache, m, seat.?, allowance);
+        }
+        const parked = dsv41_prefix.seatsBytes(cache, m);
+        if (parked > allowance) {
+            const rule: prefix_cache.MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
+            _ = dsv41_prefix.releaseSeatsFor(cache, m, parked - allowance, rec.tokens, slot.has_tools, rule.limits(), r.ablation);
+        }
+    } else {
+        const parked = @import("dsv41_store.zig").heldBytes(&m.dec_state.?) + @as(u64, rec.tokens.len) * @sizeOf(u32);
+        if (trim_ok and parked <= allowance) return;
+        dsv41_prefix.releaseLive(cache, m, "park");
+        dsv41_model.resetState(m);
+    }
+    group_sched.syncAndTrim();
+    slot.model.syncParked();
 }
 
 /// The restore has reads left that call nothing of the model (`sched.restorePause`): the lend goes, the seat stays.

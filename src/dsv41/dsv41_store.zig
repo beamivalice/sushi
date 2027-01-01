@@ -8,6 +8,7 @@ const mlx_pages = @import("../tensor_pages.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const plan_host = @import("../tensor/plan/plan_host.zig");
 const fixed_ring = plan_host.fixed_ring;
+const retention = @import("dsv41_retention.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
@@ -126,6 +127,7 @@ pub fn narrowCap() usize {
 /// Maximum rows of one speculative-routed pass (`specOn` / `specOnRows` disable route-spec past `DECODE_ROWS_MAX`).
 pub const spec_cap: usize = @max(cfg_mod.verify_rows, exl3.kernels.DECODE_ROWS_MAX);
 
+pub const initialReach = retention.initialReach;
 pub const ring_slack: usize = cfg_mod.ring_slack;
 pub const max_verify_slack: usize = cfg_mod.max_verify_slack;
 pub const isValidVerifySlackCap = cfg_mod.isValidVerifySlackCap;
@@ -136,8 +138,7 @@ pub const resolvePackedStateLayout = cfg_mod.resolvePackedStateLayout;
 /// Maximum rows of a single request's attention segment (`<= ring_slack` joined, `<= verify_rows` solo).
 pub const slot_row_cap: usize = @max(cfg_mod.verify_rows, cfg_mod.ring_slack);
 
-/// Rows appended one chunk at a time, in a buffer made at the rows its request ends at, or for a store no request has
-/// bound, grown by `rows_grow_div`'s fraction.
+/// A compressed or index plane with a physical reservation independent of the reply limit.
 pub const Rows = struct {
     /// The rows `[cap, width]` in `dtype`, or packed: E2M1 codes `[cap, width/2]` u8 or `sym_i8` codes `[cap, width]` u8.
     buf: mlx_pages.InPlace = .none,
@@ -145,8 +146,7 @@ pub const Rows = struct {
     sbuf: mlx_pages.InPlace = .none,
     used: usize = 0,
     cap: usize = 0,
-    /// The rows the request that holds this store ends at (`bindRequest`); 0 = no request has bound it, and it grows by
-    /// `rows_grow_div`'s fraction.
+    /// Physical row target including verify slack, or zero for unbound growth.
     goal: usize = 0,
     width: usize,
     dtype: mlx.mlx_dtype,
@@ -266,17 +266,28 @@ pub const Rows = struct {
 
     /// Cooler reservation: size the store to `cap` rows (growing or shrinking cleanly between requests), or free when 0.
     pub fn reserveFor(self: *Rows, cap: usize, s: S) !void {
-        self.goal = cap;
-        const target = @max(cap, self.used);
-        if (target == 0) {
+        if (cap == 0 and self.used == 0) {
             self.deinit();
             self.cap = 0;
-            self.used = 0;
+            self.goal = 0;
             return;
         }
-        const need_sole = (self.buf.array.ctx != null and !try mlx.engine.sole(self.buf.array)) or
+        try retention.reserveRows(self, cap, try self.needsDetach(), s);
+    }
+
+    pub fn needsDetach(self: *const Rows) !bool {
+        return (self.buf.array.ctx != null and !try mlx.engine.sole(self.buf.array)) or
             (self.sbuf.array.ctx != null and !try mlx.engine.sole(self.sbuf.array));
-        if (target != self.cap or need_sole) try self.regrow(target, s);
+    }
+
+    fn rowPlaneBytes(self: *const Rows) struct { codes: usize, scales: usize } {
+        if (self.pack) |pk| {
+            return if (pk.mode == .sym_i8)
+                .{ .codes = self.width, .scales = (self.width / pk.group) * 2 }
+            else
+                .{ .codes = self.width / 2, .scales = self.width / pk.group };
+        }
+        return .{ .codes = self.width * @as(usize, mlx.dtypeBytes(self.dtype) orelse 0), .scales = 0 };
     }
 
     /// The buffers made `cap` rows long with the rows held kept, written now.
@@ -290,7 +301,13 @@ pub const Rows = struct {
 
     /// The buffer cut back to the rows it holds with `reserve`'s slack, or gone when it holds none.
     pub fn trim(self: *Rows, s: S) !void {
-        if (self.used > 0) return self.reserve(s);
+        self.goal = 0;
+        if (self.used > 0) {
+            if (self.cap == 0) return;
+            const plane = self.rowPlaneBytes();
+            if (retention.trimTarget(self.cap, self.used, plane.codes, plane.scales, try self.needsDetach())) |target| try self.regrow(target, s);
+            return;
+        }
         self.deinit();
         self.cap = 0;
     }
@@ -557,13 +574,13 @@ pub const Points = struct {
             self.extra_rings = &.{};
         }
 
-        fn deinit(self: *PointSlot, gpa: ?std.mem.Allocator, n_layers: usize, n_ds: usize) void {
+        pub fn deinit(self: *PointSlot, gpa: ?std.mem.Allocator, n_layers: usize, n_ds: usize) void {
             for (self.layers[0..n_layers]) |*row| fixed_ring.freeSlice(row);
             self.deinitExtra(gpa);
             fixed_ring.freeSlice(self.ds[0..n_ds]);
         }
 
-        fn isFree(self: *const PointSlot, n_layers: usize, n_ds: usize) !bool {
+        pub fn isFree(self: *const PointSlot, n_layers: usize, n_ds: usize) !bool {
             for (self.layers[0..n_layers]) |row| for (row) |x| if (x) |a| {
                 if (!try mlx.engine.sole(a)) return false;
             };
@@ -620,6 +637,7 @@ pub const State = struct {
     /// Only that request publishes a record of it (`ownedBy`).
     owner: usize = 0,
     n: usize = 0,
+    end_tokens: usize = 0,
     reach: usize = 0,
     layers: []LState,
     /// Heap-allocated extra window rings for looped passes (q >= 1); empty when loop is off (0 extra allocs).
@@ -706,21 +724,8 @@ pub const State = struct {
             l.* = .{ .win = try Ring.init(cap, width, dt, s) };
             made += 1;
         }
-        var v_rings: []Ring = &.{};
-        var v_made: usize = 0;
-        errdefer {
-            for (v_rings[0..v_made]) |*r| r.deinit();
-            if (v_rings.len != 0) self.gpa.free(v_rings);
-        }
-        if (self.ds.len > 0 or self.verify_slack) {
-            v_rings = try self.gpa.alloc(Ring, count);
-            for (v_rings) |*r| {
-                r.* = try Ring.init(cap, width, dt, s);
-                v_made += 1;
-            }
-        }
+        if (self.ds.len > 0 or self.verify_slack) try self.ensureVerifyRings(rings, s);
         self.extra_rings = rings;
-        self.verify_extra_rings = v_rings;
         self.restore_extra_counts = counts;
     }
 
@@ -734,11 +739,7 @@ pub const State = struct {
             self.gpa.free(self.restore_extra_counts);
             self.restore_extra_counts = &.{};
         }
-        if (self.verify_extra_rings.len != 0) {
-            for (self.verify_extra_rings) |*r| r.deinit();
-            self.gpa.free(self.verify_extra_rings);
-            self.verify_extra_rings = &.{};
-        }
+        self.freeVerifyRings();
         if (self.extra_rings.len != 0) {
             for (self.extra_rings) |*l| l.deinit();
             self.gpa.free(self.extra_rings);
@@ -929,6 +930,99 @@ pub const State = struct {
         for (self.ds) |*r| r.deinit();
         self.gpa.free(self.ds);
         self.hist.deinit(self.gpa);
+    }
+
+    pub fn forwardReach(self: *State, end: usize, rows: usize) usize {
+        if (end != 0) self.end_tokens = end;
+        return retention.nextReach(self.end_tokens, self.reach, self.n + rows);
+    }
+
+    pub fn compactForPark(self: *State) void {
+        std.debug.assert(self.verify == null);
+        self.end_tokens = 0;
+        self.reach = 0;
+        const nl = self.layers.len;
+        if (self.points) |pts| retention.compactSlots(pts.slots[0..pts.cap], pts.gpa orelse self.gpa, nl, self.ds.len);
+        self.spec_undo.deinit();
+        self.spec_undo = .{};
+        fixed_ring.freeSlice(self.verify_pend_kv[0..nl]);
+        fixed_ring.freeSlice(self.verify_pend_gate[0..nl]);
+        fixed_ring.freeOne(&self.verify_mh);
+        self.freeVerifyRings();
+    }
+
+    pub fn hasFixedOwners(self: *const State, c: *const cfg_mod.Config, has_dspark: bool, has_verify_slack: bool) bool {
+        const slack_on = has_dspark or has_verify_slack;
+        const vslack = self.verifySlackRows();
+        const nl = @min(self.layers.len, c.layers);
+        for (self.layers[0..nl], 0..) |*ls, li| {
+            const r = c.ratios[li];
+            if (c.isKvSource(li) and r > 1) {
+                if (ls.pend_kv_buf == null or ls.pend_gate_buf == null) return false;
+                if (slack_on and (self.verify_pend_kv[li] == null or self.verify_pend_gate[li] == null)) return false;
+            }
+        }
+        if (has_dspark and self.verify_mh == null) return false;
+        const slack: usize = if (slack_on) vslack else 0;
+        const win_cap = c.window + slack;
+        if (self.spec_undo.win.cap != win_cap) return false;
+        const extra_win_cap: usize = if (self.extra_rings.len > 0 and self.extra_rings[0].win.cap != win_cap) self.extra_rings[0].win.cap else 0;
+        if (self.spec_undo.win_extra.cap != extra_win_cap) return false;
+        var max_r: usize = 1;
+        for (0..c.layers) |li| if (c.isKvSource(li)) {
+            max_r = @max(max_r, c.ratios[li]);
+        };
+        if (max_r > 1) {
+            if (self.spec_undo.pend_kv_buf == null or self.spec_undo.pend_gate_buf == null) return false;
+            if (slack_on and (self.spec_undo.verify_kv_buf == null or self.spec_undo.verify_gate_buf == null)) return false;
+        }
+        if (slack_on and self.extra_rings.len > 0 and self.verify_extra_rings.len != self.extra_rings.len) return false;
+        const pts = self.points orelse return false;
+        for (pts.slots[0..pts.cap]) |*slot| {
+            for (0..c.layers) |li| {
+                if (slot.layers[li][0] == null) return false;
+                const r = c.ratios[li];
+                if (c.isKvSource(li) and r > 1 and (slot.layers[li][1] == null or slot.layers[li][2] == null)) return false;
+            }
+            for (slot.ds[0..self.ds.len]) |owner| if (owner == null) return false;
+            if (self.extra_rings.len > 0) {
+                if (slot.extra_rings.len != self.extra_rings.len) return false;
+                for (slot.extra_rings) |row| if (row[0] == null) return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn needsReserve(self: *const State, c: *const cfg_mod.Config, has_dspark: bool, has_verify_slack: bool, need: usize) bool {
+        if (need > self.reach) return true;
+        if (!self.hasFixedOwners(c, has_dspark, has_verify_slack)) return true;
+        for (self.layers, 0..) |*ls, li| {
+            const want: usize = @intCast(c.storeRows(li, need));
+            if (self.offload_rt == null) if (ls.comp) |r| if (r.cap < want) return true;
+            if (ls.idx_k) |r| if (r.cap < want) return true;
+        }
+        return false;
+    }
+
+    fn ensureVerifyRings(self: *State, extra: []const LState, s: S) !void {
+        if (extra.len == 0 or self.verify_extra_rings.len != 0) return;
+        const rings = try self.gpa.alloc(Ring, extra.len);
+        var made: usize = 0;
+        errdefer {
+            for (rings[0..made]) |*r| r.deinit();
+            self.gpa.free(rings);
+        }
+        for (rings, extra) |*r, *ls| {
+            r.* = try Ring.init(ls.win.cap, ls.win.width, ls.win.dt, s);
+            made += 1;
+        }
+        self.verify_extra_rings = rings;
+    }
+
+    fn freeVerifyRings(self: *State) void {
+        for (self.verify_extra_rings) |*r| r.deinit();
+        if (self.verify_extra_rings.len != 0) self.gpa.free(self.verify_extra_rings);
+        self.verify_extra_rings = &.{};
     }
 
     pub fn dropVerify(self: *State) void {
@@ -1235,7 +1329,6 @@ pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, ha
 }
 
 pub fn reserveStateWith(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_verify_slack: bool, reach: usize, s: S) !void {
-    st.reach = reach;
     const owned = mlx.engine.widePhase();
     defer owned.end();
     for (st.layers, 0..) |*ls, li| {
@@ -1251,10 +1344,15 @@ pub fn reserveStateWith(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype
         if (ls.idx_k) |*rows| try rows.reserveFor(goal, s);
     }
     try ensureFixedOwnersWith(st, c, act, has_dspark, has_verify_slack, s);
+    st.reach = reach;
 }
 
 pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, s: S) !void {
     return ensureFixedOwnersWith(st, c, act, has_dspark, has_dspark, s);
+}
+
+fn pointBuffer(rows: usize, width: usize, act: mlx.mlx_dtype, s: S) !A {
+    return (try mlx_pages.ringBuffer(&.{ ci(rows), ci(width) }, act, s)).array;
 }
 
 pub fn ensureFixedOwnersWith(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_verify_slack: bool, s: S) !void {
@@ -1304,40 +1402,35 @@ pub fn ensureFixedOwnersWith(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_
             if (st.spec_undo.verify_gate_buf == null) st.spec_undo.verify_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + vslack), ci(c.head_dim) }, .float32, s)).array;
         }
     }
+    if (slack_on) try st.ensureVerifyRings(st.extra_rings, s);
     if (st.points == null) {
         const pts = try st.gpa.create(Points);
         pts.* = .{ .cap = point_slots, .gpa = st.gpa };
-        errdefer {
-            pts.deinit(c.layers, st.ds.len);
-            st.gpa.destroy(pts);
-        }
-        for (pts.slots[0..pts.cap]) |*slot| {
-            for (0..c.layers) |li| {
-                slot.layers[li][0] = (try mlx_pages.ringBuffer(&.{ ci(c.window + slack), ci(c.head_dim) }, act, s)).array;
-                const r = c.ratios[li];
-                if (c.isKvSource(li) and r > 1) {
-                    slot.layers[li][1] = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
-                    slot.layers[li][2] = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
-                }
-            }
-            for (st.ds, 0..) |_, si| {
-                slot.ds[si] = (try mlx_pages.ringBuffer(&.{ ci(c.window), ci(c.head_dim) }, act, s)).array;
-            }
-        }
         st.points = pts;
+    }
+    const points = st.points.?;
+    for (points.slots[0..points.cap]) |*slot| {
+        for (0..c.layers) |li| {
+            try retention.fillOwner(&slot.layers[li][0], pointBuffer, .{ c.window + slack, c.head_dim, act, s });
+            const r = c.ratios[li];
+            if (c.isKvSource(li) and r > 1) {
+                for (slot.layers[li][1..]) |*owner| try retention.fillOwner(owner, pointBuffer, .{ r - 1, c.head_dim, .float32, s });
+            }
+        }
+        for (slot.ds[0..st.ds.len]) |*owner| try retention.fillOwner(owner, pointBuffer, .{ c.window, c.head_dim, act, s });
     }
     if (st.extra_rings.len > 0) if (st.points) |pts| {
         const pa = pts.gpa orelse st.gpa;
         pts.gpa = pa;
         for (pts.slots[0..pts.cap]) |*slot| {
-            if (slot.extra_rings.len == st.extra_rings.len) continue;
-            slot.deinitExtra(pa);
-            const extra = try pa.alloc([3]?A, st.extra_rings.len);
-            @memset(extra, .{ null, null, null });
-            slot.extra_rings = extra;
-            errdefer slot.deinitExtra(pa);
+            if (slot.extra_rings.len != st.extra_rings.len) {
+                slot.deinitExtra(pa);
+                const extra = try pa.alloc([3]?A, st.extra_rings.len);
+                @memset(extra, .{ null, null, null });
+                slot.extra_rings = extra;
+            }
             for (st.extra_rings, 0..) |*ls, ei| {
-                slot.extra_rings[ei][0] = (try mlx_pages.ringBuffer(&.{ ci(ls.win.cap), ci(ls.win.width) }, ls.win.dt, s)).array;
+                try retention.fillOwner(&slot.extra_rings[ei][0], pointBuffer, .{ ls.win.cap, ls.win.width, ls.win.dt, s });
             }
         }
     };

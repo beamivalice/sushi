@@ -146,8 +146,13 @@ pub fn forwardPrefillRows(
         if (st.n != ctx.cache.step or st.verify != null or st.ablation != null) return error.Dsv41CachePositionMismatch;
         st.owner = @intFromPtr(ctx.cache);
         st.tp_sync_needed = false;
-        const goal = @max(ctx.cache.end_tokens, st.n + sg.ids.len);
-        if (st.reach < goal or sg.request.logits_fixed[0] == null) try model.reserveNew(m, goal);
+        const need = st.n +| sg.ids.len;
+        const bound = if (ctx.cache.end_tokens != 0) ctx.cache.end_tokens else st.end_tokens;
+        const prompt_goal = if (ctx.prefill_rest > 0 and bound != 0) @max(need, store.initialReach(bound, need +| ctx.prefill_rest)) else 0;
+        const goal = @max(prompt_goal, st.forwardReach(ctx.cache.end_tokens, sg.ids.len));
+        if (st.reach < goal or sg.request.logits_fixed[0] == null or st.needsReserve(&m.cfg, m.dspark != null, m.hasVerifySlack(), need)) {
+            try model.reserveNew(m, @max(goal, st.reach));
+        }
         row.spans[row.n_spans] = .{ .len = sg.ids.len };
         row.n_spans += 1;
     }
