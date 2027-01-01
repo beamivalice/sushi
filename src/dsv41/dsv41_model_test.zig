@@ -2987,12 +2987,12 @@ test "dsv41 rows: a grow that fails at any MLX call leaves both parts, the rows 
     const settled = @import("../test_support.zig").mlxSettledActiveBytes;
 
     // Upward: 64 rows in a store of 64, regrown to 128 as a reserve or bind does (written now) and as an append does
-    // (left pending). Down: 10 rows in a store of 128, trimmed to `reserve`'s 64.
+    // (left pending). Down: 10 rows in a store of 2048, two pool pages of codes, trimmed to `reserve`'s 64 in one.
     const Case = struct { cap: usize, used: usize, to: usize, trim: bool, written: bool = true, min_calls: usize };
     const cases = [_]Case{
         .{ .cap = 64, .used = 64, .to = 128, .trim = false, .min_calls = 6 },
         .{ .cap = 64, .used = 64, .to = 128, .trim = false, .written = false, .min_calls = 4 },
-        .{ .cap = 128, .used = 10, .to = 64, .trim = true, .min_calls = 6 },
+        .{ .cap = 2048, .used = 10, .to = 64, .trim = true, .min_calls = 6 },
     };
     for (cases) |c| {
         const base = settled(s);
