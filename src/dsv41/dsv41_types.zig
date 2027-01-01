@@ -2709,7 +2709,8 @@ pub const Request = struct {
 
     pub fn deinit(self: *Request) void {
         self.dropRemote();
-        self.trimReserve();
+        if (self.model) |m| if (!m.serves_rows) self.dropState();
+        _ = self.trimReserve();
         if (self.seat) |i| if (self.model) |m| if (i < m.seats.len and m.seats[i].holder == self) self.parkSeat(m);
         self.park();
         if (self.state) |*st| st.deinit();
@@ -2724,14 +2725,20 @@ pub const Request = struct {
     }
 
     pub fn reset(self: *Request) void {
-        self.endLease();
-        self.trimReserve();
-        if (self.model) |m| if (m.serves_rows) self.parkSeat(m);
+        if (self.model) |m| if (!m.serves_rows) self.dropState();
+        _ = self.parkReusable();
         self.pending_turn = .{};
         self.thinking = true;
-        self.park();
         self.freeLogits();
         self.dropRemote();
+    }
+
+    pub fn parkReusable(self: *Request) bool {
+        self.endLease();
+        const trimmed_ok = self.trimReserve();
+        if (self.model) |m| if (m.serves_rows) self.parkSeat(m);
+        self.park();
+        return trimmed_ok;
     }
 
     fn parkSeat(self: *Request, m: *Model) void {
@@ -2750,6 +2757,7 @@ pub const Request = struct {
                 self.state = null;
             } else {
                 st.dropVerify();
+                st.compactForPark();
             }
         }
         seat.req.state = self.state;
@@ -2777,9 +2785,9 @@ pub const Request = struct {
         if (m.lessee == self) m.lessee = null;
     }
 
-    fn trimReserve(self: *Request) void {
-        const m = self.model orelse return;
-        const st = &(self.state orelse return);
+    fn trimReserve(self: *Request) bool {
+        const m = self.model orelse return true;
+        const st = &(self.state orelse return true);
         const had = mlx.errorPending();
         defer mlx.dropLatchedErrorUnless(had);
         drainModelQuietly(m, "[dsv41] a pipelined layer failed as its request ended: {s}\n");
@@ -2787,17 +2795,22 @@ pub const Request = struct {
         defer mlx.engine.capped(cap);
         const owned = mlx.engine.widePhase();
         defer owned.end();
-        st.reach = 0;
+        var ok = true;
         for (st.layers) |*ls| {
             if (ls.idx_k) |*rows| {
-                rows.goal = 0;
-                rows.trim(stateStream(m)) catch |e| log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
+                rows.trim(stateStream(m)) catch |e| {
+                    ok = false;
+                    log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
+                };
             }
             if (st.offload_rt == null) if (ls.comp) |*rows| {
-                rows.goal = 0;
-                rows.trim(stateStream(m)) catch |e| log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
+                rows.trim(stateStream(m)) catch |e| {
+                    ok = false;
+                    log.warn("[dsv41] a row store was not trimmed as its request ended: {s}\n", .{@errorName(e)});
+                };
             };
         }
+        return ok;
     }
 
     pub fn park(self: *Request) void {
@@ -2812,6 +2825,7 @@ pub const Request = struct {
         if (m.dec_state != null) @panic("dsv41: two decode states resident at one row");
         if (st.n == 0) return st.deinit();
         st.dropVerify();
+        st.compactForPark();
         m.dec_state = st;
     }
 };

@@ -5,6 +5,7 @@ const dsv41_weights = @import("dsv41_types.zig");
 const dsv41_forward = @import("dsv41_forward_call.zig");
 const dsv41_snapshot = @import("dsv41_forward_call.zig");
 const dsv41_warm = @import("dsv41_warm.zig");
+const retention = @import("dsv41_retention.zig");
 const dsv41_store = @import("dsv41_store.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_stream = @import("dsv41_forward_call.zig");
@@ -932,6 +933,7 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
         };
         return forwardDsv41Host(self, ctx, m, host, is_fresh);
     }
+    try prepareForward(m, st, ctx.cache.end_tokens, n, ctx.prefill_rest);
     ProjectionBudget.trimIfPending();
     const prev_want_lp = m.want_logprobs;
     const prev_greedy = m.greedy_head;
@@ -957,7 +959,7 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         if (!is_fresh and st.tp_sync_needed) {
-            try leadRestoreState(m, dsv41_state.requestOf(ctx), st, ctx.cache.end_tokens);
+            try leadRestoreState(m, dsv41_state.requestOf(ctx), st, if (ctx.cache.end_tokens != 0) ctx.cache.end_tokens else st.end_tokens);
             st.tp_sync_needed = false;
         }
         const ahead_u32 = try m.gpa.alloc(u32, ctx.ahead_ids.len);
@@ -1040,6 +1042,7 @@ pub fn forwardDsv41HostIds(self: *Trunk, ctx: *ForwardCtx, ids_i32: []const i32)
                 sub_ctx.vision_splice_offset = splice_base + consumed;
                 sub_ctx.ahead_ids = ids_i32[sub_end..@min(host.len, sub_end + p.region_rows)];
                 sub_ctx.ahead_min_rows = if (ctx.ahead_min_rows > 0) @min(host.len - sub_end, p.region_rows) else 0;
+                sub_ctx.prefill_rest = ctx.prefill_rest +| (host.len - sub_end);
                 sub_ctx.holds_point = false;
                 const part = try forwardDsv41Host(self, &sub_ctx, m, host[off..sub_end], off == 0 and is_fresh);
                 if (part.ctx != null) _ = mlx.mlx_array_free(part);
@@ -1054,6 +1057,28 @@ pub fn forwardDsv41HostIds(self: *Trunk, ctx: *ForwardCtx, ids_i32: []const i32)
     return forwardDsv41Host(self, ctx, m, host, is_fresh);
 }
 
+fn prepareForward(m: *dsv41_model.Model, st: *dsv41_store.State, end: usize, n: usize, prefill_rest: usize) !void {
+    if (end == 0 and st.end_tokens == 0) return dsv41_model.prepareUnboundForward(m, n);
+    if (end != 0) st.end_tokens = end;
+    const bound = st.end_tokens;
+    const need = st.n +| n;
+    const prompt_goal = if (prefill_rest > 0) @max(need, retention.initialReach(bound, need +| prefill_rest)) else 0;
+    const goal = @max(prompt_goal, st.forwardReach(bound, n));
+    if (goal > st.reach or st.needsReserve(&m.cfg, m.dspark != null, m.hasVerifySlack(), need)) {
+        try dsv41_model.reserveFor(m, @max(goal, st.reach));
+    }
+}
+
+fn prepareSegments(m: *dsv41_model.Model, segs: []const dsv41_forward.Seg) !void {
+    for (segs) |sg| {
+        const st = &(sg.request.state orelse continue);
+        if (!st.needsReserve(&m.cfg, m.dspark != null, m.hasVerifySlack(), st.n +| sg.ids.len)) continue;
+        const lent = dsv41_model.lend(m, sg.request);
+        defer lent.end();
+        try prepareForward(m, st, 0, sg.ids.len, 0);
+    }
+}
+
 /// Runs a host-id forward slice on Rank 0 (which already executed any needed local `resetState` above).
 /// `tp_reset` is the request-level `is_fresh` flag forwarded to TP followers so followers reset even when
 /// Rank 0's `bindRows` already consumed `bound_fresh` locally.
@@ -1061,12 +1086,7 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     ProjectionBudget.trimIfPending();
     const st = try dsv41_model.ensureState(m);
     const n = host.len;
-    if (ctx.cache.end_tokens > 0) {
-        const goal = @max(ctx.cache.end_tokens, st.n + n);
-        if (st.reach < goal) try dsv41_model.reserveNew(m, goal);
-    } else {
-        try dsv41_model.prepareUnboundForward(m, n);
-    }
+    try prepareForward(m, st, ctx.cache.end_tokens, n, ctx.prefill_rest);
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
     const ahead = try m.gpa.alloc(u32, ctx.ahead_ids.len);
     defer m.gpa.free(ahead);
@@ -1088,7 +1108,7 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         if (!tp_reset and st.tp_sync_needed) {
-            try leadRestoreState(m, dsv41_state.requestOf(ctx), st, ctx.cache.end_tokens);
+            try leadRestoreState(m, dsv41_state.requestOf(ctx), st, if (ctx.cache.end_tokens != 0) ctx.cache.end_tokens else st.end_tokens);
             st.tp_sync_needed = false;
         }
         try leadForward(m.gpa, dsv41_state.requestOf(ctx), tp_reset, ctx.cache.end_tokens, ctx.lazy_logits, ctx.ahead_min_rows, ctx.holds_point, ctx.want_logprobs, m.greedy_head, m.use_suppress, host, ahead, ctx.vision_embeddings, ctx.vision_splice_offset);
@@ -1190,10 +1210,11 @@ pub fn forwardRowsDeferred(self: *Trunk, segs: []const dsv41_forward.Seg) !mlx.m
 pub fn forwardRowsViews(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: bool, out_views: []mlx.mlx_array) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
     ProjectionBudget.trimIfPending();
+    if (!m.serves_rows) return error.Dsv41RowsStreamed;
+    try prepareSegments(m, segs);
     const budget = try ProjectionBudget.segments(m, segs);
     defer budget.end();
     const eff_lazy = lazy_head and !budget.wasUncapped();
-    if (!m.serves_rows) return error.Dsv41RowsStreamed;
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         for (segs) |sg| {
@@ -1218,10 +1239,11 @@ fn forwardRowsWith(self: *Trunk, segs: []const dsv41_forward.Seg, lazy_head: boo
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
     ProjectionBudget.trimIfPending();
     if (m.loop != null) for (segs) |sg| if (sg.request.ablation != null) return error.Dsv41AblationUnsupportedLoop;
+    if (!m.serves_rows) return error.Dsv41RowsStreamed;
+    try prepareSegments(m, segs);
     const budget: ProjectionBudget = if (self.config.static_ledger == null and self.expert_stream != null and m.plans == null) .{} else try ProjectionBudget.segments(m, segs);
     defer budget.end();
     const eff_lazy = lazy_head and !budget.wasUncapped();
-    if (!m.serves_rows) return error.Dsv41RowsStreamed;
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         for (segs) |sg| {
@@ -1368,8 +1390,13 @@ pub fn warmJoinedEngramEarly(
 pub fn dsv41BeginGroupVerify(self: *Trunk, ctx: *ForwardCtx, rows: usize) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     const req = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest;
-    const st = req.state orelse return error.Dsv41NoLiveState;
+    const st = &(req.state orelse return error.Dsv41NoLiveState);
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
+    if (st.needsReserve(&m.cfg, m.dspark != null, m.hasVerifySlack(), st.n +| rows)) {
+        const lent = dsv41_model.lendFor(m, req);
+        defer if (lent) |l| l.end();
+        try prepareForward(m, st, ctx.cache.end_tokens, rows, 0);
+    }
     const VerifyCtx = struct {
         m: *dsv41_model.Model,
         req: *dsv41_model.Request,
@@ -1528,7 +1555,7 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     m.s = self.s;
     const st = try dsv41_model.ensureState(m);
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
-    if (st.reach < st.n + ids.len) try dsv41_model.reserveNew(m, st.n + ids.len);
+    try prepareForward(m, st, ctx.cache.end_tokens, ids.len, 0);
     const prev_want_lp = m.want_logprobs;
     const prev_greedy = m.greedy_head;
     const prev_use_sup = m.use_suppress;
@@ -1633,7 +1660,7 @@ fn reqIdOf(req: ?*dsv41_model.Request) u64 {
 fn syncReqStateIfNeeded(m: *dsv41_model.Model, req: ?*dsv41_model.Request, goal: usize) !void {
     const st = if (req) |r| &(r.state orelse return) else &(m.dec_state orelse return);
     if (!st.tp_sync_needed or st.n == 0) return;
-    try leadRestoreState(m, req, st, @max(goal, st.reach));
+    try leadRestoreState(m, req, st, if (st.end_tokens != 0) st.end_tokens else @max(goal, st.reach));
     st.tp_sync_needed = false;
 }
 
@@ -2086,24 +2113,37 @@ const Dsv41Follower = struct {
     gpa: std.mem.Allocator,
     req_map: std.AutoHashMapUnmanaged(u64, *dsv41_model.Request) = .empty,
 
-    fn deinit(f: *Dsv41Follower) void {
-        var it = f.req_map.valueIterator();
-        while (it.next()) |rp| {
-            rp.*.deinit();
-            f.gpa.destroy(rp.*);
-        }
-        f.req_map.deinit(f.gpa);
+    fn drainIdle(f: *Dsv41Follower) void {
+        std.debug.assert(f.req_map.count() == 0);
+        const s = f.self.s;
+        if (!mlx.streamIsGpu(s)) return;
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        mlx.engine.close();
+        mlx.engine.trim();
     }
 
-    pub fn onWarm(_: *Dsv41Follower, _: bool) !void {}
-
-    pub fn onResetCache(f: *Dsv41Follower) !void {
+    fn clearRequests(f: *Dsv41Follower) void {
         var it = f.req_map.valueIterator();
         while (it.next()) |rp| {
             rp.*.deinit();
             f.gpa.destroy(rp.*);
         }
         f.req_map.clearRetainingCapacity();
+    }
+
+    fn deinit(f: *Dsv41Follower) void {
+        f.clearRequests();
+        if (dsv41_state.stateOf(f.self)) |st| st.reset();
+        f.drainIdle();
+        f.req_map.deinit(f.gpa);
+    }
+
+    pub fn onWarm(_: *Dsv41Follower, _: bool) !void {}
+
+    pub fn onResetCache(f: *Dsv41Follower) !void {
+        f.clearRequests();
+        defer f.drainIdle();
         if (f.m.kv_offload) |rt| rt.resetAllSlots();
         dsv41_state.stateOf(f.self).?.reset();
         try f.self.resetTrunk();
@@ -2208,6 +2248,7 @@ const Dsv41Follower = struct {
         var ctx = f.self.defaultCtx();
         ctx.cache = &fake_cache;
         dsv41_state.ctxOf(&ctx).request = req;
+        fake_cache.end_tokens = st.end_tokens;
         const vf = decodeVerifyFlags(hdr.flags);
         ctx.argmax_only = vf.greedy_head;
         ctx.allow_suppress = vf.use_suppress;
@@ -2238,6 +2279,11 @@ const Dsv41Follower = struct {
 
     pub fn onBeginGroup(f: *Dsv41Follower, hdr: tp.Header, rid: u64, _: []const u32) !void {
         const req = (try resolveFollowerReq(f.gpa, f.m, &f.req_map, rid)) orelse return error.Dsv41NoRequest;
+        if (req.state) |*st| if (st.needsReserve(&f.m.cfg, f.m.dspark != null, f.m.hasVerifySlack(), st.n +| hdr.rows)) {
+            const lent = dsv41_model.lendFor(f.m, req);
+            defer if (lent) |l| l.end();
+            try prepareForward(f.m, st, 0, hdr.rows, 0);
+        };
         try dsv41_forward.beginVerifyReq(f.m, req, hdr.rows);
     }
 
@@ -2326,10 +2372,10 @@ const Dsv41Follower = struct {
     }
 
     pub fn onDropReq(f: *Dsv41Follower, rid: u64) void {
-        if (f.req_map.fetchRemove(rid)) |kv| {
-            kv.value.deinit();
-            f.gpa.destroy(kv.value);
-        }
+        const removed = retention.removeFollower(&f.req_map, rid) orelse return;
+        removed.value.deinit();
+        f.gpa.destroy(removed.value);
+        if (removed.idle) f.drainIdle();
     }
 
     pub fn onReserveReq(_: *Dsv41Follower, _: tp.Header, _: []const u32) !void {}
@@ -2343,7 +2389,8 @@ const Dsv41Follower = struct {
         if (req) |r| r.ablation = rw.active;
         const scope = try dsv41_model.enterForward(f.m, req);
         defer scope.endForward();
-        try dsv41_snapshot.unpackRestoredState(f.m, hdr.pos, hdr.arg, rw.hist, buf);
+        try dsv41_snapshot.unpackRestoredState(f.m, hdr.pos, retention.initialReach(hdr.arg, hdr.pos), rw.hist, buf);
+        (try dsv41_model.ensureState(f.m)).end_tokens = hdr.arg;
     }
 };
 

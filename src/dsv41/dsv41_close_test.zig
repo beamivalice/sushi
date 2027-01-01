@@ -423,6 +423,13 @@ test "dsv41 ledger: static ledger admits, releases at end, clears parked state, 
     try testing.expect(static_bill.check(&ld.config, prompt.len, refused.fitting_max_tokens, null) == .proceed);
 }
 
+// Keep SSD-first checkpoint production while budgeting live owners for rollback and accounting tests.
+fn allowLiveState(sv: *contract.Served) void {
+    const hc = &sv.entry.prefix_cache.?;
+    hc.seats_ram_enabled = true;
+    hc.seat_ram_cap = 1 << 30;
+}
+
 test "dsv41 ledger: a joined request's end parks its state on its seat at the bytes the pool holds for it, the next turn takes the seat off the parked line, and admission's release gives every byte back (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
@@ -441,6 +448,7 @@ test "dsv41 ledger: a joined request's end parks its state on its seat at the by
 
     var sv: contract.Served = undefined;
     try sv.init(&ld, dir);
+    allowLiveState(&sv);
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
     const scheduler = contract.Served.scheduler;
@@ -516,6 +524,7 @@ test "dsv41 ledger: cold miss on a taken larger LRU seat resets the evicted stat
 
     var sv: contract.Served = undefined;
     try sv.init(&ld, dir);
+    allowLiveState(&sv);
     defer sv.deinit();
 
     const prompt_a = try a.alloc(u32, 600);
@@ -553,7 +562,7 @@ test "dsv41 ledger: cold miss on a taken larger LRU seat resets the evicted stat
     try testing.expect(l.committed() <= l.budget());
 }
 
-test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park zero bytes, clear turn and orphan live, and never evict a healthy parked seat (DSV41_STQ_TINY)" {
+test "dsv41 seats: empty st.n==0 and unpublished or short SSD-first requests park zero bytes, clear turn and orphan live, and never evict a healthy parked seat (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
@@ -578,6 +587,7 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
 
     var sv: contract.Served = undefined;
     try sv.init(&ld, dir);
+    allowLiveState(&sv);
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
     const scheduler = contract.Served.scheduler;
@@ -672,6 +682,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
 
     var sv: contract.Served = undefined;
     try sv.init(&ld, dir);
+    allowLiveState(&sv);
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
     const scheduler = contract.Served.scheduler;
@@ -842,10 +853,12 @@ test "dsv41 ledger: a one-row Cooler load bills its parked state at heldBytes (p
 
     var sv: contract.Served = undefined;
     try sv.init(&ld, dir);
+    allowLiveState(&sv);
     defer sv.deinit();
 
-    const prompt = ids[0..@min(ids.len, 24)];
-    _ = try sv.requestToCleanup(prompt, 8, false);
+    var prompt: [600]u32 = undefined;
+    for (&prompt, 0..) |*token, i| token.* = ids[i % ids.len];
+    _ = try sv.requestToCleanup(&prompt, 8, false);
     mlx.engine.close();
 
     const pool_delta = gpu_mem.engineHeld().pool -| model_static_pool;
@@ -878,6 +891,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
 
     var sv: contract.Served = undefined;
     try sv.init(&ld, dir);
+    allowLiveState(&sv);
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
     const store = @import("dsv41_store.zig");
@@ -1038,6 +1052,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
 
     var sv: contract.Served = undefined;
     try sv.init(&ld, dir);
+    allowLiveState(&sv);
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
     const prefix_arch = @import("../arch/prefix.zig");
@@ -1126,6 +1141,7 @@ test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even whe
 
     var sv: contract.Served = undefined;
     try sv.init(&ld, dir);
+    allowLiveState(&sv);
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
     const prefix_arch = @import("../arch/prefix.zig");
@@ -1407,7 +1423,7 @@ test "streamed DeepSeek coolerRowsLine reports single-request streamed line" {
     try testing.expect(std.mem.indexOf(u8, arch_sched.coolerRowsLine(&line_buf, &cfg).?, "single-request streamed load") == null);
 }
 
-test "dsv41 cleanupSlot parks exclusive request state before billing static ledger .parked" {
+test "dsv41 cleanupSlot drops exclusive state with caching disabled before billing .parked" {
     const ledger = @import("../billing/ledger.zig");
     const store = @import("dsv41_store.zig");
     const model_mod = @import("../model.zig");
@@ -1469,9 +1485,9 @@ test "dsv41 cleanupSlot parks exclusive request state before billing static ledg
 
     scheduler.cleanupSlot(&sch, &slot);
     try testing.expect(slot.request.?.as(.dsv41, dsv41_model.Request).?.state == null);
-    try testing.expect(m.dec_state != null);
+    try testing.expect(m.dec_state == null);
     try testing.expectEqual(@as(u64, 0), l.of(.state));
-    try testing.expectEqual(want_bytes, l.of(.parked));
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
 }
 
 test "dsv41 single-row active donor: cedeFromDonor never wipes live state or double-counts .parked while ceding idle headroom" {
