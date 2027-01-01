@@ -2428,8 +2428,8 @@ pub const StreamEngine = struct {
     }
 
     // Only bias selection keys at decode widths (`t <= decode_bias_max_rows`); wide prefill chunks stay exact.
-    // Nano (`bias_on_score == true`) uploads packed `[2*E]` (`[eff_bias, mult]`) via `fillPackedBias`;
-    // Flash (`bias_on_score == false`) uploads shifted `[E]` via `fillLogitShiftBias` (zero GPU `add` dispatch).
+    // Nano (`bias_on_score == true`) uploads packed `[T, 2*E]` (`[eff_bias, mult]`) via `fillPackedRows`;
+    // Flash (`bias_on_score == false`) uploads shifted `[T, E]` via `fillLogitShiftBias` (zero GPU `add` dispatch).
     // The router still computes output weights strictly from the unbiased original logits.
     fn routeTokens(self: *StreamEngine, lc: *LayerCache, logits: Arr, bias: Arr, eff_bias: f32, opts: moe_mod.RouteOpts) ![2]Arr {
         if (!(eff_bias > 0)) return moe_mod.router(logits, bias, opts);
@@ -2445,38 +2445,29 @@ pub const StreamEngine = struct {
         if (n > 512 or !std.mem.eql(c_int, api.getShape(bias), &.{self.num_experts}) or api.dtype(bias) != .float32) {
             return error.TensorShape;
         }
+        const t: usize = @intCast(api.getShape(logits)[0]);
+        const width = if (opts.bias_on_score) 2 * n else n;
+        const total = t * width;
+        var stack_buf: [2048]f32 = undefined;
+        const buf = if (total <= stack_buf.len) stack_buf[0..total] else try self.allocator.alloc(f32, total);
+        defer if (total > stack_buf.len) self.allocator.free(buf);
         if (api.core_mod.dryOn()) {
-            const dry_len: c_int = @intCast(if (opts.bias_on_score) 2 * n else n);
-            var zeros: [1024]f32 = @splat(0);
-            const dry_arr = try api.newData(&zeros, &.{dry_len}, .float32);
-            defer api.free(dry_arr);
-            return moe_mod.router(logits, dry_arr, opts);
-        }
-        const base_bias = try self.ensureRouterBiasHost(lc, bias);
-        if (opts.bias_on_score) {
-            var packed_buf: [1024]f32 = undefined;
-            expert_bias_math.fillPackedBias(
-                lc.cache.expert_to_slot[0..n],
-                base_bias,
-                lc.router_bias_b0,
-                eff_bias,
-                packed_buf[0 .. 2 * n],
-            );
-            const packed_arr = try api.newData(&packed_buf, &.{@as(c_int, @intCast(2 * n))}, .float32);
-            defer api.free(packed_arr);
-            return moe_mod.router(logits, packed_arr, opts);
+            @memset(buf, 0);
         } else {
-            var shifted_buf: [512]f32 = undefined;
-            expert_bias_math.fillLogitShiftBias(
-                lc.cache.expert_to_slot[0..n],
-                base_bias,
-                eff_bias,
-                shifted_buf[0..n],
-            );
-            const shifted_arr = try api.newData(&shifted_buf, &.{@as(c_int, @intCast(n))}, .float32);
-            defer api.free(shifted_arr);
-            return moe_mod.router(logits, shifted_arr, opts);
+            const base_bias = try self.ensureRouterBiasHost(lc, bias);
+            const map = lc.cache.expert_to_slot[0..n];
+            var deltas_buf: [decode_bias_max_rows]f32 = undefined;
+            const deltas = deltas_buf[0..t];
+            self.bias_ctrl.rowDeltas(eff_bias, deltas);
+            if (opts.bias_on_score) {
+                expert_bias_math.fillPackedRows(map, base_bias, lc.router_bias_b0, deltas, buf);
+            } else for (deltas, 0..) |delta, r| {
+                expert_bias_math.fillLogitShiftBias(map, base_bias, delta, buf[r * n ..][0..n]);
+            }
         }
+        const row_bias = try api.newData(buf.ptr, &.{ @intCast(t), @intCast(width) }, .float32);
+        defer api.free(row_bias);
+        return moe_mod.router(logits, row_bias, opts);
     }
 
     fn singleWavePartial(_: *const StreamEngine, lc: *const LayerCache, latent: Arr, remapped: Arr, weights: Arr, clamp_scale: f32, dense_use_nax: bool) !Arr {
@@ -4518,6 +4509,54 @@ test "mistral5_stream: PAIR1 beginRouteHost/finishRouteHost/routedLatentFromHost
             defer api.free(ref);
             try std.testing.expect(try maxAbsDiffBf16(ref, got) < 1e-4);
         }
+    }
+}
+
+test "mistral5_stream: each armed row is routed at its own delta, on scores (Nano) and on logits (Flash)" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const t = std.testing;
+    const n = 64;
+    const k = 16;
+    const delta = 0.3;
+    var lc: LayerCache = .{ .cache = try GroupCache.init(t.allocator, k, n), .slots = k, .slab = undefined, .bank = .{ .dense = .{} }, .max_h = 64, .spec_offset = 0 };
+    defer lc.cache.deinit();
+    defer if (lc.router_bias_host) |b| t.allocator.free(b);
+    for (0..k) |e| lc.cache.expert_to_slot[e] = @intCast(e);
+    var eng: StreamEngine = .{
+        .allocator = t.allocator,
+        .layout = .dense,
+        .num_experts = n,
+        .latent_dim = 64,
+        .max_hidden_dim = 64,
+        .slots_per_layer = k,
+        .cache_bytes = 0,
+        .bias_ctrl = expert_bias_ctrl.BiasController.init(t.allocator, .{ .layers = 1, .experts = n, .score_kind = .positive_score_with_bias, .load_env_profile = false, .use_disk_cache = false }),
+        .fds = &.{},
+        .io_pool = undefined,
+        .layers = &.{},
+    };
+    defer eng.bias_ctrl.deinit();
+    eng.bias_ctrl.armRows(2, &.{ 1.0, 0.0 });
+    const bias = try api.newData(&@as([n]f32, @splat(0.0)), &.{n}, .float32);
+    defer api.free(bias);
+    // The cached experts trail the best ones by more than the layer's delta and by less than the sure row's.
+    for ([_]bool{ true, false }, [_]f32{ 2.05, 0.795 }) |on_score, best| {
+        var logits: [2 * n]f32 = @splat(-10.0);
+        for (0..2) |r| {
+            @memset(logits[r * n ..][0..k], 0.405);
+            @memset(logits[r * n + k ..][0..k], best);
+        }
+        const x = try api.newData(&logits, &.{ 2, n }, .float32);
+        defer api.free(x);
+        const routes = try eng.routeTokens(&lc, x, bias, delta, .{ .bias_on_score = on_score, .top_k = k });
+        defer for (routes) |a| api.free(a);
+        const ids = try api.data(u32, routes[0]);
+        for (ids[0..k], ids[k..][0..k]) |sure, open| try t.expect(sure < k and open >= k);
     }
 }
 

@@ -41,15 +41,21 @@ fn getKernel() !api.Kernel {
 /// True when `bias` carries `[E]` plain router biases or `[2*E]` packed `[eff_bias, mult]`.
 pub const biasWidthValid = types.biasWidthValid;
 
+/// `biasWidthValid` of a router `bias` of `shape`, one row for every routed row or one for each of `rows`.
+fn biasShapeValid(shape: []const c_int, rows: c_int, experts: c_int) bool {
+    if (shape.len != 1 and (shape.len != 2 or (shape[0] != 1 and shape[0] != rows))) return false;
+    return biasWidthValid(@intCast(shape[shape.len - 1]), @intCast(experts));
+}
+
 /// Whether `pick` takes a router's `logits` [T, E] f32: a GPU stream, 1 ≤ T ≤ `max_rows`, `k` ≤ E ≤ `max_experts`,
-/// and 1D `bias` of length `E` (plain) or `2*E` (packed `[eff_bias, mult]`).
+/// and `bias` of width `E` (plain) or `2*E` (packed `[eff_bias, mult]`), one row for all or one a row.
 pub fn applies(s: api.Stream, logits: Arr, bias: Arr, k: c_int) bool {
     const sh = api.getShape(logits);
     const bsh = api.getShape(bias);
     const bd = api.dtype(bias);
     return api.streamIsGpu(s) and sh.len == 2 and sh[0] >= 1 and api.dtype(logits) == .float32 and
         k >= 1 and k <= max_k and k <= sh[1] and sh[1] <= max_experts and
-        bsh.len == 1 and bsh[0] > 0 and biasWidthValid(@intCast(bsh[0]), @intCast(sh[1])) and
+        biasShapeValid(bsh, sh[0], sh[1]) and
         (bd == .float32 or bd == .bfloat16);
 }
 
@@ -102,11 +108,10 @@ pub fn pick(s: api.Stream, logits: Arr, bias: Arr, k: c_int, scale: f32, map: ?A
 /// `pick` with the selection path chosen by the caller (a test's full-sort reference); the bytes are the same either way.
 fn pickWith(_: api.Stream, logits: Arr, bias: Arr, k: c_int, scale: f32, map: ?Arr, fast: bool) !Picked {
     const sh = api.getShape(logits);
-    const bsh = api.getShape(bias);
     const t = sh[0];
     const e = sh[1];
     if (t < 1 or e < 1 or e > max_experts or k < 1 or k > max_k or k > e) return error.Hy4RouteBounds;
-    if (bsh.len != 1 or bsh[0] <= 0 or !biasWidthValid(@intCast(bsh[0]), @intCast(e))) return error.Hy4RouteBounds;
+    if (!biasShapeValid(api.getShape(bias), t, e)) return error.Hy4RouteBounds;
     if (fast and (e <= 256 or e > 512 or k > 16)) return error.Hy4RouteBounds;
     const kern = try getKernel();
     const cfg = try cfgs.get(.{ .t = t, .e = e, .k = k, .map = map != null, .scale = kcfg.bits(scale), .fast = fast }, build);
@@ -519,16 +524,45 @@ test "hy4 route: wide prefill rows past max_rows run in one launch and match the
     try testing.expectEqualSlices(u8, wsl, try hostBytes(&o, got.slots.?));
 }
 
-test "hy4 route: biasWidthValid accepts [E] and [2*E] packed bias and MSL checks bias_shape[0] == 2 * E with metal::fma" {
-    try testing.expect(biasWidthValid(512, 512));
-    try testing.expect(biasWidthValid(1024, 512));
-    try testing.expect(biasWidthValid(8, 8));
-    try testing.expect(biasWidthValid(16, 8));
-    try testing.expect(!biasWidthValid(0, 0));
-    try testing.expect(!biasWidthValid(0, 512));
-    try testing.expect(!biasWidthValid(511, 512));
-    try testing.expect(!biasWidthValid(513, 512));
-    try testing.expect(!biasWidthValid(1536, 512));
-    try testing.expect(std.mem.indexOf(u8, source, "bias_shape[0] == 2 * E") != null);
-    try testing.expect(std.mem.indexOf(u8, source, "metal::fma(") != null);
+test "hy4 route: a pass with a bias row for each row picks as each row does alone, plain and packed" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const e = 512;
+    const rows = 3;
+    var r = std.Random.DefaultPrng.init(0x20b1a5);
+    var lg: [rows * e]f32 = undefined;
+    for (&lg) |*l| l.* = @floatCast(r.random().floatNorm(f64) * 2);
+    var bs: [rows * 2 * e]f32 = undefined;
+    for (&bs) |*b| b.* = r.random().float(f32);
+    for ([_]c_int{ e, 2 * e }) |width| for ([_]bool{ false, true }) |fast| {
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const logits = try o.own(try api.newData(&lg, &.{ rows, e }, .float32));
+        const bias = try o.own(try api.newData(&bs, &.{ rows, width }, .float32));
+        try testing.expect(applies(es, logits, bias, 16));
+        const all = try pickWith(es, logits, bias, 16, 3.998, null, fast);
+        _ = try o.own(all.picks);
+        _ = try o.own(all.weights);
+        for (0..rows) |t| {
+            const one_logits = try o.own(try api.newData(lg[t * e ..].ptr, &.{ 1, e }, .float32));
+            const one_bias = try o.own(try api.newData(bs[t * @as(usize, @intCast(width)) ..].ptr, &.{width}, .float32));
+            const one = try pickWith(es, one_logits, one_bias, 16, 3.998, null, fast);
+            _ = try o.own(one.picks);
+            _ = try o.own(one.weights);
+            try testing.expectEqualSlices(u32, try api.data(u32, one.picks), (try api.data(u32, all.picks))[t * 16 ..][0..16]);
+            try testing.expectEqualSlices(f32, try api.data(f32, one.weights), (try api.data(f32, all.weights))[t * 16 ..][0..16]);
+        }
+    };
+}
+
+test "hy4 route: biasShapeValid accepts [E] and [2*E] packed bias, one row for all or one a row" {
+    try testing.expect(biasShapeValid(&.{ 3, 1024 }, 3, 512));
+    try testing.expect(biasShapeValid(&.{ 1, 512 }, 3, 512));
+    try testing.expect(!biasShapeValid(&.{ 2, 1024 }, 3, 512));
+    try testing.expect(!biasShapeValid(&.{ 3, 1536 }, 3, 512));
 }

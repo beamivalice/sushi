@@ -47,6 +47,17 @@ pub fn tauFromDelta(delta: f32) f32 {
     return 1.0 - multFromDelta(delta);
 }
 
+/// What a verify row adds to its layer's delta, from `p`, the drafter's chance of the token it predicts (null without a
+/// draft), and `reach`, the row's chance to be kept: a row where a swapped pick matters w times as much takes log(w) / 4
+/// less.
+pub fn rowShift(p: ?f32, reach: f32) f32 {
+    // An 85% draft that is sure to be kept takes the layer's delta as it is.
+    const even = 0.3;
+    // A sure token's picks matter too: the tokens after it build on them.
+    const open = if (p) |x| 1.15 - std.math.clamp(x, 0.0, 1.0) else even;
+    return 0.25 * @log(even / (open * @max(reach, 0.05)));
+}
+
 /// Computes the robust 5th-percentile (`q05`) anchor `b0` over finite entries of `bias`,
 /// using caller-provided `scratch` (`scratch.len >= bias.len`).
 /// Returns `0.0` when there are no finite values or all finite values are zero;
@@ -94,6 +105,25 @@ pub fn fillPackedBias(
             out_packed[e] = b - tau * db;
             out_packed[n + e] = m;
         }
+    }
+}
+
+/// `fillPackedBias` for a pass of `deltas.len` rows, row `r` at `deltas[r]`: `out_packed` is `[rows, 2 * E]`.
+pub fn fillPackedRows(
+    cached_map: []const i32,
+    base_bias: []const f32,
+    b0: f32,
+    deltas: []const f32,
+    out_packed: []f32,
+) void {
+    const w = 2 * base_bias.len;
+    std.debug.assert(out_packed.len >= deltas.len * w);
+    for (deltas, 0..) |delta, r| {
+        const row = out_packed[r * w ..][0..w];
+        if (r > 0 and delta == deltas[r - 1])
+            @memcpy(row, out_packed[(r - 1) * w ..][0..w])
+        else
+            fillPackedBias(cached_map, base_bias, b0, delta, row);
     }
 }
 
@@ -319,6 +349,30 @@ test "expert_bias.math: fillPackedBias preserves -INFINITY, strict monotonicity 
     }
 }
 
+test "expert_bias.math: rowShift rises with confidence and falls with reach, and fillPackedRows gives each row its own delta" {
+    const t = std.testing;
+    try t.expectEqual(@as(f32, 0.0), rowShift(null, 1.0));
+    var prev = -std.math.inf(f32);
+    for ([_]f32{ 0.0, 0.3, 0.5, 0.65, 0.8, 0.95, 1.0 }) |p| {
+        const shift = rowShift(p, 1.0);
+        try t.expect(shift > prev and rowShift(p, 0.5) > shift);
+        prev = shift;
+    }
+    try t.expect(rowShift(0.3, 1.0) < 0.0 and rowShift(0.95, 1.0) > 0.0);
+    try t.expect(std.math.isFinite(rowShift(1.0, 0.0)));
+
+    const map = [_]i32{ 0, -1, -1 };
+    const base = [_]f32{ 0.05, 0.12, -std.math.inf(f32) };
+    const deltas = [_]f32{ 0.7, 0.3, 0.3 };
+    var rows: [18]f32 = undefined;
+    fillPackedRows(&map, &base, 0.05, &deltas, &rows);
+    for (deltas, 0..) |d, r| {
+        var one: [6]f32 = undefined;
+        fillPackedBias(&map, &base, 0.05, d, &one);
+        try t.expectEqualSlices(f32, &one, rows[r * 6 ..][0..6]);
+    }
+}
+
 test "expert_bias.math: criticalDeltaGap exact inverse and stableSoftplusSqrt edge values" {
     const t = std.testing;
     // Exact inverse verification for `.positive_score_with_bias`:
@@ -378,4 +432,12 @@ test "expert_bias.math: criticalDeltaGap exact inverse and stableSoftplusSqrt ed
     try t.expectEqual(@as(f32, 0.0), stableSoftplusSqrt(-std.math.inf(f32)));
     try t.expect(std.math.isPositiveInf(stableSoftplusSqrt(std.math.inf(f32))));
     try t.expect(std.math.isNan(stableSoftplusSqrt(std.math.nan(f32))));
+}
+
+test "expert_bias.math: rowShift clamps probability to [0, 1]" {
+    const t = std.testing;
+    try t.expectEqual(rowShift(1.0, 1.0), rowShift(1.2, 1.0));
+    try t.expectEqual(rowShift(1.0, 0.5), rowShift(5.0, 0.5));
+    try t.expectEqual(rowShift(0.0, 1.0), rowShift(-0.5, 1.0));
+    try t.expect(std.math.isFinite(rowShift(1.5, 0.0)));
 }

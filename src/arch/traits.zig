@@ -8,6 +8,7 @@ const std = @import("std");
 const ablation = @import("../ablation.zig");
 const cache_transfer = @import("../cache_transfer.zig");
 const err_name = @import("../err_name.zig");
+const expert_bias_ctrl = @import("../expert_bias/controller.zig");
 const generate_types = @import("../generate_types.zig");
 const io_util = @import("../io_util.zig");
 const kv_disk_types = @import("../kv_disk_types.zig");
@@ -219,6 +220,8 @@ pub const RuntimeTraits = struct {
     /// After `label`: `auto` (per-layer calibration), `adaptive` (live target-mean controller), the caller-resolved
     /// prefix-cache layout key, and whether a disk prefix cache forbids layout changes.
     apply_cache_bias: ?*const fn (*TrunkOpaque, f32, ?[]const u8, bool, bool, f32, bool) bool = null,
+    /// The cache bias of such an engine; null where it is off.
+    cache_bias_ctrl: ?*const fn (*TrunkOpaque) ?*expert_bias_ctrl.BiasController = null,
 
     // Optional adaptive-serving hooks.
     adaptive_enabled: ?*const fn (*TrunkOpaque) bool = null,

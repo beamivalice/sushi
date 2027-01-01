@@ -1776,6 +1776,17 @@ test "PrefillJob.init + Generator.mtpResetLocalWindowIfNeeded bound Qwen4 local 
         chain.n_qp = @intCast(i + 1);
     }
     try mtp_round.mtpChainDispatch(&chain, 0, chain.m);
+
+    // 6. Under a cache bias a solo one-chunk plan keeps the confidence of all its drafts, for the verify's rows.
+    var engine = @import("../test_support.zig").testBiasedEngine(0.4);
+    defer xfm.expert_stream = null;
+    for ([_]bool{ false, true, true }, [_]bool{ false, false, true }, [_]usize{ 0, 3, 0 }) |biased, grouped, kept| {
+        xfm.expert_stream = if (biased) &engine else null;
+        gen.mtp_batch_head = grouped;
+        var one = try mtp_round.mtpChainInit(&gen, a, .{ .m_lo = 3, .m_hi = 3, .tau_ln = 0 }, 42);
+        defer one.deinit(a);
+        try testing.expectEqual(kept, if (one.conf_arrs) |c| c.len else 0);
+    }
 }
 
 test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intact and subtracts mtp_position_base (QWEN4_STQ_TINY)" {

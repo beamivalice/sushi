@@ -714,14 +714,11 @@ pub const StqStream = struct {
         return self.engine.cachePenaltyHost(@intCast(layer), out);
     }
 
-    fn cacheMapHostOpaque(ctx: *anyopaque, layer: usize, delta_out: *f32) anyerror!?[]const i32 {
+    fn cacheMapHostOpaque(ctx: *anyopaque, layer: usize, deltas: []f32) anyerror!?[]const i32 {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        const map = try self.engine.cacheMapHost(@intCast(layer)) orelse {
-            delta_out.* = 0.0;
-            return null;
-        };
-        delta_out.* = self.engine.layerDelta(layer);
-        return if (delta_out.* > 0.0) map else null;
+        const map = try self.engine.cacheMapHost(@intCast(layer)) orelse return null;
+        self.engine.bias_ctrl.rowDeltas(self.engine.layerDelta(layer), deltas);
+        return map;
     }
 
     fn hasPenaltyOpaque(ctx: *anyopaque, layer: usize) bool {
@@ -756,13 +753,13 @@ pub const StqStream = struct {
         return layer < self.engine.layers.len and self.engine.prefetchPenalty(@intCast(layer), out);
     }
 
-    fn prefetchCacheMapOpaque(ctx: *anyopaque, layer: usize, delta_out: *f32) ?[]const i32 {
+    fn prefetchCacheMapOpaque(ctx: *anyopaque, layer: usize, deltas: []f32) ?[]const i32 {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        if (layer >= self.engine.layers.len) {
-            delta_out.* = 0.0;
-            return null;
-        }
-        return self.engine.prefetchCacheMap(@intCast(layer), delta_out);
+        if (layer >= self.engine.layers.len) return null;
+        var delta: f32 = 0.0;
+        const map = self.engine.prefetchCacheMap(@intCast(layer), &delta) orelse return null;
+        self.engine.bias_ctrl.rowDeltas(delta, deltas);
+        return if (delta > 0.0) map else null;
     }
 
     pub fn canQueue(ctx: *anyopaque, layer: usize) bool {

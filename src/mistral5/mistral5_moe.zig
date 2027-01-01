@@ -56,13 +56,15 @@ pub const Weights = struct {
 };
 pub const Result = struct { routed: A, shared: A };
 
-pub fn routerBiasShapeFits(shape: []const c_int, n_exp: c_int, bias_on_score: bool) bool {
-    if (shape.len != 1 or n_exp <= 0) return false;
-    return shape[0] == n_exp or (bias_on_score and shape[0] == 2 * n_exp);
+/// `rows`: a pass whose rows may each bring a bias row of their own (0: one for all).
+pub fn routerBiasShapeFits(shape: []const c_int, n_exp: c_int, bias_on_score: bool, rows: c_int) bool {
+    if (n_exp <= 0 or shape.len < 1 or shape.len > 2 or (shape.len == 2 and (rows <= 0 or shape[0] != rows))) return false;
+    const width = shape[shape.len - 1];
+    return width == n_exp or (bias_on_score and width == 2 * n_exp);
 }
 
-fn checkRouterBias(bias: A, n_exp: c_int, bias_on_score: bool) !void {
-    if (api.dtype(bias) != .float32 or !routerBiasShapeFits(api.getShape(bias), n_exp, bias_on_score)) {
+fn checkRouterBias(bias: A, n_exp: c_int, bias_on_score: bool, rows: c_int) !void {
+    if (api.dtype(bias) != .float32 or !routerBiasShapeFits(api.getShape(bias), n_exp, bias_on_score, rows)) {
         return error.TensorShape;
     }
 }
@@ -76,7 +78,7 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     if ((opts.expert_hi == 0 and opts.expert_lo != 0) or
         (opts.expert_hi > 0 and (opts.expert_lo >= opts.expert_hi or opts.expert_hi > @as(u32, @intCast(n_exp)))))
         return error.TensorShape;
-    try checkRouterBias(bias, n_exp, opts.bias_on_score);
+    try checkRouterBias(bias, n_exp, opts.bias_on_score, dims[0]);
     const topk: c_int = @intCast(opts.top_k);
     var cfg: api.KernelConfig = .{ .grid = .{ 32, dims[0], 1 }, .group = .{ 32, 1, 1 } };
     try cfg.addOutput(&.{ dims[0], topk }, .uint32);
@@ -302,7 +304,7 @@ pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
     if ((opts.expert_hi == 0 and opts.expert_lo != 0) or
         (opts.expert_hi > 0 and (opts.expert_lo >= opts.expert_hi or opts.expert_hi > @as(u32, @intCast(n_exp)))))
         return error.TensorShape;
-    try checkRouterBias(bias, n_exp, opts.bias_on_score);
+    try checkRouterBias(bias, n_exp, opts.bias_on_score, 0);
     const t = try mlp.rows(shortcut, dims[1]);
     if (!gateRouterFits(t, n_exp)) {
         const logits = try gateLogits(shortcut, gate);
@@ -598,6 +600,41 @@ test "mistral5 router emits finite zero weights when all 512 logits underflow si
     for ([_][2]A{ direct, fused }) |got| {
         try std.testing.expectEqualSlices(u32, &want.ids, try api.data(u32, got[0]));
         try std.testing.expectEqualSlices(f32, &want.weights, try api.data(f32, got[1]));
+    }
+}
+
+test "mistral5 router takes a bias row for each token as it takes that token alone, on scores and on logits" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const e = 512;
+    var r = std.Random.DefaultPrng.init(0x20b1a5);
+    var logits: [3 * e]f32 = undefined;
+    for (&logits) |*l| l.* = @floatCast(r.random().floatNorm(f64) * 2);
+    var bias: [3 * 2 * e]f32 = undefined;
+    for (&bias) |*b| b.* = r.random().float(f32);
+    for ([_]bool{ true, false }, [_]usize{ 2 * e, e }) |on_score, width| {
+        const opts: RouteOpts = .{ .bias_on_score = on_score };
+        const x = try api.newData(&logits, &.{ 3, e }, .float32);
+        defer api.free(x);
+        const b = try api.newData(&bias, &.{ 3, @intCast(width) }, .float32);
+        defer api.free(b);
+        const all = try router(x, b, opts);
+        defer for (all) |a| api.free(a);
+        for (0..3) |t| {
+            const x1 = try api.newData(logits[t * e ..].ptr, &.{ 1, e }, .float32);
+            defer api.free(x1);
+            const b1 = try api.newData(bias[t * width ..].ptr, &.{@intCast(width)}, .float32);
+            defer api.free(b1);
+            const one = try router(x1, b1, opts);
+            defer for (one) |a| api.free(a);
+            const k = opts.top_k;
+            try std.testing.expectEqualSlices(u32, try api.data(u32, one[0]), (try api.data(u32, all[0]))[t * k ..][0..k]);
+            try std.testing.expectEqualSlices(f32, try api.data(f32, one[1]), (try api.data(f32, all[1]))[t * k ..][0..k]);
+        }
     }
 }
 

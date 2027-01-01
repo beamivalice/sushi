@@ -472,6 +472,8 @@ pub const SoloPolicy = struct {
     gate: cost_model.EpisodeGate = cost_model.EpisodeGate.init(gate_cfg),
     calib: Calibration = identityCalibration(),
     calib_tail: Calibration = tailCalibration(),
+    /// How the drafts of the request's solo copy rounds held; the stage drafts' calibration never sees them.
+    copy_accept: CopyAcceptTracker = .{},
     cost: cost_model.SoloCost = .{},
     group_prior_hits: f32 = group_prior_init,
     group_prior_trials: f32 = 1.0,

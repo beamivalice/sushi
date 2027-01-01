@@ -26,6 +26,7 @@ pub const tests = .{
     @import("hy4_index.zig"),
     @import("hy4_latent.zig"),
     @import("hy4_metallib_test.zig"),
+    @import("hy4_moe.zig"),
     @import("hy4_norm.zig"),
     @import("hy4_rope.zig"),
     @import("hy4_route.zig"),

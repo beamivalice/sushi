@@ -321,9 +321,11 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
             const cand_max: usize = Prefetcher.cand_max;
             const n: usize = @min(if (cached_map != null) @min(@as(usize, prefetch_n), top_k) else @as(usize, prefetch_n), cand_max, e_num);
             if (n == 0) return;
+            var deltas: [max_rows]f32 = undefined;
+            self.bias_ctrl.rowDeltas(delta, deltas[0..rows]);
             var cand: [max_rows * cand_max]u16 = undefined;
             var score: [max_rows * cand_max]f32 = undefined;
-            for (0..rows) |r| rankPicksBiased(mode, logits[r * e_num ..][0..e_num], bias, cached_map, delta, b0, cand[r * n ..][0..n], score[r * n ..][0..n]);
+            for (deltas[0..rows], 0..) |d, r| rankPicksBiased(mode, logits[r * e_num ..][0..e_num], bias, cached_map, d, b0, cand[r * n ..][0..n], score[r * n ..][0..n]);
             prefetch(self, @intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
         }
 

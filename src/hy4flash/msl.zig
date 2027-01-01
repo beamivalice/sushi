@@ -5755,14 +5755,16 @@ pub const route = struct {
         \\#endif
         \\threadgroup float total[1];
         \\ulong key = ~0ul;
-        \\const bool has_mult = (bias_shape[0] == 2 * E);
+        \\const int bs = (bias_ndim == 1 ? bias_shape[0] : bias_shape[1]);
+        \\const bool has_mult = (bs == 2 * E);
+        \\const size_t off = (bias_ndim == 1 || bias_shape[0] == 1) ? 0 : size_t(row) * bs;
         \\if (i < uint(E)) {
         \\  float x = logits[size_t(row) * E + i];
         \\  auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
         \\  float s = (x < 0) ? y : 1 - y;
         \\  sc[i] = s;
-        \\  float b = static_cast<float>(bias[i]);
-        \\  float biased = has_mult ? metal::fma(s, static_cast<float>(bias[E + i]), b) : (s + b);
+        \\  float b = static_cast<float>(bias[off + i]);
+        \\  float biased = has_mult ? metal::fma(s, static_cast<float>(bias[off + E + i]), b) : (s + b);
         \\  float a = -biased;
         \\  uint hi = sushi_float_key_nan_high(a);
         \\  key = (ulong(hi) << 32) | ulong(i);

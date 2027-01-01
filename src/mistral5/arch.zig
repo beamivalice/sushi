@@ -461,6 +461,10 @@ pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, ada
     return fwd_call.modelConfigureStream(m, bias, label, auto, adaptive and !@import("../tp_types.zig").on(), false);
 }
 
+pub fn cacheBiasCtrl(xfm: Model) ?*@import("../expert_bias/controller.zig").BiasController {
+    return fwd_call.modelStreamBiasCtrl(fwd_call.of(xfm) catch return null);
+}
+
 pub fn deinit(xfm: Model) void {
     tp_kit.deinitWithTp(xfm, deinitLocal);
 }
@@ -693,6 +697,7 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .load_follow_until_warm_done = load.followUntilWarmDone,
     .reconfig_seats = reconfigSeats,
     .apply_cache_bias = applyCacheBias,
+    .cache_bias_ctrl = cacheBiasCtrl,
 });
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void);
 pub const host_prefix_traits: PrefixTypes = traits.make(

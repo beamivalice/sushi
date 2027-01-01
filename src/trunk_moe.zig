@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const expert_plan = @import("expert_plan_types.zig");
+const expert_bias_ctrl = @import("expert_bias/controller.zig");
 const expert_stream_mod = @import("expert_stream_types.zig");
 const expert_cache = @import("expert_stream_types.zig");
 const expert_metrics = @import("expert_stream_types.zig");
@@ -175,19 +176,52 @@ fn sampleRouterGaps(self: *const Trunk, engine: *expert_stream_mod.Engine, layer
     engine.biasAutoSample(layer, ptr[0..total], experts);
 }
 
-/// The streamed layer's `--expert-cache-bias` penalty for a decode-width softmax route; null picks exactly.
+/// The streamed layer's `--expert-cache-bias` penalty for a decode-width softmax route; null picks exactly. Caller frees it.
 fn cachePenaltyOf(self: *const Trunk, stream_ctx: ?MoeStreamCtx, router_logits: mlx.mlx_array) !?mlx.mlx_array {
     const sc = stream_ctx orelse return null;
     const engine = self.expert_stream orelse return null;
     if (self.imatrix != null or router_logits.ctx == null) return null;
-    if (streamRows(mlx.getShape(router_logits)) > sushi_trellis.kernels.DECODE_ROWS_MAX) return null;
+    const shape = mlx.getShape(router_logits);
+    const rows_i = streamRows(shape);
+    if (rows_i <= 0 or rows_i > expert_bias_ctrl.decode_max_rows) return null;
     sampleRouterGaps(self, engine, sc.layer, router_logits);
-    return engine.cachePenalty(sc.layer);
+    const map = try engine.cacheMapHost(sc.layer) orelse return null;
+    return try rowPenaltiesHost(self.allocator, &engine.bias_ctrl, map, engine.layerDelta(sc.layer), shape);
+}
+
+/// Builds a host-packed penalty matching `shape` (`[..., E]`) with each row at its own delta from `bias` (or the layer's
+/// `delta` when unarmed), avoiding per-layer GPU multiply dispatch and keeping dry/live arena shapes 1:1.
+fn rowPenaltiesHost(
+    allocator: std.mem.Allocator,
+    bias: *const expert_bias_ctrl.BiasController,
+    map: []const i32,
+    delta: f32,
+    shape: []const c_int,
+) !mlx.mlx_array {
+    const rows: usize = @intCast(streamRows(shape));
+    const experts: usize = map.len;
+    if (shape.len == 0 or experts == 0 or @as(usize, @intCast(shape[shape.len - 1])) != experts) return error.ExpertPenaltyWidth;
+    const total = rows * experts;
+    var stack_buf: [2048]f32 = undefined;
+    const buf = if (total <= stack_buf.len) stack_buf[0..total] else try allocator.alloc(f32, total);
+    defer if (total > stack_buf.len) allocator.free(buf);
+    if (mlx.engine.dryOn()) {
+        @memset(buf, 0);
+    } else {
+        var deltas_buf: [expert_bias_ctrl.decode_max_rows]f32 = undefined;
+        const deltas = deltas_buf[0..rows];
+        bias.rowDeltas(delta, deltas);
+        for (deltas, 0..) |d, r| {
+            expert_plan.biasPenalty(map, d, buf[r * experts ..][0..experts]);
+        }
+    }
+    return try mlx.newData(buf.ptr, shape, .float32);
 }
 
 /// The route picked on the logits less the penalty: an expert the cache lacks scores lower, its weight stays the
-/// unbiased softmax.
+/// unbiased softmax. Frees `penalty`.
 fn cachePenalizedRouting(self: *const Trunk, router_logits: mlx.mlx_array, penalty: mlx.mlx_array) !MoeRouting {
+    defer _ = mlx.mlx_array_free(penalty);
     var select = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(select);
     try mlx.check(mlx.mlx_add(&select, router_logits, penalty, self.s));
@@ -2245,4 +2279,33 @@ fn useGatherQmvDecode(self: *const Trunk, gate_qp: QuantParams, up_qp: QuantPara
     return gate_qp.bits == up_qp.bits and
         gate_qp.group_size == up_qp.group_size and
         gate_qp.mode == up_qp.mode;
+}
+
+test "a verify's rows each take the layer's penalty at their own delta, whatever the logits' batch shape" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    var bias = expert_bias_ctrl.BiasController.init(t.allocator, .{ .layers = 1, .experts = 3, .score_kind = .pre_softmax_logit, .load_env_profile = false });
+    const map = [_]i32{ 0, -1, -1 };
+    const plain = try rowPenaltiesHost(t.allocator, &bias, &map, 0.5, &.{ 1, 2, 3 });
+    defer _ = mlx.mlx_array_free(plain);
+    try t.expectEqualSlices(c_int, &.{ 1, 2, 3 }, mlx.getShape(plain));
+    const plain_got = mlx.mlx_array_data_float32(plain).?[0..6];
+    for (0..2) |r| {
+        try t.expectEqual(@as(f32, 0), plain_got[r * 3]);
+        for (plain_got[r * 3 + 1 ..][0..2]) |v| try t.expectApproxEqAbs(@as(f32, -0.5), v, 1e-6);
+    }
+    bias.armRows(2, &.{ 0.95, 0.1 });
+    var deltas: [2]f32 = undefined;
+    bias.rowDeltas(0.5, &deltas);
+    try t.expect(deltas[0] > 0.5 and deltas[1] < 0.5);
+    for ([_][]const c_int{ &.{ 1, 2, 3 }, &.{ 2, 1, 3 } }) |shape| {
+        const out = try rowPenaltiesHost(t.allocator, &bias, &map, 0.5, shape);
+        defer _ = mlx.mlx_array_free(out);
+        try t.expectEqualSlices(c_int, shape, mlx.getShape(out));
+        const got = mlx.mlx_array_data_float32(out).?[0..6];
+        for (deltas, 0..) |d, r| {
+            try t.expectEqual(@as(f32, 0), got[r * 3]);
+            for (got[r * 3 + 1 ..][0..2]) |v| try t.expectApproxEqAbs(-d, v, 1e-6);
+        }
+    }
 }

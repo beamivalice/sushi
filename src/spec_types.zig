@@ -478,9 +478,12 @@ pub const MtpPreDraft = struct {
     n_drafted: u32,
     /// Rows the head's first step reads (the stash plus t1); 0 for a lookup chain.
     head_input_rows: u32 = 1,
-    /// Chunk-A log-confidence graphs (two-chunk plans only). len m_lo.
+    /// Log-confidence graphs of the first `len` drafts: chunk A's in a two-chunk plan, all of them under a cache bias.
     conf_arrs: ?[]mlx.mlx_array,
     n_conf: u32,
+    /// Log-confidences already synced at the chunk-A boundary (`0..n_conf_host`), reused by `armRowBias`.
+    conf_host: [mtp_types.MAX_DEPTH]f32 = undefined,
+    n_conf_host: u32 = 0,
     /// Proposal densities q, present when depth 0 samples and the round does not draw by position; an argmax
     /// depth's row is its one-hot. len m_hi; [0..n_qp) valid.
     q_probs: ?[]mlx.mlx_array,
@@ -496,6 +499,11 @@ pub const MtpPreDraft = struct {
     /// Drafts are a context continuation (`mtpLookupChain`): nothing to
     /// build, and no MTP statistics are fed.
     lookup: bool = false,
+
+    /// Whether the next draft, `draft`, has its confidence kept: never one past a draft without.
+    pub fn keepsConf(self: *const MtpPreDraft, draft: u32) bool {
+        return if (self.conf_arrs) |slots| draft == self.n_conf and draft < slots.len else false;
+    }
 
     /// Frees all GPU array handles held by this draft chain (idempotent), leaving host slices and
     /// metadata (`n_drafted`, `n_conf`, `n_qp`, `plan`, `m`, `lookup`) intact for post-round stats,

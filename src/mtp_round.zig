@@ -35,6 +35,7 @@ const MtpCostSource = mtp_policy.MtpCostSource;
 const MtpRoundPlan = spec_types.MtpRoundPlan;
 const SubLap = mtp_policy.SubLap;
 const Trunk = trunk.Trunk;
+const BiasController = @import("expert_bias/controller.zig").BiasController;
 const arch_state = @import("arch/handle.zig");
 const arch_cooler = @import("arch/handle.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -79,6 +80,23 @@ pub fn draftConfidenceGraph(logits: mlx.mlx_array, draft_id: mlx.mlx_array, s: m
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_subtract(&out, t_flat, l_flat, s));
     return out;
+}
+
+/// `draftConfidenceGraph` of a draft off the rerank shortlist, over its candidates alone.
+pub fn shortlistConfidenceGraph(sl: mtp_mod.Shortlist, draft_id: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    var draft_u32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(draft_u32);
+    try mlx.check(mlx.mlx_astype(&draft_u32, draft_id, .uint32, s));
+    var is_draft = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(is_draft);
+    try mlx.check(mlx.mlx_equal(&is_draft, sl.cands, draft_u32, s));
+    var at = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(at);
+    try mlx.check(mlx.mlx_argmax_axis(&at, is_draft, -1, true, s));
+    var logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_astype(&logits, sl.exact, .float32, s));
+    return draftConfidenceGraph(logits, at, s);
 }
 
 var indirect_chain_env: ?bool = null;
@@ -140,6 +158,7 @@ pub fn extendChunkIndirect(
     };
     try mtpChainBuild(self, chain, m_lo, m_max);
     for (chain.draft_arrs[m_lo..m_max]) |arr| try mlx.engine.settleNow(arr);
+    for (chain.conf_arrs.?[m_lo..chain.n_conf]) |arr| try mlx.engine.settleNow(arr);
     if (chain.q_probs) |qs| for (qs[m_lo..chain.n_qp]) |arr| try mlx.engine.settleNow(arr);
     const gate_res = api.endDispatchGate();
     closed = true;
@@ -172,6 +191,11 @@ pub fn extendChunkIndirect(
             slot.* = .{ .ctx = null };
         }
         chain.n_drafted = @min(chain.n_drafted, m_lo);
+        for (chain.conf_arrs.?[m_lo..chain.n_conf]) |*slot| {
+            if (slot.ctx != null) _ = mlx.mlx_array_free(slot.*);
+            slot.* = .{ .ctx = null };
+        }
+        chain.n_conf = m_lo;
         if (chain.q_probs) |slots| {
             for (slots[m_lo..chain.n_qp]) |*slot| {
                 if (slot.ctx != null) _ = mlx.mlx_array_free(slot.*);
@@ -183,11 +207,10 @@ pub fn extendChunkIndirect(
     return .{ .extended = extended, .sync_ns = sync_ns };
 }
 
-/// The chunk-A boundary sync: ONE bounded GPU round-trip that realizes the
-/// chunk's draft ids (needed on the CPU later anyway) plus their
-/// confidences, and returns the chain log-confidence
-/// `Σ min(0, ln p_head(draft_i))` for the extension gate.
-fn readChainConfidence(xfm: *Trunk, draft_arrs: []const mlx.mlx_array, conf_arrs: []const mlx.mlx_array, s: mlx.mlx_stream) !f32 {
+/// ONE bounded GPU round-trip that realizes the first `out.len` draft ids
+/// (needed on the CPU later anyway) plus their confidences
+/// `ln p_head(draft_i)`: the chunk-A boundary sync, or a biased verify's.
+fn readChainConfidence(xfm: *Trunk, draft_arrs: []const mlx.mlx_array, conf_arrs: []const mlx.mlx_array, s: mlx.mlx_stream, out: []f32) !void {
     const glue = try arch_cooler.beginGlue(xfm);
     errdefer glue.abort();
     var conf_vec = mlx.mlx_array_new();
@@ -210,11 +233,10 @@ fn readChainConfidence(xfm: *Trunk, draft_arrs: []const mlx.mlx_array, conf_arrs
     }
     try mlx.check(mlx.mlx_array_eval(conf_vec));
     const data = mlx.mlx_array_data_float32(conf_vec) orelse return error.TensorArrayDataNull;
-    const res = mtp_policy.mtpChainLogConf(data[0..conf_arrs.len]);
+    @memcpy(out, data[0..conf_arrs.len]);
     _ = mlx.mlx_array_free(conf_vec);
     conf_vec = .{ .ctx = null };
     try glue.end();
-    return res;
 }
 
 /// Allocate one request-local categorical draw index while the lazy MTP
@@ -247,7 +269,9 @@ pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRou
     const sharp_drafts = !sampler.isGreedyTemperature(draft_sampling.temperature);
     const drafts = try allocator.alloc(u32, eff_plan.m_hi);
     errdefer allocator.free(drafts);
-    const conf_arrs: ?[]mlx.mlx_array = if (consider_ext) try allocator.alloc(mlx.mlx_array, eff_plan.m_lo) else null;
+    // A biased verify reads every draft's confidence; a grouped one has no row shifts to take it.
+    const n_conf = if (!self.mtp_batch_head and arch_cooler.cacheBiasCtrl(self.xfm) != null) eff_plan.m_hi else if (consider_ext) eff_plan.m_lo else 0;
+    const conf_arrs: ?[]mlx.mlx_array = if (n_conf > 0) try allocator.alloc(mlx.mlx_array, n_conf) else null;
     errdefer if (conf_arrs) |slots| allocator.free(slots);
     const q_probs: ?[]mlx.mlx_array = if (mtp_policy.mtpKeepsDraftProbs(draft_sampling, mtp_policy.mtpDrawsAtPositions(self))) try allocator.alloc(mlx.mlx_array, eff_plan.m_hi) else null;
     errdefer if (q_probs) |slots| allocator.free(slots);
@@ -483,7 +507,7 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
         const path = mtpDraftStepPath(
             rerank_drafts,
             !sampler.isGreedyTemperature(draft_sampling.temperature),
-            chain.conf_arrs != null and i < chain.plan.m_lo,
+            i < chain.plan.m_lo and chain.plan.m_lo < chain.plan.m_hi,
         );
         const use_rerank = path != .full_logits;
         // `want_logits: bool` could not tell a rerank draft from a history
@@ -542,7 +566,7 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
         defer if (step_out.rerank_x.ctx != null) {
             _ = mlx.mlx_array_free(step_out.rerank_x);
         };
-        if (use_rerank and chain.sampled) {
+        if (use_rerank and (chain.sampled or chain.keepsConf(i))) {
             const rerank_x = if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next;
             if (try head.draftShortlist(xfm, rerank_x, draft_sampling.suppress_mask)) |shortlist| {
                 var sl = shortlist;
@@ -560,6 +584,11 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
                 } else {
                     chain.draft_arrs[i] = try sampler.shortlistDraw(sl, at, s);
                     chain.n_drafted = i + 1;
+                }
+                if (chain.keepsConf(i)) {
+                    chain.conf_arrs.?[i] = try shortlistConfidenceGraph(sl, chain.draft_arrs[i], s);
+                    chain.n_conf = i + 1;
+                    try glue_sl.keep(&chain.conf_arrs.?[i]);
                 }
                 try glue_sl.keep(&chain.draft_arrs[i]);
                 try glue_sl.end();
@@ -582,7 +611,7 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
                 chain.draft_arrs[i] = try sampler.sampleTokenLazy(step_out.logits, mtpDraftDraw(self, draft_sampling, i), s);
                 chain.n_drafted = i + 1;
             }
-            if (chain.conf_arrs != null and i < chain.plan.m_lo) {
+            if (chain.keepsConf(i)) {
                 chain.conf_arrs.?[i] = try draftConfidenceGraph(step_out.logits, chain.draft_arrs[i], s);
                 chain.n_conf = i + 1;
                 try glue_step.keep(&chain.conf_arrs.?[i]);
@@ -1495,7 +1524,9 @@ pub fn mtpRoundAfterChain(
             }
         } else {
             var sync_watch = io_util.Stopwatch.init(self.timer.io);
-            const chain_ln = try readChainConfidence(self.xfm, chain.draft_arrs[0..m_lo], chain.conf_arrs.?[0..m_lo], s);
+            try readChainConfidence(self.xfm, chain.draft_arrs[0..m_lo], chain.conf_arrs.?[0..m_lo], s, chain.conf_host[0..m_lo]);
+            chain.n_conf_host = m_lo;
+            const chain_ln = mtp_policy.mtpChainLogConf(chain.conf_host[0..m_lo]);
             const sync_ns = sync_watch.read();
             // Live sync-cost EMA: measured only on considered rounds, so it
             // holds the true per-sync cost (not the suppressed-round average).
@@ -1589,11 +1620,32 @@ pub fn mtpRoundAfterChain(
     };
 }
 
+/// Gives the verify's rows their cache-bias shifts from the head's own chance of each draft, a copied draft's from the
+/// chance that the request's last copies held.
+fn armRowBias(self: *Generator, st: *const MtpRoundState) !?*BiasController {
+    const bias = arch_cooler.cacheBiasCtrl(self.xfm) orelse return null;
+    const chain = &st.chain;
+    var p: [mtp_mod.MAX_DEPTH]f32 = @splat(self.mtp_lookup.ema / (self.mtp_lookup.ema + 1));
+    const known = p[0..if (chain.lookup) chain.m else @min(chain.n_conf, st.verify_len)];
+    if (!chain.lookup and known.len > 0) {
+        if (chain.n_conf_host >= known.len) {
+            @memcpy(known, chain.conf_host[0..known.len]);
+        } else {
+            try readChainConfidence(self.xfm, chain.draft_arrs[0..known.len], chain.conf_arrs.?[0..known.len], self.xfm.s, known);
+        }
+        for (known) |*x| x.* = @exp(x.*);
+    }
+    bias.armRows(st.verify_len, known);
+    return bias;
+}
+
 /// Phase 3 of a solo round: the trunk verify forward over `[t1, drafts…]`.
 /// A batched group replaces this with one forward for every slot (`mtpGroupVerify`).
 pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     const xfm = self.xfm;
     const tracing = st.tracing;
+    const row_bias = try armRowBias(self, st);
+    defer if (row_bias) |b| b.disarmRows();
     var new_hidden = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(new_hidden);
     var verify_hidden_all = mlx.mlx_array_new();
@@ -3695,6 +3747,89 @@ test "argmaxDraftIntoChain consumes id once and populates one-hot q_probs withou
     const q = try sampler.proposalTestRead(a, chain.q_probs.?[0], 4, cpu);
     defer a.free(q);
     try testing.expectEqualSlices(f32, &.{ 0, 0, 1, 0 }, q);
+}
+
+test "shortlistConfidenceGraph: a draft's chance among its shortlist's candidates" {
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sl: mtp_mod.Shortlist = .{
+        .cands = try mlx.newData(&[_]u32{ 70, 30, 90 }, &.{3}, .uint32),
+        .exact = try mlx.newData(&[_]f32{ 1, 3, 2 }, &.{ 1, 1, 3 }, .float32),
+        .rows = 100,
+    };
+    defer sl.deinit();
+    for ([_]i32{ 30, 90 }, [_]f32{ 3, 2 }) |id, logit| {
+        const draft = try mlx.newData(&id, &.{1}, .int32);
+        defer _ = mlx.mlx_array_free(draft);
+        const conf = try shortlistConfidenceGraph(sl, draft, s);
+        defer _ = mlx.mlx_array_free(conf);
+        try mlx.check(mlx.mlx_array_eval(conf));
+        const total = @exp(@as(f32, 1)) + @exp(@as(f32, 3)) + @exp(@as(f32, 2));
+        try testing.expectApproxEqAbs(@exp(logit) / total, @exp(mlx.mlx_array_data_float32(conf).?[0]), 1e-5);
+    }
+}
+
+test "armRowBias gives the verify's rows the head's chance of each draft or that of the last copies, and nothing without a bias" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
+    var xfm = @import("test_support.zig").testTrunk("qwen4_exp");
+    xfm.s = s;
+    xfm.spec = .{};
+    xfm.cooler_budget = .{};
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.mtp_lookup = .{ .ema = 0.1 };
+
+    const confs = try a.alloc(mlx.mlx_array, 2);
+    for (confs, [_]f32{ 0.95, 0.05 }) |*c, p| c.* = try mlx.newData(&@log(p), &.{1}, .float32);
+    var chain: MtpPreDraft = .{
+        .plan = .{ .m_lo = 2, .m_hi = 2, .tau_ln = 0 },
+        .off0 = 0,
+        .t1 = 0,
+        .t1_arr = mlx.mlx_array_new_int(0),
+        .drafts = try a.alloc(u32, 2),
+        .draft_arrs = undefined,
+        .n_drafted = 2,
+        .conf_arrs = confs,
+        .n_conf = 2,
+        .q_probs = null,
+        .n_qp = 0,
+        .h_chain = null,
+        .m = 2,
+    };
+    for (chain.draft_arrs[0..2]) |*d| d.* = mlx.mlx_array_new_int(1);
+    defer chain.deinit(a);
+    var st: MtpRoundState = undefined;
+    st.chain = chain;
+    st.verify_len = 3;
+
+    try testing.expectEqual(@as(?*BiasController, null), try armRowBias(&gen, &st));
+    var engine = @import("test_support.zig").testBiasedEngine(0.4);
+    xfm.expert_stream = &engine;
+    const bias = (try armRowBias(&gen, &st)).?;
+    var d: [3]f32 = undefined;
+    bias.rowDeltas(0.4, &d);
+    try testing.expect(d[0] > 0.4 and d[1] < 0.4 and d[2] > 0.4);
+
+    bias.disarmRows();
+    st.chain.lookup = false;
+    // Cached chunk-A host confidences take precedence over re-reading `conf_arrs`.
+    st.chain.conf_host[0] = @log(@as(f32, 0.05));
+    st.chain.conf_host[1] = @log(@as(f32, 0.95));
+    st.chain.n_conf_host = 2;
+    _ = try armRowBias(&gen, &st);
+    bias.rowDeltas(0.4, &d);
+    try testing.expect(d[0] < 0.4 and d[1] > 0.4);
+
+    bias.disarmRows();
+    st.chain.lookup = true;
+    _ = try armRowBias(&gen, &st);
+    bias.rowDeltas(0.4, &d);
+    try testing.expect(d[0] < 0.4);
 }
 
 test "retained position: a padded row can never take the full-accept arm" {
