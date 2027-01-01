@@ -133,8 +133,8 @@ pub const specs = msl.specs;
 
 pub const Cache = types.GdpCache;
 
-// Keep the catalog's hist input slot. Each lane reads and shifts its own
-// three float4s through the writable binding alone.
+// Each lane reads and shifts its own three float4s through the writable
+// `next_hist` binding alone, keeping `cache.hist` sole-owned in place.
 fn stepOutputs(self: *const Cache, out: Arr) [3]Arr {
     return .{ self.state, out, self.hist };
 }
@@ -290,7 +290,7 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
         try step.addOutput(&.{ 3, ch }, .float32);
         // A smaller pipeline grant processes multiple row pairs per SIMD group.
         const k1 = try kernel(specs[3]);
-        const inputs = [_]Arr{ q, p.conv, cache.hist, p.a_log, p.dt_bias, p.o_norm };
+        const inputs = [_]Arr{ q, p.conv, p.a_log, p.dt_bias, p.o_norm };
         const threads = stepThreads(try api.maxThreads(k1, &inputs, &step));
         step.grid = .{ n_heads * threads, 1, 1 };
         step.group = .{ threads, 1, 1 };
@@ -687,5 +687,125 @@ test "mistral5_gdp non-NAX shared_step rows 2..15 matches specs[1] bit-for-bit (
             try std.testing.expectEqualSlices(f32, try api.data(f32, ref_cache.hist), try api.data(f32, got_cache.hist));
             try std.testing.expectEqualSlices(f32, try api.data(f32, ref_cache.state), try api.data(f32, got_cache.state));
         }
+    }
+}
+
+test "mistral5 gdp step1 updates sole history in place and preserves COW for retained snapshots" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const core = api.core_mod;
+    const g = comptime Geometry.init(2);
+    const width: usize = g.projected + g.gate_dim;
+    var filter_data: [g.channels * 4]u16 = undefined;
+    for (&filter_data, 0..) |*v, j| v.* = @intCast(0x3d00 + j * 37 % 480 + (j % 7 % 2) * 32768);
+    const conv = try api.newData(&filter_data, &.{ g.channels, 4 }, .bfloat16);
+    defer api.free(conv);
+    const norm = try api.newData(&filter_data, &.{g.output_dim}, .bfloat16);
+    defer api.free(norm);
+    const a_log_vals = [_]f32{ -0.25, 0.125 };
+    const dt_bias_vals = [_]f32{ 0.5, -0.75 };
+    const a_log = try api.newData(&a_log_vals, &.{g.heads}, .float32);
+    defer api.free(a_log);
+    const dt_bias = try api.newData(&dt_bias_vals, &.{g.heads}, .float32);
+    defer api.free(dt_bias);
+    const p: Params = .{ .conv = conv, .a_log = a_log, .dt_bias = dt_bias, .o_norm = norm };
+    const opts: Options = .{ .lower_bound = -20.0 };
+
+    var tokens: [4][width]u16 = undefined;
+    for (&tokens, 0..) |*row, t| {
+        for (row, 0..) |*v, j| v.* = @intCast(0x3c80 + ((t + 1) * 131 + j * 53) % 512 + ((t + j) % 5 % 2) * 32768);
+    }
+
+    var cache = Cache{ .cold = true };
+    var ref_cache = Cache{ .cold = true };
+    defer cache.deinit();
+    defer ref_cache.deinit();
+    cache.state = try fresh(&.{ g.heads, dv, dk });
+    cache.hist = try fresh(&.{ 3, g.channels });
+    ref_cache.state = try fresh(&.{ g.heads, dv, dk });
+    ref_cache.hist = try fresh(&.{ 3, g.channels });
+
+    const hist_key0 = core.storeKey(cache.hist);
+    const state_key0 = core.storeKey(cache.state);
+
+    // (a) Sole-owned cache mutates state and hist in place across both cold and warm ticks (0 copies).
+    for (tokens[0..2]) |*tok| {
+        const x = try api.newData(tok, &.{ 1, @intCast(width) }, .bfloat16);
+        defer api.free(x);
+        const ref_y = try applyPacked(&ref_cache, x, p, opts);
+        defer api.free(ref_y);
+
+        const before = core.stats();
+        const y = try applyPacked(&cache, x, p, opts);
+        defer api.free(y);
+        const after = core.stats();
+
+        try std.testing.expectEqual(hist_key0, core.storeKey(cache.hist));
+        try std.testing.expectEqual(state_key0, core.storeKey(cache.state));
+        try std.testing.expectEqual(before.updates_copied, after.updates_copied);
+        try std.testing.expectEqual(before.updates_in_place + 3, after.updates_in_place);
+        try std.testing.expectEqualSlices(u16, try api.data(u16, ref_y), try api.data(u16, y));
+    }
+
+    var pre_snap_hist: [3 * g.channels]f32 = undefined;
+    @memcpy(&pre_snap_hist, try api.data(f32, cache.hist));
+
+    // (b) Retained snapshot shares cache.hist (refs == 2): launchInPlace must COW cache.hist while
+    // leaving the retained snapshot byte-unchanged and keeping sole-owned cache.state in place.
+    const snap_hist = try api.retain(cache.hist);
+    defer api.free(snap_hist);
+    try std.testing.expectEqual(hist_key0, core.storeKey(snap_hist));
+
+    {
+        const x2 = try api.newData(&tokens[2], &.{ 1, @intCast(width) }, .bfloat16);
+        defer api.free(x2);
+        const ref_y2 = try applyPacked(&ref_cache, x2, p, opts);
+        defer api.free(ref_y2);
+
+        const before = core.stats();
+        const y2 = try applyPacked(&cache, x2, p, opts);
+        defer api.free(y2);
+        const after = core.stats();
+
+        try std.testing.expect(core.storeKey(cache.hist) != hist_key0);
+        try std.testing.expectEqual(hist_key0, core.storeKey(snap_hist));
+        try std.testing.expectEqual(state_key0, core.storeKey(cache.state));
+        try std.testing.expectEqual(before.updates_copied + 1, after.updates_copied);
+        try std.testing.expectEqual(before.updates_in_place + 2, after.updates_in_place);
+
+        const got_hist = try api.data(f32, cache.hist);
+        try std.testing.expectEqualSlices(f32, &pre_snap_hist, try api.data(f32, snap_hist));
+        try std.testing.expect(!std.mem.eql(f32, &pre_snap_hist, got_hist));
+        try std.testing.expectEqualSlices(u16, try api.data(u16, ref_y2), try api.data(u16, y2));
+        try std.testing.expectEqualSlices(f32, try api.data(f32, ref_cache.hist), got_hist);
+        try std.testing.expectEqualSlices(f32, try api.data(f32, ref_cache.state), try api.data(f32, cache.state));
+    }
+
+    // After COW detached cache.hist into a new sole-owned store, the next tick writes in place again.
+    const hist_key1 = core.storeKey(cache.hist);
+    {
+        const x3 = try api.newData(&tokens[3], &.{ 1, @intCast(width) }, .bfloat16);
+        defer api.free(x3);
+        const ref_y3 = try applyPacked(&ref_cache, x3, p, opts);
+        defer api.free(ref_y3);
+
+        const before = core.stats();
+        const y3 = try applyPacked(&cache, x3, p, opts);
+        defer api.free(y3);
+        const after = core.stats();
+
+        try std.testing.expectEqual(hist_key1, core.storeKey(cache.hist));
+        try std.testing.expectEqual(state_key0, core.storeKey(cache.state));
+        try std.testing.expectEqual(before.updates_copied, after.updates_copied);
+        try std.testing.expectEqual(before.updates_in_place + 3, after.updates_in_place);
+        try std.testing.expectEqualSlices(f32, &pre_snap_hist, try api.data(f32, snap_hist));
+        try std.testing.expectEqualSlices(u16, try api.data(u16, ref_y3), try api.data(u16, y3));
+        try std.testing.expectEqualSlices(f32, try api.data(f32, ref_cache.hist), try api.data(f32, cache.hist));
+        try std.testing.expectEqualSlices(f32, try api.data(f32, ref_cache.state), try api.data(f32, cache.state));
     }
 }

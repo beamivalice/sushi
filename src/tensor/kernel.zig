@@ -1170,13 +1170,13 @@ test "kernel.cachedPipeline honors cached pipeline max_threads without compiling
         // Same warm-restart stock peek check for `sushi_m5_gdp_step1` (M1 Ultra 832-thread grant across COLD=true/false, #1643).
         const gdp_def = try Def.createPrecompiled(
             "sushi_m5_gdp_step1",
-            &.{ "packed_in", "filter", "hist", "alog", "bias", "weight" },
+            &.{ "packed_in", "filter", "alog", "bias", "weight" },
             &.{ "state", "out", "next_hist" },
             &.{},
             true,
         );
         defer gdp_def.destroy();
-        const gdp_inputs = [_]*Tensor{ &t_bf, &t_bf, &t_f32, &t_f32, &t_f32, &t_bf };
+        const gdp_inputs = [_]*Tensor{ &t_bf, &t_bf, &t_f32, &t_f32, &t_bf };
         for ([_]bool{ true, false }) |cold| {
             var gdp_cfg: Config = .{ .grid = .{ 40 * 1024, 1, 1 }, .group = .{ 1024, 1, 1 } };
             try gdp_cfg.addOutput(&.{ 40, 64, 128 }, .float32);
