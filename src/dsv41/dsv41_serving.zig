@@ -2483,6 +2483,7 @@ test "dsv41BeginGroupVerify: validates and opens local verify before broadcastin
 
     var kv_cache: trunk_mod.KVCache = undefined;
     kv_cache.step = 0;
+    kv_cache.end_tokens = 0;
     var moe_off: usize = 0;
     var ctx: ForwardCtx = .{
         .cache = &kv_cache,
