@@ -2466,13 +2466,24 @@ test "dsv41BeginGroupVerify: validates and opens local verify before broadcastin
     var model: dsv41_model.Model = undefined;
     model.gpa = t.allocator;
     model.cfg = std.mem.zeroes(dsv41_config.Config);
+    model.act = .bfloat16;
+    model.serves_rows = true;
+    model.bound = null;
+    model.own_lent = false;
+    model.dec_state = null;
+    model.dspark = null;
+    model.lookup_spec = false;
+    model.verify_slack = dsv41_config.ring_slack;
+    model.loop = null;
+    model.logits_fixed = .{ null, null };
 
     var req: dsv41_model.Request = .{};
     req.state = .{ .gpa = t.allocator, .layers = &.{} };
-    defer if (req.state) |*st| st.dropVerify();
+    defer if (req.state) |*st| st.deinit();
 
     var kv_cache: trunk_mod.KVCache = undefined;
     kv_cache.step = 0;
+    kv_cache.end_tokens = 0;
     var moe_off: usize = 0;
     var ctx: ForwardCtx = .{
         .cache = &kv_cache,
