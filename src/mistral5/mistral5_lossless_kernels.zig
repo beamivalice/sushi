@@ -923,17 +923,39 @@ test "mistral5 grouped decode preserves bit-exact parity for count 1, 2, 3, 4, 5
     }
 }
 
-test "mistral5 lossless branchless half4 FP4 ALU decode matches all 16 codes bit-for-bit including -0.0" {
-    const expected = [_]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0 };
-    for (0..16) |code| {
-        const c: u16 = @intCast(code);
-        const h_bits: u16 = ((c & 7) << 9) | ((c & 8) << 12);
-        const h: f16 = @bitCast(h_bits);
-        const got: f32 = @as(f32, @floatCast(h)) * 16384.0;
-        try std.testing.expectEqual(@as(u32, @bitCast(expected[code])), @as(u32, @bitCast(got)));
+test "mistral5 lossless half LUT m5_fp4_lut_h matches all 16 FP4 codes bit-for-bit including -0.0h" {
+    const expected_h = [_]u16{
+        0x0000, 0x3800, 0x3c00, 0x3e00, 0x4000, 0x4200, 0x4400, 0x4600,
+        0x8000, 0xb800, 0xbc00, 0xbe00, 0xc000, 0xc200, 0xc400, 0xc600,
+    };
+    const expected_f = [_]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0 };
+
+    const decl = "constant half m5_fp4_lut_h[16] = {";
+    const start = (std.mem.indexOf(u8, fp4_header, decl) orelse return error.TestUnexpectedResult) + decl.len;
+    const end = std.mem.indexOfPos(u8, fp4_header, start, "};") orelse return error.TestUnexpectedResult;
+    var it = std.mem.splitScalar(u8, fp4_header[start..end], ',');
+    var count: usize = 0;
+    while (it.next()) |raw_tok| : (count += 1) {
+        const tok = std.mem.trim(u8, raw_tok, " \t\r\n");
+        try std.testing.expect(tok.len >= 2 and tok[tok.len - 1] == 'h');
+        const h: f16 = try std.fmt.parseFloat(f16, tok[0 .. tok.len - 1]);
+        try std.testing.expect(count < 16);
+        try std.testing.expectEqual(expected_h[count], @as(u16, @bitCast(h)));
+        const from_lut: f32 = @floatCast(h);
+        const c: u16 = @intCast(count);
+        const alu_h: f16 = @bitCast(((c & 7) << 9) | ((c & 8) << 12));
+        const from_alu: f32 = @as(f32, @floatCast(alu_h)) * 16384.0;
+        try std.testing.expectEqual(@as(u32, @bitCast(expected_f[count])), @as(u32, @bitCast(from_lut)));
+        try std.testing.expectEqual(@as(u32, @bitCast(from_alu)), @as(u32, @bitCast(from_lut)));
     }
+    try std.testing.expectEqual(@as(usize, 16), count);
     try std.testing.expect(std.mem.indexOf(u8, fp4_header, "m5_fp4[") == null);
     try std.testing.expect(std.mem.indexOf(u8, fp4_header, "m5_fp4_vec") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fp4_header, "m5_fp4_pair") != null);
+    // Raw-scale fast path hoists !meta.mode through m5_scale (preserving 0xFF NaN guard) and keeps m5_load_scale for mode != 0.
+    try std.testing.expect(std.mem.indexOf(u8, decode_source, "if(!meta.mode)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, decode_source, "sw[c]=m5_scale(scale_ptr[size_t(idx)]);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, decode_source, "sw[c]=m5_load_scale(") != null);
 }
 
 test "mistral5 lossless K=768 LANES=8 W1 and singleton/multi-hit grouped decode parity on non-NAX and NAX" {
