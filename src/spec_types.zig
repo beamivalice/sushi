@@ -481,6 +481,9 @@ pub const MtpPreDraft = struct {
     /// Log-confidence graphs of the first `len` drafts: chunk A's in a two-chunk plan, all of them under a cache bias.
     conf_arrs: ?[]mlx.mlx_array,
     n_conf: u32,
+    /// Log-confidences already synced at the chunk-A boundary (`0..n_conf_host`), reused by `armRowBias`.
+    conf_host: [mtp_types.MAX_DEPTH]f32 = undefined,
+    n_conf_host: u32 = 0,
     /// Proposal densities q, present when depth 0 samples and the round does not draw by position; an argmax
     /// depth's row is its one-hot. len m_hi; [0..n_qp) valid.
     q_probs: ?[]mlx.mlx_array,

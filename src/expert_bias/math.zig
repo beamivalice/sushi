@@ -54,7 +54,7 @@ pub fn rowShift(p: ?f32, reach: f32) f32 {
     // An 85% draft that is sure to be kept takes the layer's delta as it is.
     const even = 0.3;
     // A sure token's picks matter too: the tokens after it build on them.
-    const open = if (p) |x| 1.15 - x else even;
+    const open = if (p) |x| 1.15 - std.math.clamp(x, 0.0, 1.0) else even;
     return 0.25 * @log(even / (open * @max(reach, 0.05)));
 }
 
@@ -432,4 +432,12 @@ test "expert_bias.math: criticalDeltaGap exact inverse and stableSoftplusSqrt ed
     try t.expectEqual(@as(f32, 0.0), stableSoftplusSqrt(-std.math.inf(f32)));
     try t.expect(std.math.isPositiveInf(stableSoftplusSqrt(std.math.inf(f32))));
     try t.expect(std.math.isNan(stableSoftplusSqrt(std.math.nan(f32))));
+}
+
+test "expert_bias.math: rowShift clamps probability to [0, 1]" {
+    const t = std.testing;
+    try t.expectEqual(rowShift(1.0, 1.0), rowShift(1.2, 1.0));
+    try t.expectEqual(rowShift(1.0, 0.5), rowShift(5.0, 0.5));
+    try t.expectEqual(rowShift(0.0, 1.0), rowShift(-0.5, 1.0));
+    try t.expect(std.math.isFinite(rowShift(1.5, 0.0)));
 }

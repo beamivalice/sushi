@@ -776,7 +776,9 @@ fn execDryProbeBody(
                 const sa = try mtp_mod.shortlistArgmax(s, sl);
                 _ = mlx.mlx_array_free(sa);
                 const sd = try sampler.shortlistDraw(sl, sp, s);
-                _ = mlx.mlx_array_free(sd);
+                defer _ = mlx.mlx_array_free(sd);
+                const s_conf = try @import("../mtp_round.zig").shortlistConfidenceGraph(sl, sd, s);
+                _ = mlx.mlx_array_free(s_conf);
                 const sprop = try sampler.shortlistProposal(sl, sp, s);
                 _ = mlx.mlx_array_free(sprop.id);
                 _ = mlx.mlx_array_free(sprop.q);

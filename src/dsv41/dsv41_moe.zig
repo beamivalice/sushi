@@ -237,11 +237,12 @@ fn buildPackedBias(
     const mixed = needsRowBias(ly, bos.kind);
     const total = rows * 2 * experts;
     const shape = [_]c_int{ ci(rows), ci(2 * experts) };
+    var stack_buf: [2048]f32 = undefined;
     if (plan_api.current().mode == .dry) {
         const want = if (hk.has_penalty) |f| f(hk.ctx, li) else false;
         if (!want) return null;
-        const buf = try allocator.alloc(f32, total);
-        defer allocator.free(buf);
+        const buf = if (total <= stack_buf.len) stack_buf[0..total] else try allocator.alloc(f32, total);
+        defer if (total > stack_buf.len) allocator.free(buf);
         @memset(buf, 0);
         return try bsc.floats(buf, &shape);
     }
@@ -250,8 +251,9 @@ fn buildPackedBias(
         const deltas = deltas_buf[0..rows];
         const map = try get_map(hk.ctx, li, deltas) orelse return null;
         if (map.len != experts) return null;
-        const buf = try allocator.alloc(f32, if (mixed) 2 * total else total);
-        defer allocator.free(buf);
+        const need = if (mixed) 2 * total else total;
+        const buf = if (need <= stack_buf.len) stack_buf[0..need] else try allocator.alloc(f32, need);
+        defer if (need > stack_buf.len) allocator.free(buf);
         if (!mixed) {
             const use_non_bos = bos.kind != .all and ly.gate_bias_non_bos.ctx != null;
             var b0: f32 = 0.0;

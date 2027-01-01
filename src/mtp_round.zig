@@ -83,10 +83,13 @@ pub fn draftConfidenceGraph(logits: mlx.mlx_array, draft_id: mlx.mlx_array, s: m
 }
 
 /// `draftConfidenceGraph` of a draft off the rerank shortlist, over its candidates alone.
-fn shortlistConfidenceGraph(sl: mtp_mod.Shortlist, draft_id: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn shortlistConfidenceGraph(sl: mtp_mod.Shortlist, draft_id: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    var draft_u32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(draft_u32);
+    try mlx.check(mlx.mlx_astype(&draft_u32, draft_id, .uint32, s));
     var is_draft = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(is_draft);
-    try mlx.check(mlx.mlx_equal(&is_draft, sl.cands, draft_id, s));
+    try mlx.check(mlx.mlx_equal(&is_draft, sl.cands, draft_u32, s));
     var at = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(at);
     try mlx.check(mlx.mlx_argmax_axis(&at, is_draft, -1, true, s));
@@ -1521,9 +1524,9 @@ pub fn mtpRoundAfterChain(
             }
         } else {
             var sync_watch = io_util.Stopwatch.init(self.timer.io);
-            var confs: [mtp_mod.MAX_DEPTH]f32 = undefined;
-            try readChainConfidence(self.xfm, chain.draft_arrs[0..m_lo], chain.conf_arrs.?[0..m_lo], s, confs[0..m_lo]);
-            const chain_ln = mtp_policy.mtpChainLogConf(confs[0..m_lo]);
+            try readChainConfidence(self.xfm, chain.draft_arrs[0..m_lo], chain.conf_arrs.?[0..m_lo], s, chain.conf_host[0..m_lo]);
+            chain.n_conf_host = m_lo;
+            const chain_ln = mtp_policy.mtpChainLogConf(chain.conf_host[0..m_lo]);
             const sync_ns = sync_watch.read();
             // Live sync-cost EMA: measured only on considered rounds, so it
             // holds the true per-sync cost (not the suppressed-round average).
@@ -1625,7 +1628,11 @@ fn armRowBias(self: *Generator, st: *const MtpRoundState) !?*BiasController {
     var p: [mtp_mod.MAX_DEPTH]f32 = @splat(self.mtp_lookup.ema / (self.mtp_lookup.ema + 1));
     const known = p[0..if (chain.lookup) chain.m else @min(chain.n_conf, st.verify_len)];
     if (!chain.lookup and known.len > 0) {
-        try readChainConfidence(self.xfm, chain.draft_arrs[0..known.len], chain.conf_arrs.?[0..known.len], self.xfm.s, known);
+        if (chain.n_conf_host >= known.len) {
+            @memcpy(known, chain.conf_host[0..known.len]);
+        } else {
+            try readChainConfidence(self.xfm, chain.draft_arrs[0..known.len], chain.conf_arrs.?[0..known.len], self.xfm.s, known);
+        }
         for (known) |*x| x.* = @exp(x.*);
     }
     bias.armRows(st.verify_len, known);
@@ -3807,6 +3814,16 @@ test "armRowBias gives the verify's rows the head's chance of each draft or that
     var d: [3]f32 = undefined;
     bias.rowDeltas(0.4, &d);
     try testing.expect(d[0] > 0.4 and d[1] < 0.4 and d[2] > 0.4);
+
+    bias.disarmRows();
+    st.chain.lookup = false;
+    // Cached chunk-A host confidences take precedence over re-reading `conf_arrs`.
+    st.chain.conf_host[0] = @log(@as(f32, 0.05));
+    st.chain.conf_host[1] = @log(@as(f32, 0.95));
+    st.chain.n_conf_host = 2;
+    _ = try armRowBias(&gen, &st);
+    bias.rowDeltas(0.4, &d);
+    try testing.expect(d[0] < 0.4 and d[1] > 0.4);
 
     bias.disarmRows();
     st.chain.lookup = true;

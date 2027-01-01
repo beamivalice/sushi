@@ -2447,8 +2447,10 @@ pub const StreamEngine = struct {
         }
         const t: usize = @intCast(api.getShape(logits)[0]);
         const width = if (opts.bias_on_score) 2 * n else n;
-        const buf = try self.allocator.alloc(f32, t * width);
-        defer self.allocator.free(buf);
+        const total = t * width;
+        var stack_buf: [2048]f32 = undefined;
+        const buf = if (total <= stack_buf.len) stack_buf[0..total] else try self.allocator.alloc(f32, total);
+        defer if (total > stack_buf.len) self.allocator.free(buf);
         if (api.core_mod.dryOn()) {
             @memset(buf, 0);
         } else {

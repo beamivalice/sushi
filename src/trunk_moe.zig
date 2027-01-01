@@ -182,32 +182,40 @@ fn cachePenaltyOf(self: *const Trunk, stream_ctx: ?MoeStreamCtx, router_logits: 
     const engine = self.expert_stream orelse return null;
     if (self.imatrix != null or router_logits.ctx == null) return null;
     const shape = mlx.getShape(router_logits);
-    if (streamRows(shape) > expert_bias_ctrl.decode_max_rows) return null;
+    const rows_i = streamRows(shape);
+    if (rows_i <= 0 or rows_i > expert_bias_ctrl.decode_max_rows) return null;
     sampleRouterGaps(self, engine, sc.layer, router_logits);
-    const penalty = try engine.cachePenalty(sc.layer) orelse return null;
-    return try rowPenalties(&engine.bias_ctrl, penalty, engine.layerDelta(sc.layer), shape, self.s);
+    const map = try engine.cacheMapHost(sc.layer) orelse return null;
+    return try rowPenaltiesHost(self.allocator, &engine.bias_ctrl, map, engine.layerDelta(sc.layer), shape);
 }
 
-/// The layer's `penalty` (`[experts]`, made at `delta`) scaled to each armed row's own delta, for router logits of
-/// `shape`; `penalty` itself in a pass that is not the armed one.
-fn rowPenalties(bias: *const expert_bias_ctrl.BiasController, penalty: mlx.mlx_array, delta: f32, shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    var buf: [expert_bias_ctrl.decode_max_rows]f32 = undefined;
-    const rows = buf[0..@intCast(streamRows(shape))];
-    if (!bias.armedFor(rows.len)) {
-        try mlx.check(mlx.mlx_array_set(&out, penalty));
-        return out;
+/// Builds a host-packed penalty matching `shape` (`[..., E]`) with each row at its own delta from `bias` (or the layer's
+/// `delta` when unarmed), avoiding per-layer GPU multiply dispatch and keeping dry/live arena shapes 1:1.
+fn rowPenaltiesHost(
+    allocator: std.mem.Allocator,
+    bias: *const expert_bias_ctrl.BiasController,
+    map: []const i32,
+    delta: f32,
+    shape: []const c_int,
+) !mlx.mlx_array {
+    const rows: usize = @intCast(streamRows(shape));
+    const experts: usize = map.len;
+    if (shape.len == 0 or experts == 0 or @as(usize, @intCast(shape[shape.len - 1])) != experts) return error.ExpertPenaltyWidth;
+    const total = rows * experts;
+    var stack_buf: [2048]f32 = undefined;
+    const buf = if (total <= stack_buf.len) stack_buf[0..total] else try allocator.alloc(f32, total);
+    defer if (total > stack_buf.len) allocator.free(buf);
+    if (mlx.engine.dryOn()) {
+        @memset(buf, 0);
+    } else {
+        var deltas_buf: [expert_bias_ctrl.decode_max_rows]f32 = undefined;
+        const deltas = deltas_buf[0..rows];
+        bias.rowDeltas(delta, deltas);
+        for (deltas, 0..) |d, r| {
+            expert_plan.biasPenalty(map, d, buf[r * experts ..][0..experts]);
+        }
     }
-    bias.rowDeltas(delta, rows);
-    for (rows) |*d| d.* /= delta;
-    var dims: [4]c_int = undefined;
-    @memcpy(dims[0..shape.len], shape);
-    dims[shape.len - 1] = 1;
-    const by_row = try mlx.newData(rows.ptr, dims[0..shape.len], .float32);
-    defer _ = mlx.mlx_array_free(by_row);
-    try mlx.check(mlx.mlx_multiply(&out, penalty, by_row, s));
-    return out;
+    return try mlx.newData(buf.ptr, shape, .float32);
 }
 
 /// The route picked on the logits less the penalty: an expert the cache lacks scores lower, its weight stays the
@@ -2276,23 +2284,24 @@ fn useGatherQmvDecode(self: *const Trunk, gate_qp: QuantParams, up_qp: QuantPara
 test "a verify's rows each take the layer's penalty at their own delta, whatever the logits' batch shape" {
     try mlx.requireGpu();
     const t = std.testing;
-    const s = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(s);
     var bias = expert_bias_ctrl.BiasController.init(t.allocator, .{ .layers = 1, .experts = 3, .score_kind = .pre_softmax_logit, .load_env_profile = false });
-    const penalty = try mlx.newData(&[_]f32{ 0, -0.5, -0.5 }, &.{3}, .float32);
-    defer _ = mlx.mlx_array_free(penalty);
-    const plain = try rowPenalties(&bias, penalty, 0.5, &.{ 1, 2, 3 }, s);
+    const map = [_]i32{ 0, -1, -1 };
+    const plain = try rowPenaltiesHost(t.allocator, &bias, &map, 0.5, &.{ 1, 2, 3 });
     defer _ = mlx.mlx_array_free(plain);
-    try t.expectEqualSlices(c_int, &.{3}, mlx.getShape(plain));
+    try t.expectEqualSlices(c_int, &.{ 1, 2, 3 }, mlx.getShape(plain));
+    const plain_got = mlx.mlx_array_data_float32(plain).?[0..6];
+    for (0..2) |r| {
+        try t.expectEqual(@as(f32, 0), plain_got[r * 3]);
+        for (plain_got[r * 3 + 1 ..][0..2]) |v| try t.expectApproxEqAbs(@as(f32, -0.5), v, 1e-6);
+    }
     bias.armRows(2, &.{ 0.95, 0.1 });
     var deltas: [2]f32 = undefined;
     bias.rowDeltas(0.5, &deltas);
     try t.expect(deltas[0] > 0.5 and deltas[1] < 0.5);
     for ([_][]const c_int{ &.{ 1, 2, 3 }, &.{ 2, 1, 3 } }) |shape| {
-        const out = try rowPenalties(&bias, penalty, 0.5, shape, s);
+        const out = try rowPenaltiesHost(t.allocator, &bias, &map, 0.5, shape);
         defer _ = mlx.mlx_array_free(out);
         try t.expectEqualSlices(c_int, shape, mlx.getShape(out));
-        try mlx.check(mlx.mlx_array_eval(out));
         const got = mlx.mlx_array_data_float32(out).?[0..6];
         for (deltas, 0..) |d, r| {
             try t.expectEqual(@as(f32, 0), got[r * 3]);
