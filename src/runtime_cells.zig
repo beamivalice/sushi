@@ -245,6 +245,7 @@ pub const RuntimeState = struct {
     off_ledger_resident_bytes_fn: ?*const fn () callconv(.c) u64 = null,
     loop_flag: loop_spec.LoopSpec = .{},
     lora_flag: lora_spec.LoraSpec = .{},
+    mtp_lora_flag: lora_spec.LoraSpec = .{},
     lora_model_dir_buf: [std.fs.max_path_bytes]u8 = undefined,
     lora_model_dir_len: usize = 0,
     prefix_cache_disk_flag: ?prefix_policy.DiskCacheAsk = null,

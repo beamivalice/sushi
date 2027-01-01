@@ -1172,7 +1172,9 @@ pub const Model = struct {
         var c_full = c_full_orig;
         if (!cfg.stream_mtp_head or shard.isFollower()) c_full.mtp = null;
         const c = shard.localConfig(c_full);
-        if (cfg.lora.spec.isRequested() and shard.isActive()) return error.LoraUnsupportedTarget;
+        const m5_lora_rt = @import("mistral5_lora_rt.zig");
+        const has_mtp_lora = m5_lora_rt.mtpLoraDirPath(cfg) != null;
+        if ((cfg.lora.spec.isRequested() or has_mtp_lora) and shard.isActive()) return error.LoraUnsupportedTarget;
         if (shard.isActive()) {
             tp.setPlannedSize(shard.size);
             @import("../log.zig").info("[mistral5] tensor parallel: planned rank {d}/{d} (q_heads={d}, gdp_heads={d}, hidden={d}, shared={d}, experts=[{d}..{d}))\n", .{
@@ -1198,8 +1200,8 @@ pub const Model = struct {
         try remaining.map.ensureTotalCapacity(@intCast(vision_keys.items.len));
         var bound = try schema.ModelWeights.initWithShard(a, &c_full, w, cfg.has_vision and !shard.isFollower(), streaming, shard);
         errdefer bound.deinit(a);
-        const lora_info: types.LoraRuntimeInfo = if (cfg.lora.spec.isRequested())
-            try @import("mistral5_lora_rt.zig").loadAndBind(a, std.Io.Threaded.global_single_threaded.io(), cfg, &c_full_orig, &bound, s)
+        const lora_info: types.LoraRuntimeInfo = if (cfg.lora.spec.isRequested() or has_mtp_lora)
+            try m5_lora_rt.loadAndBind(a, std.Io.Threaded.global_single_threaded.io(), cfg, &c_full_orig, &bound, s)
         else
             .{};
         const expert_stream: ?*stream_mod.StreamEngine = if (streaming) blk: {

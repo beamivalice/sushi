@@ -228,6 +228,27 @@ fn loraRefusal(vt: *const vtable.ArchVTable, config: *const model.ModelConfig, u
     return null;
 }
 
+fn mtpLoraRefusal(vt: *const vtable.ArchVTable, config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
+    if (!use.mtp_lora.isRequested()) return null;
+    if (lora_spec.mtpComboRefusal(use.mtp_lora, use.loop)) |why| return why;
+    const mt = if (config.model_type.len > 0) config.model_type else vt.model_types[0];
+    if (!vt.flags.supports_mtp_lora) {
+        return std.fmt.bufPrint(
+            &refusal_bufs_tls.get().lora,
+            "{s} does not support --mtp-lora; drop the flag",
+            .{mt},
+        ) catch "this model does not support --mtp-lora; drop the flag";
+    }
+    if (@import("../cooler_side.zig").formatGap(config)) |gap| {
+        return std.fmt.bufPrint(
+            &refusal_bufs_tls.get().lora,
+            "--mtp-lora requires a Sushi Cooler checkpoint ({s})",
+            .{gap},
+        ) catch "--mtp-lora requires a Sushi Cooler checkpoint";
+    }
+    return null;
+}
+
 fn loopRefusal(vt: *const vtable.ArchVTable, model_type: []const u8, use: LaunchFlagUse) ?[]const u8 {
     if (!vt.flags.supports_loop) {
         const flag = use.loop.firstFlagName() orelse return null;
@@ -285,6 +306,7 @@ pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]
     const tag = arch_config.tagOf(config) orelse return null;
     const vt = vtable.get(tag);
     if (loraRefusal(vt, config, use)) |r| return r;
+    if (mtpLoraRefusal(vt, config, use)) |r| return r;
     if (loopRefusal(vt, config.model_type, use)) |r| return r;
     if (vt.flags.refusal) |f| if (f(config, use)) |r| return r;
     return mtpDepthRefusal(vt, config, use);

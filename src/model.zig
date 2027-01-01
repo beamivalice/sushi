@@ -240,6 +240,7 @@ pub const LoraProbeResult = struct {
 /// and `probe_err` holds a static `@errorName(...)` slice when header probing failed).
 pub const LoraConfig = struct {
     spec: @import("lora_spec.zig").LoraSpec = .{},
+    mtp_spec: @import("lora_spec.zig").LoraSpec = .{},
     active: bool = false,
     planned_active: bool = false,
     probed: bool = false,

@@ -238,6 +238,10 @@ const shared =
     \\  --lora <dir>        Supported Cooler models only: load a non-recurrent LoRA
     \\                      adapter directory (adapter_config.json + adapter.safetensors).
     \\                      Cannot be combined with --loop.
+    \\  --mtp-lora <dir>    Supported Cooler models only: load an independent MTP-only
+    \\                      LoRA adapter directory and merge it into the MTP head weights
+    \\                      at load time (FAST6-G1 by default; SUSHI_M5_MTP_LORA_MERGE=fast6|bf16|0).
+    \\                      Can be combined with --lora; cannot be combined with --loop.
     \\  --kv-quant <mode>   KV-cache quantization scheme:
     \\                        8 — symmetric INT8 (group_size=16, FP16 scales);
     \\                          default on every model but DeepSeek-V4.1, where

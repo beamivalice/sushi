@@ -126,6 +126,16 @@ Runtime non-recurrent (`T=1`) LoRA serving on Sushi Cooler (`supports_lora`: Qwe
 | Flag | Default / range | Effect & settings twin | Status |
 |---|---|---|---|
 | `--lora <dir>` | off | Load a LoRA adapter directory (`adapter_config.json` + `adapter.safetensors`, `adapters.safetensors`, or PEFT `adapter_model.safetensors`). Isolates prefix-cache and static-bill plan keys by adapter digest. | keep |
+| `--mtp-lora <dir>` | off | Experimental (`supports_mtp_lora`: Mistral 5 on Cooler). Load an independent MTP-only LoRA adapter directory and merge it into the MTP head weights at load time (`FAST6-G1` by default via `SUSHI_M5_MTP_LORA_MERGE=fast6\|bf16\|0`, env fallback `SUSHI_M5_MTP_LORA_DIR`). Can be combined with `--lora` (distinct rank/dtype allowed); refused with `--loop*` and `--tp`; skipped cleanly when MTP is inactive (`--no-mtp`). Mixes digests into the SSD prefix-cache namespace per `(trunk_lora, mtp_lora)` pair. | experimental |
+
+**MTP LoRA adapter contract (Mistral 5):**
+
+- **Supported directory layouts:** LayerStream/Sushi native (`layerstream-sushi-wide1`: `adapter_config.json` + `adapter.safetensors`), Hugging Face PEFT (`adapter_model.safetensors`), or MLX-LM (`adapters.safetensors`).
+- **Allowed targets (`mtp_linear` + `mtp_layers.0.*`):**
+  - Core 7 dense projections (recommended for lightweight LoRA): `mtp_linear`, `mtp_layers.0.attention.qkv_proj` (or separate `wq` / `wk` / `wv`, fused on `FAST6-G1` packs), `mtp_layers.0.attention.wo`, `mtp_layers.0.shared_experts.w1`, `mtp_layers.0.shared_experts.w2`, `mtp_layers.0.routed_expert_down_proj`, `mtp_layers.0.routed_expert_up_proj`.
+  - Optional: `mtp_layers.0.gate`, `mtp_layers.0.attention.indexer.{wq_b,wk,weights_proj}`.
+- **Fail-closed validation:** rejects trunk/output keys (`output`, `blocks.*`) with `LoraUnsupportedTarget`, empty adapters with `LoraEmptyAdapter`, and overlapping MTP targets between `--lora` and `--mtp-lora` with `LoraDuplicateTensor`.
+- **Distribution invariance:** Sushi verifies drafts with lossless rejection sampling (`exactPrefix`), so `--mtp-lora` affects draft acceptance speed only and preserves the base model's output distribution.
 
 ## Tensor parallelism & adaptive serving
 

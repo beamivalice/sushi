@@ -235,6 +235,10 @@ Options:
   --lora <dir>        Supported Cooler models only: load a non-recurrent LoRA
                       adapter directory (adapter_config.json + adapter.safetensors).
                       Cannot be combined with --loop.
+  --mtp-lora <dir>    Supported Cooler models only: load an independent MTP-only
+                      LoRA adapter directory and merge it into the MTP head weights
+                      at load time (FAST6-G1 by default; SUSHI_M5_MTP_LORA_MERGE=fast6|bf16|0).
+                      Can be combined with --lora; cannot be combined with --loop.
   --qwen-gdn <32|16>  Qwen only: bits of the GatedDeltaNet recurrent state
                       between tokens (default 32 = f32; the decay gate
                       is f32 either way). 16 (bf16) halves the state in

@@ -175,6 +175,7 @@ pub const LaunchArgs = struct {
     ssd_budget_given: bool = false,
     loop: loop_spec.LoopSpec = .{},
     lora: lora_spec.LoraSpec = .{},
+    mtp_lora: lora_spec.LoraSpec = .{},
     ban_script_flag: ?script_ban.Script = null,
     kv_offload_flag: ?kv_offload_types.Mode = null,
     kv_offload_dir_flag: ?[]const u8 = null,
@@ -726,6 +727,12 @@ pub fn tryParseLaunchArgs(
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--lora: expected a LoRA adapter directory; got '{s}'", .{args[i]}) };
                     };
                 },
+                .mtp_lora => {
+                    i += 1;
+                    out.mtp_lora.dir = lora_spec.parseDir(args[i]) orelse {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--mtp-lora: expected an MTP LoRA adapter directory; got '{s}'", .{args[i]}) };
+                    };
+                },
                 .ban_script => {
                     i += 1;
                     out.ban_script_flag = script_ban.Script.parse(args[i]) orelse {
@@ -849,8 +856,14 @@ pub fn tryValidateAndFinalize(
     if (lora_spec.comboRefusal(parsed.lora, parsed.loop)) |why| {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{why}) };
     }
+    if (lora_spec.mtpComboRefusal(parsed.mtp_lora, parsed.loop)) |why| {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{why}) };
+    }
     if (parsed.lora.isRequested() and !ctx.has_run_model_dir and parsed.model_dir.len == 0) {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--lora requires --model <path> or sushi run <model>", .{}) };
+    }
+    if (parsed.mtp_lora.isRequested() and !ctx.has_run_model_dir and parsed.model_dir.len == 0) {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp-lora requires --model <path> or sushi run <model>", .{}) };
     }
     const mtp_flag = parsed.mtp_override.resolve() catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp and --no-mtp conflict; pass one", .{}) };
@@ -926,6 +939,7 @@ pub fn tryValidateAndFinalize(
 
     runtime_state.shared().loop_flag = parsed.loop;
     runtime_state.shared().lora_flag = parsed.lora;
+    runtime_state.shared().mtp_lora_flag = parsed.mtp_lora;
     server_state.shared().mcp_root = parsed.mcp_root;
     server_state.shared().mcp_root_flag = parsed.mcp_root;
     server_state.shared().mcp_root_locked = parsed.mcp_root != null;
@@ -958,6 +972,7 @@ pub fn tryValidateAndFinalize(
         .top_k_flag = parsed.top_k_flag,
         .loop = parsed.loop,
         .lora = parsed.lora,
+        .mtp_lora = parsed.mtp_lora,
         .ban_script = parsed.ban_script_flag,
         .kv_offload = parsed.kv_offload_flag,
         .kv_offload_dir = parsed.kv_offload_dir_flag,
@@ -1030,6 +1045,7 @@ pub fn pinLaunchFlags(given: struct {
     top_k_flag: ?u32 = null,
     loop: loop_spec.LoopSpec = .{},
     lora: @import("lora_spec.zig").LoraSpec = .{},
+    mtp_lora: @import("lora_spec.zig").LoraSpec = .{},
     ban_script: ?script_ban.Script = null,
     kv_offload: ?kv_offload_types.Mode = null,
     kv_offload_dir: ?[]const u8 = null,
@@ -1111,6 +1127,8 @@ pub fn pinLaunchFlags(given: struct {
     }
     if (given.lora.isRequested()) {
         locks.modelMut("loop").pin("--lora", .{});
+    } else if (given.mtp_lora.isRequested()) {
+        locks.modelMut("loop").pin("--mtp-lora", .{});
     } else if (given.loop.no_loop) {
         locks.modelMut("loop").pin("{s}", .{if (given.loop.loop_flag_given) "--loop off" else "--no-loop"});
     } else if (given.loop.enabled) {
@@ -1426,6 +1444,43 @@ test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopc
         .loop = .{ .no_loop = true, .loop_flag_given = true },
     });
     try std.testing.expectEqualStrings("--loop off", model_settings_mod.shared().launch_locks.model("loop").?.text());
+}
+
+test "launch flags: --mtp-lora parses alongside --lora, rejects empty, loop, and missing model" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const base_ctx: ValidationContext = .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
+    const saved_model_settings = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved_model_settings;
+    const saved_lora = runtime_state.shared().lora_flag;
+    const saved_mtp_lora = runtime_state.shared().mtp_lora_flag;
+    const saved_loop = runtime_state.shared().loop_flag;
+    defer {
+        runtime_state.shared().lora_flag = saved_lora;
+        runtime_state.shared().mtp_lora_flag = saved_mtp_lora;
+        runtime_state.shared().loop_flag = saved_loop;
+    }
+
+    var args = switch (tryParseLaunchArgs(a, io, &.{ "--model", "/tmp/model", "--lora", "/tmp/trunk", "--mtp-lora", "/tmp/mtp" }, 0)) {
+        .ok => |parsed| parsed,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("/tmp/trunk", args.lora.dir.?);
+    try std.testing.expectEqualStrings("/tmp/mtp", args.mtp_lora.dir.?);
+    try std.testing.expect(tryValidateAndFinalize(a, io, &args, base_ctx) == .ok);
+    try std.testing.expectEqualStrings("/tmp/mtp", runtime_state.shared().mtp_lora_flag.dir.?);
+
+    // Empty path rejected
+    try std.testing.expect(tryParseLaunchArgs(a, io, &.{ "--model", "/tmp/model", "--mtp-lora", "" }, 0) == .refused);
+
+    // Loop conflict rejected
+    var args_loop: LaunchArgs = .{ .model_dir = "/tmp/model", .mtp_lora = .{ .dir = "/tmp/mtp" }, .loop = .{ .enabled = true, .loop_flag_given = true } };
+    try std.testing.expect(tryValidateAndFinalize(a, io, &args_loop, base_ctx) == .refused);
+
+    // Missing model / run rejected, `sushi run` accepted
+    var args_nomodel: LaunchArgs = .{ .mtp_lora = .{ .dir = "/tmp/mtp" } };
+    try std.testing.expect(tryValidateAndFinalize(a, io, &args_nomodel, base_ctx) == .refused);
+    try std.testing.expect(tryValidateAndFinalize(a, io, &args_nomodel, .{ .in_process = false, .has_run_model_dir = true, .use_default_models_root = false }) == .ok);
 }
 
 test "L-47: parseMaxConcurrent enforces 1..MAX_CONCURRENT_CAP so cap + 32 cannot wrap u32" {

@@ -300,6 +300,7 @@ fn buildFlags(comptime Mod: type, comptime host_only: bool) vtable.FlagsVTable {
         .default_loop_cd_omega = if (@hasDecl(F, "supports_loop") and F.supports_loop and @hasDecl(F, "default_loop_cd_omega")) F.default_loop_cd_omega else 0,
         .probe_loop = if (@hasDecl(F, "probeLoop")) adapt(*const fn (std.Io, *ModelConfig, []const u8, bool) void, F.probeLoop) else null,
         .supports_lora = @hasDecl(F, "supports_lora") and F.supports_lora,
+        .supports_mtp_lora = @hasDecl(F, "supports_mtp_lora") and F.supports_mtp_lora,
         .probe_lora = if (@hasDecl(F, "probeLora")) adapt(*const fn (std.Io, *ModelConfig, []const u8, bool) void, F.probeLora) else null,
         .cache_geometry = if (@hasDecl(F, "cacheGeometry")) &F.cacheGeometry else null,
         .engram_kind = if (@hasDecl(F, "engramKind")) &F.engramKind else null,

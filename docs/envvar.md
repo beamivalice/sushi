@@ -86,6 +86,8 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | `SUSHI_DECODE_ASYNC_LADDER` | `src/trunk.zig`, `src/qwen4/qwen4_state.zig` | Unset: batched Qwen4 decode ladders every 4th layer, other paths serial; `0`/`off` off, `auto` every 8th, `<n>` every `n`-th | load |
 | `SUSHI_MTP_ADAPTIVE_SERIAL` | `src/mtp_policy.zig` | Default on; `0` disables the adaptive speculate-vs-serial vote at long KV | once |
 | `SUSHI_MISTRAL5_MTP_INDIRECT` | `src/mistral5/mistral5_mtp.zig` | Set to `0` for host confidence checks between solo draft steps | once |
+| `SUSHI_M5_MTP_LORA_DIR` | `src/mistral5/mistral5_lora_rt.zig` | Fallback directory path for `--mtp-lora <dir>` when the CLI flag is unset | load |
+| `SUSHI_M5_MTP_LORA_MERGE` | `src/mistral5/mistral5_lora_rt.zig` | Load-time merge mode for Mistral 5 MTP LoRA: `fast6` (default, re-encode to `FAST6-G1`), `bf16` (merge to BF16), or `0`/`off`/`none` (keep unmerged runtime LoRA) | load |
 | `SUSHI_MTP_INDIRECT` | `src/mtp_round.zig` | Set to `0` for the host decision between Qwen draft chunks | once |
 | `SUSHI_QWEN4_MTP_FC_Q8` | `src/qwen4/qwen4_common.zig` | Set to `0` to retain dense embedding and hidden draft projections | load |
 | `SUSHI_MTP_DRAFT_HEAD_BITS` | `src/mtp.zig` | Coarse rerank readout width (default `3`; `0`/`off` disables); verification is unchanged | load |

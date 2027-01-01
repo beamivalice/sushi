@@ -161,6 +161,7 @@ pub const LaunchFlagUse = struct {
     mtp_max_depth: u32 = 0,
     loop: loop_spec.LoopSpec = .{},
     lora: lora_spec.LoraSpec = .{},
+    mtp_lora: lora_spec.LoraSpec = .{},
 };
 
 /// `--help` text for one arch-only flag.

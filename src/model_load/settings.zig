@@ -279,6 +279,7 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
         .mtp_max_depth = depth_bounds.shared().active.max,
         .loop = server_state.shared().loop_flag,
         .lora = config.lora.spec,
+        .mtp_lora = config.lora.mtp_spec,
     })) |why| return .{ .err = error.LaunchFlagUnsupported, .line = why };
     switch (bills_ledger.prefillChunkBounds(buf, config)) {
         .refused => |line| return .{ .err = if (settings_resolve.chunkBounds(config).refused.fromFile()) error.PrefillChunkSettingRefused else error.LaunchFlagUnsupported, .line = line },
@@ -364,9 +365,32 @@ pub fn bindLoraForModelWith(
     }
 }
 
+/// Binds `--mtp-lora <dir>` onto `config.lora.mtp_spec` iff `mtp_lora_flag` is requested and applies
+/// to `model_dir` (`lora_model_dir.len == 0` or `sameModelDir(io, model_dir, lora_model_dir)`).
+pub fn bindMtpLoraForModelWith(
+    io: std.Io,
+    config: *ModelConfig,
+    model_dir: []const u8,
+    mtp_lora_flag: @import("../lora_spec.zig").LoraSpec,
+    lora_model_dir: []const u8,
+    loop_flag_any_given: bool,
+) void {
+    const applies = mtp_lora_flag.isRequested() and
+        (lora_model_dir.len == 0 or sameModelDir(io, model_dir, lora_model_dir));
+    if (applies) {
+        config.lora.mtp_spec = mtp_lora_flag;
+        if (!loop_flag_any_given and !config.loop.active) {
+            config.loop = .{ .baked_available = config.loop.baked_available };
+        }
+    } else if (!config.lora.active) {
+        config.lora.mtp_spec = .{};
+    }
+}
+
 pub fn bindLoraForModel(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
     const st = server_state.shared();
     bindLoraForModelWith(io, config, model_dir, st.lora_flag, st.loraModelDir(), st.loop_flag.anyFlagGiven());
+    bindMtpLoraForModelWith(io, config, model_dir, st.mtp_lora_flag, st.loraModelDir(), st.loop_flag.anyFlagGiven());
 }
 
 /// Binds `--lora` for `model_dir` and probes its manifest/safetensors headers (`arch_flags.probeLora`)
@@ -398,6 +422,7 @@ pub fn stampLoraAvailabilityWith(
 pub fn stampLoraAvailability(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
     const st = server_state.shared();
     stampLoraAvailabilityWith(io, config, model_dir, st.lora_flag, st.loraModelDir(), st.loop_flag.anyFlagGiven());
+    bindMtpLoraForModelWith(io, config, model_dir, st.mtp_lora_flag, st.loraModelDir(), st.loop_flag.anyFlagGiven());
 }
 
 /// The load lines for each setting and flag the model takes no effect from.

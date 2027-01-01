@@ -264,6 +264,18 @@ fn projectKvOnly(o: *Ops, x: Arr, w: DsaW) ![2]Arr {
     const fast6 = @import("../fast6_dense.zig");
     const fast8 = @import("../fast8_dense.zig");
     if (w.qkv_proj) |proj| {
+        if (!proj.hasLora() and proj.mode == .bf16) {
+            const w_shape = api.getShape(proj.weight);
+            if (w_shape.len == 2 and w_shape[0] > 512) {
+                const n_total = w_shape[0];
+                const w_kv = try api.slice(proj.weight, &.{ n_total - 512, 0 }, &.{ n_total, w_shape[1] }, &.{ 1, 1 });
+                defer api.free(w_kv);
+                const kv = try o.own(try @import("mistral5_mlp.zig").linear(x, w_kv));
+                const k_out = try o.contiguous(try o.slice(kv, 1, 0, 256));
+                const v_out = try o.contiguous(try o.slice(kv, 1, 256, 512));
+                return .{ k_out, v_out };
+            }
+        }
         if (!proj.hasLora() and proj.mode == .fast6_g1 and fast6.isFast6G1(proj.weight, proj.scales)) {
             const w_shape = api.getShape(proj.weight);
             const sc_shape = api.getShape(proj.scales);
@@ -313,7 +325,10 @@ fn projectQkv(o: *Ops, x: Arr, w: DsaW) ![3]Arr {
     if (o.values.len - o.count < 3) return error.GraphTooLarge;
     var qkv: [3]Arr = undefined;
     if (w.qkv_proj) |proj| {
-        const raw_joined = try fast6.linear(o.s, x, proj.weight, proj.scales, proj.k_offset);
+        const raw_joined = if (proj.mode == .bf16)
+            try @import("mistral5_mlp.zig").linear(x, proj.weight)
+        else
+            try fast6.linear(o.s, x, proj.weight, proj.scales, proj.k_offset);
         const joined = try fwd.applyLoraConsumeBase(o.s, raw_joined, x, proj.lora, null);
         defer api.free(joined);
         qkv = try @import("mistral5_mlp.zig").splitQkv(joined);

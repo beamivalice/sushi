@@ -1268,7 +1268,9 @@ fn indexPicks(o: *Ops, x: Arr, w: W.DsaW, index: Arr, p: c_int, dsa_cfg: cfg.Dsa
 
 fn projectQkv(o: *Ops, x: Arr, x_rot: ?Arr, w: W.DsaW) ![3]Arr {
     return if (w.qkv_proj) |proj| blk: {
-        const raw_joined = if (x_rot != null and !proj.hasLora())
+        const raw_joined = if (proj.mode == .bf16)
+            try mlp.linear(x, proj.weight)
+        else if (x_rot != null and !proj.hasLora())
             try fast6.linearRotated(o.s, x_rot.?, proj.weight, proj.scales)
         else
             try fast6.linear(o.s, x, proj.weight, proj.scales, proj.k_offset);

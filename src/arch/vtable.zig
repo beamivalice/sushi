@@ -127,6 +127,7 @@ pub const FlagsVTable = struct {
     default_loop_cd_omega: f32 = 0,
     probe_loop: ?*const fn (std.Io, *ModelConfig, []const u8, bool) void = null,
     supports_lora: bool = false,
+    supports_mtp_lora: bool = false,
     probe_lora: ?*const fn (std.Io, *ModelConfig, []const u8, bool) void = null,
     cache_geometry: ?*const fn (*const ModelConfig) engram_store.CacheGeometry = null,
     engram_kind: ?*const fn (*const ModelConfig) config_types.EngramKind = null,

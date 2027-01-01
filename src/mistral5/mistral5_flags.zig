@@ -30,6 +30,7 @@ fn setMtpHeadKvQuant(_: []const u8) bool {
 pub const think_rank = 1;
 pub const think_help = "Mistral 5 low|high|max (default high);\n";
 pub const supports_lora = true;
+pub const supports_mtp_lora = true;
 pub const max_verify_drafts: u32 = @import("mistral5_types.zig").mtp_depth;
 pub const kv_quant_choices = [_][]const u8{"8"};
 
@@ -116,6 +117,18 @@ pub fn refusal(config: *const ModelConfig, use: flags.LaunchFlagUse) ?[]const u8
                 "cannot load --lora '{s}': {s}",
                 .{ use.lora.dir orelse "", ename },
             ) catch "cannot load --lora adapter: header validation failed";
+        }
+    }
+    if (lora_spec.mtpComboRefusal(use.mtp_lora, use.loop)) |why| return why;
+    if (use.mtp_lora.isRequested()) {
+        const tp_rs = @import("../tp/slice_plan.zig").resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices) catch null;
+        const tp_active = (config.tp.size orelse 1) > 1 or config.tp.coord != null or config.tp.ibv_devices != null or
+            (if (tp_rs) |rs| rs.size > 1 else true);
+        if (tp_active) {
+            return "--mtp-lora is single-rank only (incompatible with --tp)";
+        }
+        if (cooler_side.formatGap(config) != null) {
+            return "--mtp-lora requires Sushi Cooler on mistral5; drop --mtp-lora";
         }
     }
     return null;

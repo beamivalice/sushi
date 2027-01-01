@@ -419,9 +419,14 @@ pub fn prepareServeEnv(
         log.err("--lora requires --model <path> or sushi run <model>\n", .{});
         return error.RefusalLogged;
     }
+    if (launch.mtp_lora.isRequested() and launch.model_dir.len == 0) {
+        log.err("--mtp-lora requires --model <path> or sushi run <model>\n", .{});
+        return error.RefusalLogged;
+    }
     runtime_state.shared().loop_flag = launch.loop;
     runtime_state.shared().lora_flag = launch.lora;
-    runtime_state.shared().setLoraModelDir(if (launch.lora.isRequested()) launch.model_dir else "");
+    runtime_state.shared().mtp_lora_flag = launch.mtp_lora;
+    runtime_state.shared().setLoraModelDir(if (launch.lora.isRequested() or launch.mtp_lora.isRequested()) launch.model_dir else "");
     effort_mod.shared().think_effort_flag = if (launch.run_opts.think == .effort) launch.run_opts.think.effort else null;
     if (!hosted) model_settings_mod.loadEffortTables(allocator, io);
     if (launch.prompt) |text| {
@@ -516,6 +521,9 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
     log.info("[args] model: {s}\n", .{launch.model_dir});
     if (launch.lora.dir) |lora_dir| {
         log.info("[args] lora: {s}\n", .{lora_dir});
+    }
+    if (launch.mtp_lora.dir) |mtp_lora_dir| {
+        log.info("[args] mtp-lora: {s}\n", .{mtp_lora_dir});
     }
     if (launch.alias_flag) |alias| {
         log.info("[args] alias: {s}\n", .{alias});
