@@ -24,6 +24,34 @@ const Layer = hy4_weights.Layer;
 
 /// A sparse layer's store grows by this fraction of its rows (`row_store`): the slack the state bill counts.
 pub const rows_grow_div: usize = 16;
+pub const initial_decode_slack: usize = 512;
+pub const incremental_step: usize = 4096;
+
+pub fn initialReserveGoal(prompt_len: usize, end_bound: usize) usize {
+    return @min(end_bound, prompt_len +| initial_decode_slack);
+}
+
+pub fn incrementalReserveGoal(current_pos: usize, add_rows: usize, end_bound: usize, current_cap: usize) usize {
+    const need = current_pos +| add_rows;
+    if (need == 0) return 0;
+    const target = need +| initial_decode_slack;
+    const goal = if (target <= incremental_step)
+        std.math.ceilPowerOfTwo(usize, @max(target, @min(current_cap *| 2, incremental_step))) catch unreachable
+    else
+        std.mem.alignBackward(usize, target +| (incremental_step - 1), incremental_step);
+    const stepped = @max(need, goal);
+    return if (end_bound >= need) @min(end_bound, stepped) else stepped;
+}
+
+pub fn minSparseRowCap(req_: ReqConst, n_layers: usize, layers: *const [max_layers]Layer) usize {
+    var cap: usize = std.math.maxInt(usize);
+    for (req_.state[0..n_layers], layers[0..n_layers]) |*st, *layer| {
+        if (layer.indexer == null) continue;
+        const sp = st.asSparseConst() orelse return 0;
+        cap = @min(cap, (sp.rows orelse return 0).cap);
+    }
+    return if (cap == std.math.maxInt(usize)) 0 else cap;
+}
 
 /// Exact `sym_i8_gs16` group size matching `src/kernels/dsv41/dsv41_pack_sym_i8.metal`.
 pub const sym_i8_group_size: u32 = hy4_latent.group_size;
@@ -824,18 +852,16 @@ pub fn reserveStoresAndBlocks(env: KvEnv, req_: ReqMut, reach: usize) !void {
     };
     // A selection past the threshold reads `group_topk` groups of `ratio` rows (`hy4_index.pick`): its picks' blocks.
     const width: c_int = @intCast(c.indexer.group_topk * g);
-    for (req_.picks_fixed[0..c.layers], 0..) |*pf, l| if (env.layers[l].indexer != null and pf[0] == null) {
-        pf[0] = (try tensor_pages.ringBuffer(&.{width}, .uint32, env.s)).array;
-        pf[1] = (try tensor_pages.ringBuffer(&.{ 1, width }, .bool_, env.s)).array;
+    for (req_.picks_fixed[0..c.layers], 0..) |*pf, l| if (env.layers[l].indexer != null) {
+        if (pf[0] == null) pf[0] = (try tensor_pages.ringBuffer(&.{width}, .uint32, env.s)).array;
+        if (pf[1] == null) pf[1] = (try tensor_pages.ringBuffer(&.{ 1, width }, .bool_, env.s)).array;
     };
     const jcap = @max(env.journal_rows_cap, fwd.verify_rows_max);
     if (req_.rows_streams.* == null) req_.rows_streams.* = (try tensor_pages.ringBuffer(&.{ jcap, @intCast(c.hc_mult), @intCast(c.dim) }, .float32, env.s)).array;
     for (0..c.layers) |l| if (env.layers[l].indexer != null) {
         if (req_.key_journal[l] == null) req_.key_journal[l] = (try tensor_pages.ringBuffer(&.{ jcap, @intCast(c.indexer.head_dim) }, .float32, env.s)).array;
-        if (req_.picks_rows[l][0] == null) {
-            req_.picks_rows[l][0] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .uint32, env.s)).array;
-            req_.picks_rows[l][1] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .bool_, env.s)).array;
-        }
+        if (req_.picks_rows[l][0] == null) req_.picks_rows[l][0] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .uint32, env.s)).array;
+        if (req_.picks_rows[l][1] == null) req_.picks_rows[l][1] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .bool_, env.s)).array;
     };
     // A drafting request's round marks the state before its verify (`mark`).
     try smallBlocks(env, req_, req_.mark_fixed);
@@ -1059,33 +1085,41 @@ pub fn rollbackFrom(env: KvEnv, req_: ReqMut, p: Back, for_rows: usize, mutated:
             req_.releasePoint(&q);
         } else i += 1;
     }
-    // A reserved request keeps its reservation (`reserveFor`): the stores are cut back only past it.
+    // A prefix rewind replaces the old request's reach. Verify replay passes its full reserve.
+    if (for_rows > 0) req_.reach.* = @min(req_.reach.*, for_rows);
     const keep = @max(for_rows, req_.reach.*);
+    if (keep > 0 and !storesExceed(env, req_.asConst(), keep)) return;
+    const owned = api.engine.widePhase();
+    defer owned.end();
+    const cap = api.engine.uncapped();
+    defer api.engine.capped(cap);
+    var trimmed = false;
+    try trimStores(env, req_, keep, &trimmed);
+}
+
+/// Live points own fixed snapshots and offsets into the retained prefix, never the spare rows.
+pub fn trimStores(env: KvEnv, req_: ReqMut, keep: usize, trimmed: *bool) !void {
+    const pooled = keep / env.config.indexer.group;
     const rows_billed = if (keep > 0) row_store.capBound(keep, rows_grow_div) else 0;
-    const pooled_billed = if (keep / g > 0) row_store.capBound(keep / g, rows_grow_div) else 0;
-    var need_trim = false;
-    for (req_.state[0..n], 0..) |*st, l| if (env.layers[l].indexer != null) {
-        const sp = st.asSparseConst() orelse continue;
-        if (sp.rows) |r| if (!r.fitsBill(rows_billed, env.s)) {
-            need_trim = true;
-            break;
+    const pooled_billed = row_store.capBound(pooled, rows_grow_div);
+    for (req_.state[0..env.config.layers]) |*st| {
+        const sp = st.asSparse() orelse continue;
+        if (sp.rows) |*rows| if (!rows.fitsBill(rows_billed, env.s)) {
+            // Resize via `reserveRows` (async on Cooler) instead of `Store.trim`'s per-plane `mlx_array_eval`
+            // so parking one seat never stalls active decoders on other seats; `parkState` drains once idle.
+            if (keep > 0) try rows.reserveRows(keep, env.s) else try rows.trim(env.s);
+            trimmed.* = true;
         };
-        if (sp.pooled) |r| if (!r.fitsBill(pooled_billed, env.s)) {
-            need_trim = true;
-            break;
-        };
-    };
-    if (need_trim) {
-        // The stores are the request's own, cut to its bill: the cut passes a closed pool, as `reserveFor` does.
-        const owned = api.engine.widePhase();
-        defer owned.end();
-        const cap = api.engine.uncapped();
-        defer api.engine.capped(cap);
-        for (req_.state[0..n], 0..) |*st, l| if (env.layers[l].indexer != null) {
-            const sp = st.asSparse() orelse continue;
-            if (sp.rows) |*r| if (!r.fitsBill(rows_billed, env.s)) try r.trim(env.s);
-            if (sp.pooled) |*r| if (!r.fitsBill(pooled_billed, env.s)) try r.trim(env.s);
-        };
+        if (sp.pooled) |*rows| {
+            if (pooled == 0) {
+                if (rows.cap > 0) trimmed.* = true;
+                rows.deinit();
+                sp.pooled = null;
+            } else if (!rows.fitsBill(pooled_billed, env.s)) {
+                try rows.reserveRows(pooled, env.s);
+                trimmed.* = true;
+            }
+        }
     }
 }
 

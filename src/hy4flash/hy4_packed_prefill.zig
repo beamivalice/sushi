@@ -333,7 +333,8 @@ pub fn forwardPrefillRows(xfm: *trunk.Trunk, tokens: []const Arr, ctxs: []const 
         const lent = m.lend(g.request);
         defer lent.end();
         if (ctx.cache.step == 0) try @import("arch.zig").resetColdRequest(m, g.request, ctx.cache.config);
-        try m.reserveFor(@max(g.request.reach, ctx.cache.end_tokens, g.request.pos + g.ids.len));
+        const goal = m.forwardReserveGoal(g.request, ctx.cache.end_tokens, g.ids.len);
+        if (goal > 0) try m.reserveFor(goal);
         if (m.logits_fixed[0] != null) try m.makeRequestLogits(g.request);
     }
     if (xfm.expert_stream) |engine| engine.beginForward();

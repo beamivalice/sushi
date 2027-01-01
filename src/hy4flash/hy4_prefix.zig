@@ -132,13 +132,20 @@ pub const rollbackLive = P.rollbackLive;
 pub const captureKept = P.captureKept;
 pub const capture = P.capture;
 pub const pack = P.pack;
-pub const reserveRequest = P.reserveRequest;
 pub const restore = P.restore;
 pub const restoreEntry = P.restoreEntry;
 pub const diskLayoutKey = P.diskLayoutKey;
 pub const restoreDiskInto = P.restoreDiskInto;
 pub const restoreDisk = P.restoreDisk;
 pub const planDiskRestore = P.planDiskRestore;
+
+pub fn reserveRequest(m: State, prompt: usize, max_tokens: u64, past_end: u64) !void {
+    const end = trunk.KVCache.requestEnd(prompt, max_tokens, prompt +| max_tokens, past_end);
+    const r = try m.liveReq();
+    r.end_bound = end;
+    const goal = hy4_kv.initialReserveGoal(prompt, end);
+    if (goal >= r.pos) try m.reserveFor(goal) else r.reach = goal;
+}
 
 /// The SSD tier stores Hy4.1's points as records over their tokens (`sym_i8_gs16` or BF16),
 /// split as DeepSeek's are: a point's small state in its own file, its rows in segments of `row_span` tokens.

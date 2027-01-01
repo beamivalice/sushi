@@ -133,6 +133,8 @@ pub const Request = struct {
     journal_rows: usize = 0,
     live_points: std.ArrayList(Point) = .empty,
     reach: usize = 0,
+    /// Joined ticks have no ForwardCtx. Keep their admission bound separate from allocated reach.
+    end_bound: usize = 0,
     version: u64 = 0,
     epoch: u64 = 0,
     mark_fixed: [max_layers][hy4_kv.point_arrays]?Arr = @splat(@splat(null)),
@@ -238,6 +240,56 @@ pub const Request = struct {
         };
     }
 
+    pub fn needsReserve(self: *const Request, need: usize) bool {
+        return self.needsReserveFor(self.model orelse return true, need);
+    }
+
+    fn smallBlocksMissing(blocks: *const [max_layers][hy4_kv.point_arrays]?Arr, m: *const Model, scaled: bool) bool {
+        const g = m.config.indexer.group;
+        for (blocks[0..m.config.layers], 0..) |slots, l| {
+            if (m.layers[l].indexer != null) {
+                if (g > 1 and slots[4] == null) return true;
+            } else {
+                if (slots[0] == null or slots[1] == null or (scaled and slots[2] == null)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn needsReserveFor(self: *const Request, m: *const Model, need: usize) bool {
+        const g = m.config.indexer.group;
+        const scaled = self.kv.scheme != .off;
+        if (m.keep_hidden) {
+            if (self.hidden_fixed == null or self.rows_streams == null or self.mark_hidden == null) return true;
+            for (self.point_hidden) |h| if (h == null) return true;
+            if (smallBlocksMissing(&self.mark_fixed, m, scaled)) return true;
+        }
+        for (self.state[0..m.config.layers], 0..) |*st, l| {
+            if (m.layers[l].indexer != null) {
+                const sp = st.asSparseConst() orelse return true;
+                if (sp.rows == null or sp.rows.?.cap < need or (g > 1 and sp.open_buf == null)) return true;
+                if (need / g > 0 and (sp.pooled == null or sp.pooled.?.cap < need / g)) return true;
+                if (m.keep_hidden) {
+                    if (self.key_journal[l] == null) return true;
+                    for (0..2) |i| if (self.picks_fixed[l][i] == null or self.picks_rows[l][i] == null) return true;
+                }
+            } else {
+                const sl = st.asSlidingConst() orelse return true;
+                if (sl.c == null or sl.k_pe == null or (scaled and sl.c_scales == null)) return true;
+            }
+        }
+        for (&self.point_fixed) |*slot| if (smallBlocksMissing(slot, m, scaled)) return true;
+        return false;
+    }
+
+    pub fn reserveGoal(self: *const Request, m: *const Model, add_rows: usize, end_bound: usize) usize {
+        const cap = hy4_kv.minSparseRowCap(self.kvConst(), m.config.layers, &m.layers);
+        const goal = hy4_kv.incrementalReserveGoal(self.pos, add_rows, end_bound, cap);
+        // When triggered only by a missing fixed block on an already-sized store, avoid shrinking it.
+        if (self.reach > goal and cap >= self.reach and (end_bound == 0 or self.reach <= end_bound)) return self.reach;
+        return goal;
+    }
+
     pub fn deinit(self: *Request) void {
         if (self.tp_led) {
             self.tp_led = false;
@@ -267,6 +319,7 @@ pub const Request = struct {
         self.history.clearRetainingCapacity();
         self.pos = 0;
         self.reach = 0;
+        self.end_bound = 0;
         self.rows_base = 0;
         if (self.last_hidden) |h| api.free(h);
         self.last_hidden = null;
@@ -578,16 +631,38 @@ pub const Model = struct {
     pub fn takeSeat(self: *Model, r: *Request, i: usize) void {
         self.dropAhead();
         arch_seats.swapTake(Request, Model, Arr, self.seats, &self.seat_clock, self.bound, self, r, i);
+        r.end_bound = 0;
         r.swapMrope(&self.seats[i].req);
     }
 
-    /// `r`'s request ended: what it holds parks on its seat for the conversation's next turn, reserve included (the
-    /// next turn grows or cuts it to its own, and admission cuts it first when it needs room,
-    /// `hy4_prefix.releaseSeats`), and `r` takes back the empty request it left there. A request with no seat keeps
-    /// its state, which its `reset` frees.
+    pub fn trimReserve(self: *Model, r: *Request) void {
+        _ = self.trimReserveChanged(r);
+    }
+
+    fn trimReserveChanged(self: *Model, r: *Request) bool {
+        if (r.pos == 0 or r.verify != null or r.marked) return false;
+        r.reach = @min(r.reach, r.pos);
+        const had = api.prefix_compat.errorPending();
+        defer api.prefix_compat.dropLatchedErrorUnless(had);
+        const cap = api.engine.uncapped();
+        defer api.engine.capped(cap);
+        const owned = api.engine.widePhase();
+        defer owned.end();
+        var trimmed = false;
+        hy4_kv.trimStores(self.kvEnv(), r.kvMut(), r.pos, &trimmed) catch |e|
+            log.warn("[hy4-prefix] could not trim parked stores: {s}\n", .{@errorName(e)});
+        return trimmed;
+    }
+
     pub fn parkSeat(self: *Model, r: *Request) void {
+        _ = self.parkSeatTrimmed(r);
+    }
+
+    /// Leave the conversation on its seat. The scheduler drains freed buffers once other seats are idle.
+    pub fn parkSeatTrimmed(self: *Model, r: *Request) bool {
         self.dropAhead();
-        const seat_idx = r.seat orelse return;
+        const seat_idx = r.seat orelse return false;
+        var trimmed = false;
         std.debug.assert(self.seats[seat_idx].holder == r);
         // Under TP, Rank 1 drops per-request state on `dropReq`, so never park KV state across turns on Rank 0 seats.
         if (self.tp_shard != null) {
@@ -614,9 +689,12 @@ pub const Model = struct {
             r.reset();
         } else if (r.pos == 0) {
             r.reset();
+        } else {
+            trimmed = self.trimReserveChanged(r);
         }
         arch_seats.swapPark(Request, Arr, self.seats, &self.seat_clock, &self.bound, r);
         r.swapMrope(&self.seats[seat_idx].req);
+        return trimmed;
     }
 
     /// True when `r` is the parked backing `Request` of one of `self.seats` (not a live slot request holding it).
@@ -2002,6 +2080,14 @@ pub const Model = struct {
         return hy4_kv.storesExceed(self.kvEnv(), self.reqConst().kvConst(), reach);
     }
 
+    pub fn forwardReserveGoal(self: *Model, r: *Request, end_tokens: usize, add_rows: usize) usize {
+        if (end_tokens > 0) r.end_bound = end_tokens;
+        const bound = if (end_tokens > 0) end_tokens else r.end_bound;
+        if (self.plans == null and bound == 0) return 0;
+        if (!r.needsReserveFor(self, r.pos +| add_rows)) return 0;
+        return r.reserveGoal(self, add_rows, bound);
+    }
+
     pub fn reserveFor(self: *Model, reach: usize) !void {
         const req_ = self.req();
         try hy4_kv.reserveStoresAndBlocks(self.kvEnv(), req_.kvMut(), reach);
@@ -2121,7 +2207,7 @@ pub const Model = struct {
         const n = self.config.layers;
         const arrays = hy4_kv.heldBlocks(n, &req_.mark_fixed, &mk.held);
         // A verify's rollback stays inside its request, whose reservation stands (`reach`): nothing to trim.
-        try self.rollbackFrom(.{ .pos = mk.pos, .arrays = arrays[0..n], .hidden = if (mk.hidden) req_.mark_hidden else null, .open_rows = mk.open[0..n], .ring_span = mk.span > 0 }, req_.pos);
+        try self.rollbackFrom(.{ .pos = mk.pos, .arrays = arrays[0..n], .hidden = if (mk.hidden) req_.mark_hidden else null, .open_rows = mk.open[0..n], .ring_span = mk.span > 0 }, @max(req_.pos, req_.reach));
         if (replay.len > 0) api.free(try @import("hy4_plan.zig").run(self, replay, null, .none));
     }
 
