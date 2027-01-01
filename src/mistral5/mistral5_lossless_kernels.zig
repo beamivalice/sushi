@@ -956,6 +956,28 @@ test "mistral5 ragged NAX prefill matches CPU across 64-column tiles and windows
 
 test "mistral5 lossless m5_scale guards E8M0 NaN sentinel 0xFF" {
     try std.testing.expect(std.mem.indexOf(u8, decoder_header, "(v==255u)?NAN:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nax_source, "m5_load_scale(") != null);
+}
+
+test "mistral5 ragged naxGemmConfig matches Nano, Flash, partial-64, and short-wave geometry" {
+    const nano_up = try naxGemmConfig(true, 768, 4096, 3072, 4096, 320, 12, 10, 16.0);
+    try std.testing.expectEqual([3]c_int{ 48 * 128, 12, 1 }, nano_up.grid);
+    try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, nano_up.group);
+    try std.testing.expectEqual(@as(c_int, 4096), nano_up.out_shapes[0][1]);
+    try std.testing.expectEqual(@as(c_int, 128), nano_up.out_shapes[1][1]);
+    try std.testing.expectEqual(@as(c_int, 1), nano_up.out_shapes[2][0]);
+
+    const flash_dn = try naxGemmConfig(false, 1536, 7168, 1536, 1536, 640, 20, 10, 16.0);
+    try std.testing.expectEqual([3]c_int{ 24 * 128, 20, 1 }, flash_dn.grid);
+    try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, flash_dn.group);
+    try std.testing.expectEqual(@as(c_int, 1), flash_dn.out_shapes[0][0]);
+    try std.testing.expectEqual(@as(c_int, 1536), flash_dn.out_shapes[2][1]);
+
+    // Non-64-aligned partial tile widths (32, 96, 160) round up by 64-col tiles at 128 threads/TG.
+    const partial_up = try naxGemmConfig(true, 96, 160, 160, 160, 17, 4, 1, 16.0);
+    try std.testing.expectEqual([3]c_int{ 3 * 128, 4, 1 }, partial_up.grid);
+    try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, partial_up.group);
+    try std.testing.expectEqual(@as(c_int, 1), partial_up.targs[0].value.int);
 }
 
 test "mistral5 grouped decode preserves bit-exact parity for count 1, 2, 3, 4, 5, 8" {
@@ -1359,6 +1381,7 @@ test "mistral5 lossless non-NAX smat multi-block prefetch and non-mult-64 N bit-
 
 test "mistral5 ragged NAX down projection tiles match exact CPU sums" {
     const lut_nib = [_]i32{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    if (!@import("sushi_device").current().has(.matrix_g17)) return;
     try api.requireGpu();
     const was = api.engine.enabled;
     api.engine.enabled = true;
@@ -1572,6 +1595,7 @@ test "mistral5 ragged NAX down projection tiles match exact CPU sums" {
 
 test "mistral5 ragged NAX fused up tiles match distinct CPU columns and requant" {
     const lut_nib = [_]i32{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    if (!@import("sushi_device").current().has(.matrix_g17)) return;
     try api.requireGpu();
     const was = api.engine.enabled;
     api.engine.enabled = true;
@@ -1656,7 +1680,7 @@ test "mistral5 ragged NAX fused up tiles match distinct CPU columns and requant"
     const mode_zero = [_]u8{ 0, 0, 0, 0 };
     const modes_u = try api.newData(&mode_zero, &.{E}, .uint8);
     defer api.free(modes_u);
-    const off_u = try api.newData(&[_]u32{ 0, @intCast(max_h * blocks_in), @intCast(2 * max_h * blocks_in), @intCast(3 * max_h * blocks_in), @intCast(4 * max_h * blocks_in) }, &.{E + 1}, .uint32);
+    const off_u = try api.newData(&[_]u32{ 0, @intCast(max_h * blocks_in), @intCast(2 * max_h * blocks_in), @intCast(3 * max_h * blocks_in) }, &.{E}, .uint32);
     defer api.free(off_u);
     const zeros32: [E + 1]u32 = @splat(0);
     const zeros_u32 = try api.newData(&zeros32, &.{@intCast(E + 1)}, .uint32);

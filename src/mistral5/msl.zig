@@ -682,7 +682,7 @@ pub const lossless = struct {
         \\bool wvalid=wrow<N;
         \\uint scol=tid&63, st=tid>>6, scale_row=tile+scol;
         \\uint padding=meta.mode==2?scale_row*((4-blocks%4)%4):0;
-        \\uint origin=(meta.mode==2 && scale_row<N)?row_base[meta.roff+scale_row]:0;
+        \\uint origin=(blocks && meta.mode==2 && scale_row<N)?row_base[meta.roff+scale_row]:0;
         \\for(uint k=0;k<blocks;k+=2){
         \\    uint buf=(k>>1)&1;
         \\    #pragma clang loop unroll(full)
@@ -694,10 +694,9 @@ pub const lossless = struct {
         \\        *(threadgroup uint4*)(ws_tg[buf][t]+lcol*32+lqhalf*16)=up;
         \\    }
         \\    if(scale_row<N && k+st<blocks){
-        \\        uint eb=m5_decode_ue8m0_scale_hoisted(meta,scale_row*blocks+k+st,padding,origin,scales,scales,esc_idx,esc_val);
-        \\        exps[buf][st][scol]=as_type<float>(eb?(eb<<23):0x00400000u);
+        \\        exps[buf][st][scol]=m5_load_scale(meta,scale_row*blocks+k+st,padding,origin,scales,esc_idx,esc_val);
         \\    } else
-        \\        exps[buf][st][scol]=as_type<float>(0x00400000u);
+        \\        exps[buf][st][scol]=0.0f;
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    if(m>=live) continue;
         \\    #pragma clang loop unroll(full)
