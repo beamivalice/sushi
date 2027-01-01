@@ -95,6 +95,19 @@ pub const State = struct {
         }
     };
 
+    /// A null id ends the whole session. A duplicate drop must not drain an idle pool again.
+    pub fn removeFollowers(self: *State, allocator: std.mem.Allocator, rid: ?u64, comptime drain: fn (?*hy4_model.Model) void) void {
+        if (rid) |id| {
+            var removed = self.follower_reqs.fetchRemove(id) orelse return;
+            removed.value.deinit(self.model, allocator);
+            if (self.follower_reqs.count() != 0) return;
+        } else {
+            if (self.follower_reqs.count() == 0) return;
+            self.clearFollowerReqs(allocator);
+        }
+        drain(self.model);
+    }
+
     pub fn clearFollowerReqs(self: *State, allocator: std.mem.Allocator) void {
         var it = self.follower_reqs.valueIterator();
         while (it.next()) |fr| fr.deinit(self.model, allocator);

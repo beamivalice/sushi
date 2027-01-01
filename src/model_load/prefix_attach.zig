@@ -214,7 +214,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             const hc = &entry.prefix_cache.?;
             var ssd_idle_mem: u64 = 0;
             const budget = if (p.mem_resolver) |resolve|
-                control_plane.callMemResolver(resolve, config, ram_ask.bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &ssd_idle_mem)
+                control_plane.callMemResolver(resolve, config, ram_ask.bytes, .{ .exclude_bytes = if (seats_ram) @import("../arch/sched_parked.zig").parkedBesideLive(entry) else hc.residentBytes(), .quiet = true }, &ssd_idle_mem)
             else
                 ram_ask.bytes;
             if (seats_ram) {
@@ -226,7 +226,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             }
             hc.qsa_history_required = traits.qsa_history_required;
             hc.cp_thin = traits.ram_cp_thin;
-            static_bill.syncParked(entry);
+            if (!seats_ram) static_bill.syncParked(entry);
         } else if (mode == .rearm and kvp_disk_only) {
             const hc = &entry.prefix_cache.?;
             hc.clearRamEntries("offloaded KV now uses SSD sidecars");
@@ -312,6 +312,13 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
         // it defaults to 0 (unlimited) and multi-turn entries grow unbounded.
         entry.prefix_cache.?.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(config, p.ssm_checkpoint_max);
         entry.prefix_cache.?.lean_points = prefix_arch.leanPoints(config);
+        if (mode == .rearm and seats_ram) {
+            // Evict only once the rearmed tier is fully armed (writer, ssd_first, checkpoint limits).
+            const turn = arch_handle.turnFor(entry.handle, entry.config);
+            defer turn.end();
+            control_plane.enforceSeatBudget(entry);
+            static_bill.syncParked(entry);
+        }
     } else if (entry.prefix_cache == null) {
         entry.ssm_checkpoint_stride = 0;
         config.prefix_cache.setRamActive(false);

@@ -2124,15 +2124,49 @@ test "hy4 KV rollback cuts stale reach and parked seats keep only live rows" {
     r.state[0].sparse.pooled.?.used = 64;
     r.state[0].sparse.pooled.?.cap = 2048;
     r.reach = 8192;
+    m.keep_hidden = true;
+    r.hidden_fixed = api.none;
+    r.rows_streams = api.none;
+    r.mark_hidden = api.none;
+    r.mark_fixed[0][4] = api.none;
+    r.key_journal[0] = api.none;
+    r.picks_fixed[0] = .{ api.none, api.none };
+    r.picks_rows[0] = .{ api.none, api.none };
+    for (&r.point_hidden) |*h| h.* = api.none;
+    r.point_take[9] = 7;
     m.parkSeat(&r);
     const parked = &m.seats[0].req;
     try testing.expect(parked.holdsPoint(&point));
+    for (parked.point_fixed, parked.point_hidden, 0..) |slot, h, i| {
+        try testing.expectEqual(i == 0 or i == 9, slot[0][4] != null);
+        try testing.expectEqual(i == 0 or i == 9, h != null);
+    }
+    parked.releasePoint(&.{ .slot = 9, .take = 7, .pos = 256 });
+    m.trimReserve(parked);
+    try testing.expect(parked.point_fixed[9][0][4] == null and parked.point_hidden[9] == null);
+    try testing.expect(parked.point_fixed[0][0][4] != null);
+    try testing.expect(parked.hidden_fixed != null);
+    try testing.expect(parked.mark_hidden == null and parked.mark_fixed[0][4] == null);
+    try testing.expect(parked.rows_streams == null and parked.key_journal[0] == null);
+    try testing.expect(parked.picks_fixed[0][0] == null and parked.picks_rows[0][1] == null);
     try testing.expectEqual(256, parked.reach);
     try testing.expectEqual(store.capBound(256, kv.rows_grow_div), parked.state[0].sparse.rows.?.cap);
     try testing.expectEqual(store.capBound(64, kv.rows_grow_div), parked.state[0].sparse.pooled.?.cap);
 
     m.takeSeat(&r, 0);
     try testing.expectEqual(@as(usize, 0), r.end_bound);
+    try testing.expect(r.needsReserve(256));
+    const HostBuffers = struct {
+        pub fn like(_: api.Arr, _: api.Stream) !api.Arr {
+            return api.none;
+        }
+        pub fn ring(_: []const c_int, _: api.Dtype, _: api.Stream) !api.Arr {
+            return api.none;
+        }
+    };
+    try kv.reserveFixed(HostBuffers, m.kvEnv(), r.kvMut());
+    try testing.expect(!r.needsReserve(256));
+    try testing.expect(r.holdsPoint(&point));
     r.pos = 3;
     r.state[0].sparse.rows.?.used = 3;
     r.state[0].sparse.pooled.?.used = 0;
@@ -2144,4 +2178,54 @@ test "hy4 KV rollback cuts stale reach and parked seats keep only live rows" {
     try testing.expect(parked.state[0].sparse.pooled == null);
     m.takeSeat(&r, 0);
     try testing.expect(!m.parkSeatTrimmed(&r));
+
+    const a = testing.allocator;
+    parked.history = .empty;
+    defer parked.history.deinit(a);
+    var live: prefix.Live = .{ .gpa = a };
+    defer live.deinit(a);
+    try parked.history.append(a, 42);
+    try live.tokens.append(a, 42);
+    parked.reset();
+    live.clear(&m);
+    try testing.expect(parked.history.capacity > 0 and live.tokens.capacity > 0);
+    try parked.history.ensureTotalCapacity(a, 65536);
+    try live.tokens.ensureTotalCapacity(a, 65536);
+    m.dropSeat(0);
+    live.clear(&m);
+    try testing.expectEqual(0, parked.history.capacity);
+    try testing.expectEqual(0, live.tokens.capacity);
+}
+
+test "hy4 follower drop drains once on the last removal and on bulk cleanup" {
+    const State = @import("hy4_state.zig").State;
+    const hm = @import("hy4_model.zig");
+    const Drain = struct {
+        var count: usize = 0;
+        fn run(_: ?*hm.Model) void {
+            count += 1;
+        }
+    };
+    Drain.count = 0;
+    const a = testing.allocator;
+    var st: State = .{};
+    defer st.follower_reqs.deinit(a);
+    defer st.clearFollowerReqs(a);
+    for (0..2) |i| {
+        const req = try a.create(hm.Request);
+        req.* = .{};
+        try st.follower_reqs.put(a, i, .{ .req = req });
+    }
+    st.removeFollowers(a, 1, Drain.run);
+    st.removeFollowers(a, 1, Drain.run);
+    try testing.expectEqual(0, Drain.count);
+    st.removeFollowers(a, 0, Drain.run);
+    st.removeFollowers(a, 0, Drain.run);
+    try testing.expectEqual(1, Drain.count);
+    const req = try a.create(hm.Request);
+    req.* = .{};
+    try st.follower_reqs.put(a, 2, .{ .req = req });
+    st.removeFollowers(a, null, Drain.run);
+    try testing.expectEqual(2, Drain.count);
+    try testing.expectEqual(0, st.follower_reqs.count());
 }

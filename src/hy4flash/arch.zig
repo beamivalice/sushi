@@ -439,6 +439,15 @@ fn followerGetOrCreateReq(gpa: std.mem.Allocator, cfg: *const Config, st: *State
     return gop.value_ptr;
 }
 
+fn drainFollower(model: ?*@import("hy4_model.zig").Model) void {
+    const m = model orelse return;
+    if (!api.streamIsGpu(m.s)) return;
+    const scope = api.enter(m.s);
+    defer scope.end();
+    api.engine.close();
+    api.engine.trim();
+}
+
 fn hy4FollowerOps() hy4_tp.RuntimeOps {
     const hy4_model = @import("hy4_model.zig");
     const hy4_plan = @import("hy4_plan.zig");
@@ -461,7 +470,9 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
         }
         fn onResetCache(raw: *anyopaque) anyerror!void {
             const xfm = selfOf(raw);
-            hy4_state.of(xfm).clearFollowerReqs(xfm.allocator);
+            const st = hy4_state.of(xfm);
+            st.clearFollowerReqs(xfm.allocator);
+            defer drainFollower(st.model);
             return resetCache(xfm) catch |err| logFollowerErr("onResetCache", err);
         }
         fn onRunTokens(raw: *anyopaque, rid: u64, ids_u32: []const u32, pos: u32) anyerror!void {
@@ -643,11 +654,7 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
         }
         fn onDropReq(raw: *anyopaque, rid: u64) void {
             const xfm = selfOf(raw);
-            const st = hy4_state.of(xfm);
-            if (st.follower_reqs.fetchRemove(rid)) |kv| {
-                var fr = kv.value;
-                fr.deinit(st.model, xfm.allocator);
-            }
+            hy4_state.of(xfm).removeFollowers(xfm.allocator, rid, drainFollower);
         }
     };
     return .{
@@ -666,10 +673,12 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
 
 /// Tensor-parallel follower loop connected exclusively through `tp.runFollower(FollowerContract)`.
 pub fn followLoop(xfm: Model) !void {
+    defer hy4_state.of(xfm).removeFollowers(xfm.allocator, null, drainFollower);
     return hy4_tp.runFollowerWithOps(xfm.allocator, @ptrCast(xfm), hy4FollowerOps(), false);
 }
 
 pub fn followUntilWarmDone(xfm: Model) !void {
+    defer hy4_state.of(xfm).removeFollowers(xfm.allocator, null, drainFollower);
     return hy4_tp.runFollowerWithOps(xfm.allocator, @ptrCast(xfm), hy4FollowerOps(), true);
 }
 
