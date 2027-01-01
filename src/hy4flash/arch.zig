@@ -2329,3 +2329,22 @@ test "hy4 follower: getOrCreateReq removes map entry on request allocation failu
     try @import("../test_expect.zig").expectError(error.OutOfMemory, followerGetOrCreateReq(fail.allocator(), &cfg, &st, 42));
     try testing.expectEqual(@as(usize, 0), st.follower_reqs.count());
 }
+
+test "hy4: short turns reserve only the next block and grow across a verify boundary" {
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var c = try config_file.parseText(config_file.release_config);
+    c.layers = 1;
+    var m = testDummyModel(c);
+    defer m.own.deinit();
+    m.s = api.stream();
+    m.layers[0].indexer = std.mem.zeroes(@import("hy4_forward_types.zig").Indexer);
+    m.own.pending_turn.asked = 128;
+    try m.reserveFor(16384);
+    try std.testing.expect(m.own.reach >= 128 and m.own.reach < 16384);
+    m.own.pos = m.own.reach - 1;
+    try m.reserveFor(16384);
+    try std.testing.expect(m.own.reach >= m.own.pos + 4);
+    try m.reserveFor(m.own.pos);
+    try std.testing.expect(!m.storesExceed(m.own.pos));
+}

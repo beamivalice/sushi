@@ -1264,6 +1264,8 @@ pub fn SeatedPrefix(comptime H: type) type {
                 m.reset();
             }
             m.parkSeat(r);
+            // The next turn reserves its own end. Release unused rows when parking.
+            if (reusable and H.prefix.trimSeat(m, seat_idx) > 0) need_trim = true;
             const had_logits = r.logits_fixed[0] != null or r.logits_fixed[1] != null;
             if (had_logits) {
                 r.freeLogits();

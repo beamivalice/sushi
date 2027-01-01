@@ -195,6 +195,10 @@ const Spec = struct {
         return @max(@as(usize, @intCast(hy4_forward.verify_rows_max)), @as(usize, m.verify_rows_cap));
     }
 
+    pub fn ensureVerifyReserve(m: *hy4_model.Model, r: *hy4_model.Request, ctx: *trunk_mod.ForwardCtx, rows: usize) !void {
+        if (r.needsReserve(r.pos + rows)) try m.reserveFor(@max(ctx.cache.end_tokens, r.pos + rows));
+    }
+
     pub fn copyArm(xfm: *Trunk, exact: bool) ?drafter_round.CopyArm {
         const m = hy4_state.ofConst(xfm).model orelse return null;
         if (!exact) return null;

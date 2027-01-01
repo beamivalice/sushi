@@ -308,6 +308,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 
 | Script | Pins |
 |---|---|
+| `tests/hy4flash/test_parked_kv.py` | Short Hy4.1-Flash prompts with a large reply limit retain reusable prefixes within a small memory budget. |
 | `tests/hy4flash/test_mrope.py` | Hy4.1-Flash OCR row duplication probe against a running HTTP server, single and interleaved images. |
 | `tests/tape.sh`, `tests/tape.py` | Characterization tapes (`record` / `check`): logit and serving tapes for refactor stages ([testsuite](../docs/testsuite.md#characterization-tapes)). |
 | `tests/diff_restore_tape.py`, `tests/diff_restore_dump.py` | Compare two restore tapes (`SUSHI_RESTORE_TAPE`) / two restore-dump safetensors. |

@@ -57,7 +57,8 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 ## Growth, reservation, and lifetime
 
 - **Growth rule**: proportional `nextCapacityPolicy` (+25%, capped at 8192) clamped never to exceed the request's bound `KVCache.bound` (`requestEnd` = prompt + clamped `max_tokens` + speculative rows). Every request binds before writing (`generate.reserveRequestCapacity`, or `Trunk.bindOwnRows` for non-request paths); unbound growth fails with `KvCacheUnbound` / `QsaHistoryUnbound`.
-- **Reservation**: every request reserves `requestEnd` up front (`prefill_plan.reservedPrefillTokens`) so decode never grows a buffer. When RAM prefix retention is enabled (`hc.ram_enabled`), `prefix_ops.shrinkForCommit` trims to used rows (`KVCache.shrinkToRows`); skipped under default SSD-only.
+- **Reservation**: the ledger covers the full reply. The generic cache reserves `requestEnd` up front (`prefill_plan.reservedPrefillTokens`) so decode never grows a buffer. When RAM prefix retention is enabled (`hc.ram_enabled`), `prefix_ops.shrinkForCommit` trims to used rows (`KVCache.shrinkToRows`); skipped under default SSD-only.
+- **Hy4.1-Flash** grows sparse stores between forwards, up to 1024 rows beyond the prompt or current position within the request bound. Joined decode and DFly verification reserve their rows before entering the arena. Parking trims excess capacity while keeping the live prefix reusable.
 - **Shared restore copy**: if a shared prefix buffer exceeds the request's reservation, the first append copies into a request-sized buffer (`copiesSharedRestore`); donated checkouts own buffers (`adoptRestored`) and append in place. Off-grid trimmed copies expose only held rows as `inPlaceCapacity`.
 - **Error safety**: `KVCache.reinit` builds before swapping; handles freed before fallible ops reset immediately (`updateDense`). Lazily copied side-channel states (e.g. `conv1dWithCache` tail) must be named in `evalCadencePoint`.
 

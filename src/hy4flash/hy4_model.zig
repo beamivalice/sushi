@@ -315,6 +315,10 @@ pub const Request = struct {
         return self.pos;
     }
 
+    pub fn needsReserve(self: *const Request, end: usize) bool {
+        return end > self.reach;
+    }
+
     pub fn countHeld(self: *const Request, gpa: std.mem.Allocator, seen: *std.AutoHashMapUnmanaged(usize, void), bytes: *u64, layers: usize) !void {
         const helper = struct {
             fn take(g: std.mem.Allocator, s: *std.AutoHashMapUnmanaged(usize, void), total: *u64, a: Arr) !void {
@@ -581,10 +585,7 @@ pub const Model = struct {
         r.swapMrope(&self.seats[i].req);
     }
 
-    /// `r`'s request ended: what it holds parks on its seat for the conversation's next turn, reserve included (the
-    /// next turn grows or cuts it to its own, and admission cuts it first when it needs room,
-    /// `hy4_prefix.releaseSeats`), and `r` takes back the empty request it left there. A request with no seat keeps
-    /// its state, which its `reset` frees.
+    /// Return the conversation to its seat. The scheduler trims excess capacity on reusable seats.
     pub fn parkSeat(self: *Model, r: *Request) void {
         self.dropAhead();
         const seat_idx = r.seat orelse return;
@@ -2004,7 +2005,11 @@ pub const Model = struct {
 
     pub fn reserveFor(self: *Model, reach: usize) !void {
         const req_ = self.req();
-        try hy4_kv.reserveStoresAndBlocks(self.kvEnv(), req_.kvMut(), reach);
+        // The ledger covers the full reply. Materialize the prompt and one more block,
+        // growing between forwards before the next decode or verification enters its arena.
+        const prompt = req_.pending_turn.asked;
+        const target = if (prompt == 0) reach else @min(reach, @max(prompt, req_.pos) +| 1024);
+        try hy4_kv.reserveStoresAndBlocks(self.kvEnv(), req_.kvMut(), target);
         if (self.bound != null and !self.isParkedSeat(req_) and (self.plans != null or self.logits_fixed[0] != null)) {
             try self.makeRequestLogits(req_);
         }

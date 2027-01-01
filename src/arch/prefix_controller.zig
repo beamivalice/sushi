@@ -1736,14 +1736,16 @@ pub fn PointPrefix(comptime Spec: type) type {
             Ctrl.seatRequest(hc, m, r, kv, prompt, has_tools, media_limits, request_id);
         }
 
-        fn trimSeat(m: State, i: usize) u64 {
+        pub fn trimSeat(m: State, i: usize) u64 {
             const seat = &m.seats[i];
+            if (seat.holder != null or seat.req.pos == 0) return 0;
+            const lent = m.lend(&seat.req);
+            defer lent.end();
+            if (!m.storesExceed(seat.req.pos)) return 0;
             const before = seatBytesMut(m, i);
             {
                 const latch = Bridge.Latch.begin();
                 defer latch.drop();
-                const lent = m.lend(&seat.req);
-                defer lent.end();
                 const cap = mlx.engine.uncapped();
                 defer mlx.engine.capped(cap);
                 m.reserveFor(seat.req.pos) catch |e| log.warn(prefix_log_tag ++ " a parked seat keeps its reserve: {s}\n", .{@errorName(e)});

@@ -111,6 +111,7 @@ pub const heldBytes = P.heldBytes;
 pub const checkLent = P.checkLent;
 pub const parkedBytes = P.parkedBytes;
 pub const seatRequest = P.seatRequest;
+pub const trimSeat = P.trimSeat;
 pub const releaseSeats = P.releaseSeats;
 pub const releaseSeatsWithFlush = P.releaseSeatsWithFlush;
 pub const flushSeats = P.flushSeats;
