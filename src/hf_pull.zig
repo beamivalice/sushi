@@ -8,6 +8,48 @@ const expectError = @import("test_expect.zig").expectError;
 
 pub const default_endpoint = "https://huggingface.co";
 
+/// macOS curl 8.14.1 with --retry can return zero even for a truncated
+/// HTTP 200. Run separate processes so that each transfer keeps its exit
+/// status and each response starts with clean metadata.
+pub const CurlRetry = struct {
+    remaining: u8 = 3,
+
+    fn transient(code: u8, status: ?u16) bool {
+        if (status) |http| switch (http) {
+            408, 429, 500, 502, 503, 504, 522, 524 => return true,
+            400...407, 409...428, 430...499 => return false,
+            else => {},
+        };
+        return code == 28; // CURLE_OPERATION_TIMEDOUT
+    }
+
+    pub fn again(self: *CurlRetry, io: std.Io, code: u8, status: ?u16, stop: ?*const std.atomic.Value(bool)) bool {
+        if (self.remaining == 0 or !transient(code, status)) return false;
+        self.remaining -= 1;
+        for (0..20) |_| {
+            if (stop) |flag| if (flag.load(.monotonic)) return false;
+            std.Io.sleep(io, .fromMilliseconds(100), .real) catch return false;
+        }
+        return if (stop) |flag| !flag.load(.monotonic) else true;
+    }
+};
+
+test "HF curl retries only transient failures and respects cancellation" {
+    for ([_]u16{ 408, 429, 500, 502, 503, 504, 522, 524 }) |st| try std.testing.expect(CurlRetry.transient(0, st));
+    for ([_]u16{ 401, 403, 404, 501, 505 }) |st| try std.testing.expect(!CurlRetry.transient(22, st));
+    try std.testing.expect(!CurlRetry.transient(18, 200));
+    try std.testing.expect(!CurlRetry.transient(1, 302));
+    try std.testing.expect(CurlRetry.transient(28, null));
+    try std.testing.expect(CurlRetry.transient(28, 200));
+    try std.testing.expect(CurlRetry.transient(28, 503));
+    try std.testing.expect(!CurlRetry.transient(28, 404));
+    var retry = CurlRetry{};
+    const stop = std.atomic.Value(bool).init(true);
+    try std.testing.expect(!retry.again(std.testing.io, 28, null, &stop));
+    retry.remaining = 0;
+    try std.testing.expect(!retry.again(std.testing.io, 0, 503, null));
+}
+
 /// Name of the record a finished pull writes into the pack folder (`pack_state` is its one reader).
 pub const manifest_name = ".sushi-pull.json";
 

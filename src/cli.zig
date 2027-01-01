@@ -398,7 +398,7 @@ const curl_doc_bounds = [_][]const u8{ "--connect-timeout", "5", "--max-time", "
 
 /// Appends the shared curl argv prefix and the Hugging Face credentials.
 fn curlBaseArgs(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator, auth: HfAuth) !void {
-    try list.appendSlice(allocator, &.{ "curl", "-fL", "--retry", "3", "--retry-delay", "2" });
+    try list.appendSlice(allocator, &.{ "curl", "-fL" });
     try list.appendSlice(allocator, &curl_stall_bounds);
     try auth.appendArgs(list, allocator);
 }
@@ -440,7 +440,17 @@ var curl_out_seq = std.atomic.Value(u32).init(0);
 
 /// Runs one curl to completion with its stdout in a temp file: a listing runs to megabytes, and a pipe nobody drains
 /// while the wait runs would block curl. The pid reaches the reporter while it runs, so a stop ends it.
-fn curlCapture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, reporter: Reporter) ![]u8 {
+fn curlCapture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, reporter: Reporter, quick: bool) ![]u8 {
+    var retry = hf_pull.CurlRetry{ .remaining = if (quick) 0 else 3 };
+    while (true) {
+        return curlCaptureTransfer(allocator, io, argv, reporter, &retry) catch |err| switch (err) {
+            error.RetryTransfer => continue,
+            else => return err,
+        };
+    }
+}
+
+fn curlCaptureTransfer(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, reporter: Reporter, retry: *hf_pull.CurlRetry) ![]u8 {
     const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
     const out = try std.fmt.allocPrint(allocator, "{s}/sushi-curl-{d}-{d}", .{ tmp_dir, std.c.getpid(), curl_out_seq.fetchAdd(1, .monotonic) });
     defer allocator.free(out);
@@ -461,11 +471,26 @@ fn curlCapture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u
         error.PullCancelled => return error.PullCancelled,
         else => return error.FetchFailed,
     };
-    switch (term) {
-        .exited => |code| if (code != 0) return error.FetchFailed,
+    const code = switch (term) {
+        .exited => |code| code,
         else => return error.FetchFailed,
+    };
+    if (code != 0) {
+        if (retry.again(io, code, readCurlTailStatus(io, out), reporter.stop)) return error.RetryTransfer;
+        if (reporter.stop) |stop| if (stop.load(.monotonic)) return error.PullCancelled;
+        return error.FetchFailed;
     }
-    return std.Io.Dir.cwd().readFileAlloc(io, out, allocator, .limited(64 * 1024 * 1024)) catch return error.FetchFailed;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, out, allocator, .limited(64 * 1024 * 1024)) catch return error.FetchFailed;
+    const http_status = if (std.mem.lastIndexOfScalar(u8, bytes, '\n')) |cut| parseCurlHttpCode(bytes[cut + 1 ..]) else null;
+    if (!retry.again(io, code, http_status, reporter.stop)) {
+        if (reporter.stop) |stop| if (stop.load(.monotonic)) {
+            allocator.free(bytes);
+            return error.PullCancelled;
+        };
+        return bytes;
+    }
+    allocator.free(bytes);
+    return error.RetryTransfer;
 }
 
 fn curlGetOnce(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: bool, auth: HfAuth, reporter: Reporter) !struct { status: u16, body: []u8 } {
@@ -476,11 +501,10 @@ fn curlGetOnce(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick:
         try argv.appendSlice(allocator, &.{ "--connect-timeout", "3", "--max-time", "6" });
     } else {
         try argv.appendSlice(allocator, &curl_doc_bounds);
-        try argv.appendSlice(allocator, &.{ "--retry", "3", "--retry-delay", "2" });
     }
     try auth.appendArgs(&argv, allocator);
     try argv.appendSlice(allocator, &.{ "-w", "\n%{http_code}", url });
-    const stdout = try curlCapture(allocator, io, argv.items, reporter);
+    const stdout = try curlCapture(allocator, io, argv.items, reporter, quick);
     defer allocator.free(stdout);
     const cut = std.mem.lastIndexOfScalar(u8, stdout, '\n') orelse return error.FetchFailed;
     const code = std.fmt.parseInt(u16, std.mem.trim(u8, stdout[cut + 1 ..], " \r\n"), 10) catch return error.FetchFailed;
@@ -530,10 +554,9 @@ fn curlGetPageOnce(allocator: std.mem.Allocator, io: std.Io, url: []const u8, au
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{ "curl", "-sL", "-D", hdr_path });
     try argv.appendSlice(allocator, &curl_doc_bounds);
-    try argv.appendSlice(allocator, &.{ "--retry", "3", "--retry-delay", "2" });
     try auth.appendArgs(&argv, allocator);
     try argv.appendSlice(allocator, &.{ "-w", "\n%{http_code}", url });
-    const stdout = try curlCapture(allocator, io, argv.items, reporter);
+    const stdout = try curlCapture(allocator, io, argv.items, reporter, false);
     defer allocator.free(stdout);
     const cut = std.mem.lastIndexOfScalar(u8, stdout, '\n') orelse return error.FetchFailed;
     const code = std.fmt.parseInt(u16, std.mem.trim(u8, stdout[cut + 1 ..], " \r\n"), 10) catch return error.FetchFailed;
@@ -1198,6 +1221,18 @@ fn reconcileParallelPartialForSingle(allocator: std.mem.Allocator, io: std.Io, p
 
 const SingleDownloadResult = enum { ok, unauthorized_401, not_found_4xx, failed, cancelled };
 
+fn readCurlTailStatus(io: std.Io, path: []const u8) ?u16 {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    const size = (f.stat(io) catch return null).size;
+    if (size == 0) return null;
+    var buf: [16]u8 = undefined;
+    const n = f.readPositionalAll(io, &buf, size -| buf.len) catch return null;
+    const tail = buf[0..n];
+    const cut = std.mem.lastIndexOfScalar(u8, tail, '\n') orelse return null;
+    return parseCurlHttpCode(tail[cut + 1 ..]);
+}
+
 fn parseCurlHttpCode(raw: []const u8) ?u16 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len != 3) return null;
@@ -1214,6 +1249,25 @@ fn curlDownloadSingleOnce(
     show_progress: bool,
     auth: HfAuth,
     reporter: Reporter,
+) !SingleDownloadResult {
+    var retry = hf_pull.CurlRetry{};
+    while (true) {
+        return curlDownloadTransfer(allocator, io, url, partial, show_progress, auth, reporter, &retry) catch |err| switch (err) {
+            error.RetryTransfer => continue,
+            else => return err,
+        };
+    }
+}
+
+fn curlDownloadTransfer(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    partial: []const u8,
+    show_progress: bool,
+    auth: HfAuth,
+    reporter: Reporter,
+    retry: *hf_pull.CurlRetry,
 ) !SingleDownloadResult {
     const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
     const seq = curl_out_seq.fetchAdd(1, .monotonic);
@@ -1263,17 +1317,19 @@ fn curlDownloadSingleOnce(
         error.PullCancelled => return .cancelled,
         else => return .failed,
     };
-    const ok = switch (term) {
-        .exited => |code| code == 0,
-        else => false,
+    const code = switch (term) {
+        .exited => |code| code,
+        else => return .failed,
     };
-    if (ok) return .ok;
+    if (code == 0) return .ok;
     const status_bytes = std.Io.Dir.cwd().readFileAlloc(io, status_path, allocator, .limited(64)) catch null;
     defer if (status_bytes) |b| allocator.free(b);
     const hdr_bytes = std.Io.Dir.cwd().readFileAlloc(io, hdr_path, allocator, .limited(256 * 1024)) catch null;
     defer if (hdr_bytes) |b| allocator.free(b);
     const http_status: ?u16 = (if (status_bytes) |b| parseCurlHttpCode(b) else null) orelse
         (if (hdr_bytes) |b| pull_chunks.parseFinalHttpStatus(b) else null);
+    if (retry.again(io, code, http_status, reporter.stop)) return error.RetryTransfer;
+    if (reporter.stop) |stop| if (stop.load(.monotonic)) return .cancelled;
     if (http_status == 401) return .unauthorized_401;
     if (http_status == 403 or http_status == 404) return .not_found_4xx;
     return .failed;
@@ -3426,4 +3482,94 @@ test "cli: V1-15 readPromptStream closes open think tag on reasoning-only DONE" 
 
     try readPromptStream(a, &r, &out.writer);
     try std.testing.expectEqualStrings("<think>\nhmm\n</think>\n", out.written());
+}
+
+test "cli: readCurlTailStatus extracts trailing HTTP code on non-zero curl exits" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/curl.out", .{dir});
+    defer std.testing.allocator.free(path);
+
+    const cases = [_]struct { data: []const u8, want: ?u16 }{
+        .{ .data = "", .want = null },
+        .{ .data = "\n000", .want = null },
+        .{ .data = "no-newline-404", .want = null },
+        .{ .data = "x\n404", .want = 404 },
+        .{ .data = "0123456789abcdefghijklmnopqrstuvwxyz\n403", .want = 403 },
+        .{ .data = "partial\n200", .want = 200 },
+    };
+    for (cases) |c| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "curl.out", .data = c.data });
+        try std.testing.expectEqual(c.want, readCurlTailStatus(io, path));
+    }
+}
+
+test "cli: curlDownloadSingleOnce preserves truncated HTTP 200 failure and HTTP 401 fallback status" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const StubServer = struct {
+        listener: std.Io.net.Server,
+        io: std.Io,
+        stop_srv: std.atomic.Value(bool) = .init(false),
+        trunc_hits: std.atomic.Value(u32) = .init(0),
+        unauth_hits: std.atomic.Value(u32) = .init(0),
+
+        fn serve(self: *@This()) void {
+            while (!self.stop_srv.load(.acquire)) {
+                var stream = self.listener.accept(self.io) catch break;
+                defer stream.close(self.io);
+                if (self.stop_srv.load(.acquire)) break;
+                var req_buf: [2048]u8 = undefined;
+                const n_raw = std.c.read(stream.socket.handle, &req_buf, req_buf.len);
+                if (n_raw <= 0) continue;
+                const req = req_buf[0..@intCast(n_raw)];
+                var wbuf: [1024]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                if (std.mem.indexOf(u8, req, "GET /trunc200 ") != null) {
+                    _ = self.trunc_hits.fetchAdd(1, .monotonic);
+                    writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nabcde") catch continue;
+                } else {
+                    _ = self.unauth_hits.fetchAdd(1, .monotonic);
+                    writer.interface.writeAll("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch continue;
+                }
+                writer.interface.flush() catch continue;
+            }
+        }
+    };
+
+    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try bind_addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.ip4.port;
+    var stub: StubServer = .{ .listener = listener, .io = io };
+    const srv_thread = try std.Thread.spawn(.{}, StubServer.serve, .{&stub});
+    defer {
+        stub.stop_srv.store(true, .release);
+        const wake_addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (std.Io.net.IpAddress.connect(&wake_addr, io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        srv_thread.join();
+        stub.listener.deinit(io);
+    }
+
+    const trunc_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/trunc200", .{port});
+    defer a.free(trunc_url);
+    const trunc_part = try std.fmt.allocPrint(a, "{s}/trunc.partial", .{dir});
+    defer a.free(trunc_part);
+    try std.testing.expectEqual(SingleDownloadResult.failed, try curlDownloadSingleOnce(a, io, trunc_url, trunc_part, false, .{}, stderr_reporter));
+    try std.testing.expectEqual(@as(u32, 1), stub.trunc_hits.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 5), (try tmp.dir.statFile(io, "trunc.partial", .{})).size);
+
+    const auth_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/unauth", .{port});
+    defer a.free(auth_url);
+    const auth_part = try std.fmt.allocPrint(a, "{s}/auth.partial", .{dir});
+    defer a.free(auth_part);
+    try std.testing.expectEqual(SingleDownloadResult.unauthorized_401, try curlDownloadSingleOnce(a, io, auth_url, auth_part, false, .{}, stderr_reporter));
+    try std.testing.expectEqual(@as(u32, 1), stub.unauth_hits.load(.monotonic));
 }

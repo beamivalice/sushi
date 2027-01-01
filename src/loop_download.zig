@@ -1059,6 +1059,30 @@ fn downloadOneAttempt(
     status_out: *?u16,
     detail: ?*FailDetail,
 ) !DownloadedFile {
+    var retry = hf_pull.CurlRetry{};
+    while (true) {
+        return downloadOneTransfer(allocator, io, job, staged_dir, url, dest_path, capture_commit, allow_not_found, auth, status_out, detail, &retry) catch |err| switch (err) {
+            error.RetryTransfer => continue,
+            else => return err,
+        };
+    }
+}
+
+fn downloadOneTransfer(
+    allocator: Allocator,
+    io: std.Io,
+    job: *Job,
+    staged_dir: []const u8,
+    url: []const u8,
+    dest_path: []const u8,
+    capture_commit: bool,
+    allow_not_found: bool,
+    auth: HfAuth,
+    status_out: *?u16,
+    detail: ?*FailDetail,
+    retry: *hf_pull.CurlRetry,
+) !DownloadedFile {
+    status_out.* = null;
     const part_path = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
     defer allocator.free(part_path);
     errdefer std.Io.Dir.cwd().deleteFile(io, part_path) catch {};
@@ -1102,13 +1126,11 @@ fn downloadOneAttempt(
     }
 
     // Omit `-f`: on HTTP/2 404, `-f` aborts the stream mid-flight with CURLE_RECV_ERROR (56) and
-    // forces reliance on `-D` header flushing. `--retry 3` still retries 408/429/5xx without `-f`.
+    // forces reliance on `-D` header flushing.
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
         "curl",              "-L",
-        "--retry",           "3",
-        "--retry-delay",     "2",
         "--connect-timeout", "5",
         "--speed-limit",     "1024",
         "--speed-time",      "60",
@@ -1173,6 +1195,8 @@ fn downloadOneAttempt(
 
     const http_status = parseCurlStatus(status_raw) orelse
         parseLastHttpStatus(readHdrs(allocator, io, hdr_path, &hdrs_owned));
+    if (term == .exited and retry.again(io, term.exited, http_status, &job.cancel)) return error.RetryTransfer;
+    if (job.cancel.load(.monotonic)) return error.Cancelled;
     status_out.* = http_status;
 
     switch (term) {
@@ -2963,4 +2987,97 @@ test "loop_download: a cancelled worker keeps the folder reserved through stagin
     try testing.expect(!hasActiveJobFor(io, &folder));
     try testing.expectEqual(loop_spec.DownloadState.failed, job.state);
     try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+}
+
+test "loop_download: retries transient 503 with clean .part and fails fast on truncated HTTP 200" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const StubServer = struct {
+        listener: std.Io.net.Server,
+        io: std.Io,
+        stop_srv: std.atomic.Value(bool) = .init(false),
+        retry_hits: std.atomic.Value(u32) = .init(0),
+        trunc_hits: std.atomic.Value(u32) = .init(0),
+
+        fn serve(self: *@This()) void {
+            while (!self.stop_srv.load(.acquire)) {
+                var stream = self.listener.accept(self.io) catch break;
+                defer stream.close(self.io);
+                if (self.stop_srv.load(.acquire)) break;
+                var req_buf: [2048]u8 = undefined;
+                const n_raw = std.c.read(stream.socket.handle, &req_buf, req_buf.len);
+                if (n_raw <= 0) continue;
+                const req = req_buf[0..@intCast(n_raw)];
+                var wbuf: [1024]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                if (std.mem.indexOf(u8, req, "GET /flaky ") != null) {
+                    const hit = self.retry_hits.fetchAdd(1, .monotonic);
+                    if (hit == 0) {
+                        const err_body = "Service Unavailable";
+                        var hbuf: [256]u8 = undefined;
+                        const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{err_body.len}) catch continue;
+                        writer.interface.writeAll(h) catch continue;
+                        writer.interface.writeAll(err_body) catch continue;
+                    } else {
+                        const ok_body = "clean-payload";
+                        var hbuf: [256]u8 = undefined;
+                        const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ok_body.len}) catch continue;
+                        writer.interface.writeAll(h) catch continue;
+                        writer.interface.writeAll(ok_body) catch continue;
+                    }
+                } else {
+                    _ = self.trunc_hits.fetchAdd(1, .monotonic);
+                    writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nabcde") catch continue;
+                }
+                writer.interface.flush() catch continue;
+            }
+        }
+    };
+
+    const listener = try http_conn.startListener("127.0.0.1", 0);
+    const port = listener.socket.address.ip4.port;
+    var stub: StubServer = .{ .listener = listener, .io = io };
+    const srv_thread = try std.Thread.spawn(.{}, StubServer.serve, .{&stub});
+    defer {
+        stub.stop_srv.store(true, .release);
+        const wake_addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (std.Io.net.IpAddress.connect(&wake_addr, io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        srv_thread.join();
+        stub.listener.deinit(io);
+    }
+
+    const entry = loop_catalog.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+    const job = try Job.create(a, "test-retry-503", dir_path, .unset, entry, false);
+    defer job.destroy();
+
+    const flaky_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/flaky", .{port});
+    defer a.free(flaky_url);
+    const flaky_dest = try std.fmt.allocPrint(a, "{s}/flaky.bin", .{dir_path});
+    defer a.free(flaky_dest);
+    var status: ?u16 = null;
+    var detail: FailDetail = .{};
+    const dl = try downloadOneAttempt(a, io, job, dir_path, flaky_url, flaky_dest, false, false, .{}, &status, &detail);
+    try testing.expectEqual(@as(?u16, 200), status);
+    try testing.expectEqual(@as(u64, "clean-payload".len), dl.size);
+    try testing.expectEqual(@as(u32, 2), stub.retry_hits.load(.monotonic));
+    const got = try tmp.dir.readFileAlloc(io, "flaky.bin", a, .limited(64));
+    defer a.free(got);
+    try testing.expectEqualStrings("clean-payload", got);
+
+    const trunc_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/trunc200", .{port});
+    defer a.free(trunc_url);
+    const trunc_dest = try std.fmt.allocPrint(a, "{s}/trunc.bin", .{dir_path});
+    defer a.free(trunc_dest);
+    status = null;
+    detail = .{};
+    try expectError(error.DownloadFailed, downloadOneAttempt(a, io, job, dir_path, trunc_url, trunc_dest, false, false, .{}, &status, &detail));
+    try testing.expectEqual(@as(?u16, 200), status);
+    try testing.expectEqual(@as(u32, 1), stub.trunc_hits.load(.monotonic));
+    try testing.expect(std.mem.indexOf(u8, detail.slice(), "curl exit 18") != null);
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "trunc.bin.part", .{}));
 }
