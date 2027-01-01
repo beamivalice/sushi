@@ -202,6 +202,12 @@ if boot --api-key webui-test-key --api-key-strict; then
     check "GET /chat needs no key" "$(is "$(code "$BASE/chat")" 200)"
     check "GET /dashboard needs no key" "$(is "$(code "$BASE/dashboard")" 200)"
     check "GET /v1/models without the key is 401" "$(is "$(code "$BASE/v1/models")" 401)"
+    curl -s -D "$WORK/unauth_direct" -o /dev/null "$BASE/v1/models"
+    check "direct GET /v1/models 401 challenges with Basic (no Bearer)" \
+        "$(grep -qi '^WWW-Authenticate: Basic realm="sushi"' "$WORK/unauth_direct" && ! grep -qi '^WWW-Authenticate: Bearer' "$WORK/unauth_direct" && echo 1 || echo 0)"
+    curl -s -D "$WORK/unauth_ui" -o /dev/null -H 'X-Requested-With: XMLHttpRequest' "$BASE/v1/models"
+    check "X-Requested-With GET /v1/models 401 challenges with Bearer (no Basic)" \
+        "$(grep -qi '^WWW-Authenticate: Bearer realm="sushi"' "$WORK/unauth_ui" && ! grep -qi '^WWW-Authenticate: Basic' "$WORK/unauth_ui" && echo 1 || echo 0)"
     check "GET /v1/models with the Bearer key is 200" \
         "$(is "$(code -H 'Authorization: Bearer webui-test-key' "$BASE/v1/models")" 200)"
     check "POST / without the key is 401" "$(is "$(code -X POST "$BASE/" -d '{}')" 401)"
