@@ -313,13 +313,33 @@ pub fn qwen4MtpReset(self: *Trunk) !void {
     const m = &(qwen4_state.of(self).mtp orelse return);
     const wide: ?core.Wide = if (qwen4_state.ofConst(self).plans != null) core.widePhase() else null;
     defer if (wide) |w| w.end();
-    // A head reset inside a request keeps the request's hold: the history it regrows is still billed, and bound at
-    // the request's end.
+    // A head reset inside a request keeps the request's end bound, while resetting the physical
+    // reservation back to initial decode slack so an empty head never re-allocates peak history.
+    const requested = m.cache.request_bound;
+    const history = m.cache.history_reserve;
     const asked = m.cache.hold();
     try m.cache.reinit(self.config.num_hidden_layers + 1, m.cache.config);
+    const reset_reserve: u64 = if (asked) |h| blk: {
+        const base_res = @max(history, h.reserve);
+        break :blk if (requested)
+            @min(if (base_res > 0) base_res else h.end, trunk_mod.Hold.INITIAL_DECODE_SLACK)
+        else
+            base_res;
+    } else 0;
     if (asked) |h| {
-        m.cache.reserve(@intCast(h.reserve));
-        m.cache.bound(@intCast(h.end));
+        if (requested) {
+            const offload_rt = qwen4_state.ofConst(self).kv_offload;
+            const local_only = if (offload_rt) |rt| rt.mtp_layer_ord == null else false;
+            const dense_limit: usize = if (!local_only and offload_rt != null and self.config.indexer_budget > 0)
+                @as(usize, self.config.indexer_budget) + @as(usize, @max(self.config.indexer_compress_ratio, 1))
+            else
+                0;
+            m.cache.bindRequest(.{ .reserve = reset_reserve, .end = h.end }, dense_limit);
+        } else {
+            m.cache.history_reserve = @intCast(reset_reserve);
+            m.cache.reserve(@intCast(h.reserve));
+            m.cache.bound(@intCast(h.end));
+        }
     }
     trunk_mod.ssm_cache.ssmFreeFixed(&m.entry);
     ssmFreeQsaState(&m.entry);
@@ -327,10 +347,12 @@ pub fn qwen4MtpReset(self: *Trunk) !void {
     mlx.engine.trim();
     m.seq_offset = 0;
     m.pos_base = -1;
-    if (qwen4_state.ofConst(self).plans != null) {
-        if (asked) |h| {
+    if (asked) |h| {
+        if (qwen4_state.ofConst(self).plans != null) {
             var live = qwen4MtpLiveModule(m);
-            try qwen4_store.reserveMtpLive(self, &live, @intCast(@max(h.reserve, h.end)));
+            try qwen4_store.reserveMtpLive(self, &live, @intCast(reset_reserve));
+        } else {
+            qwen4_qsa_state.reserveQsaHistory((&m.entry)[0..1], .{ .reserve = reset_reserve, .end = h.end });
         }
     }
 }
@@ -776,7 +798,7 @@ pub fn qwen4MtpForwardBatched(
     if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
         for (rows, 0..) |r, i| {
             var live = qwen4MtpLiveState(r.st);
-            try qwen4_store.reserveMtpLive(self, &live, @max(live.cache.end_tokens, live.seq_offset.* + @as(usize, @intCast(widths[i]))));
+            try qwen4_store.reserveMtpLive(self, &live, live.seq_offset.* + @as(usize, @intCast(widths[i])));
         }
     }
     var ex = try qwen4_plan.beginExec(self, any_wide);
@@ -1115,7 +1137,7 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
 fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, slot_idx: usize) !Qwen4MtpOut {
     const in_seq: c_int = mlx.getShape(stream_prev)[1];
     if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
-        try qwen4_store.reserveMtpLive(self, live, @max(live.cache.end_tokens, live.seq_offset.* + @as(usize, @intCast(in_seq))));
+        try qwen4_store.reserveMtpLive(self, live, live.seq_offset.* + @as(usize, @intCast(in_seq)));
     }
     const narrow_max: c_int = qwen4_plan.narrowMaxRows(self);
     const active_mrope_chunk = in_seq > 1 and if (mrope_ctx) |mc|

@@ -132,7 +132,13 @@ test "cooler contract: a served cold prefill past the reservation floor, whose f
             for (long, 0..) |*t, i| t.* = ids[i % ids.len];
             const Body = struct {
                 fn reserved(l: *Load, _: *Generator) anyerror!void {
-                    try testing.expect(l.xfm.cache.reserve_tokens >= len + max_tokens);
+                    if (l.xfm.config.longCtxGated()) {
+                        try testing.expect(l.xfm.cache.reserve_tokens >= len);
+                        try testing.expect(l.xfm.cache.reserve_tokens < len + max_tokens);
+                        try testing.expect(l.xfm.cache.end_tokens >= len + max_tokens);
+                    } else {
+                        try testing.expect(l.xfm.cache.reserve_tokens >= len + max_tokens);
+                    }
                 }
             };
             errdefer std.debug.print("cooler contract: a cold {d}-token prefill at 4096 rows a chunk reserving {d} more\n", .{ len, max_tokens });

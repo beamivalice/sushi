@@ -5350,3 +5350,83 @@ test "qwen4 macro eligible declines when runtime lora is bound" {
     try std.testing.expect(!qwen4_macro.eligible(&xfm, &ctx));
     try std.testing.expectEqual(@as(usize, 2048), qwen4_macro.chunkMaxFor(&xfm, &ctx, 2048));
 }
+
+test "qwen4 incremental prefill kv_cache holds absolute prompt plus slack and bills the full reply" {
+    const t = std.testing;
+    const cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 1_048_576 };
+    const short = prefill_plan.requestHold(&cfg, 35, 1_000_000, 4096, 0);
+    try t.expectEqual(@as(u64, 1_000_035), short.end);
+    try t.expectEqual(short.end, prefill_plan.reservedPrefillTokens(&cfg, 35, 1_000_000, 4096, 0));
+    try t.expectEqual(@as(u64, 547), short.reserve);
+    try t.expectEqual(@as(u64, 100_512), prefill_plan.requestHold(&cfg, 100_000, 900_000, 4096, 0).reserve);
+    try t.expectEqual(@as(u64, 458_011), prefill_plan.requestHold(&cfg, 458_000, 3, 4096, 8).reserve);
+}
+
+test "qwen4 incremental kv_cache decode and verify grow before crossing the hold" {
+    const t = std.testing;
+    const cfg = model_mod.ModelConfig{ .model_type = "qwen4_moe" };
+    var cache = trunk.KVCache{ .entries = &.{}, .allocator = t.allocator, .config = .dense, .step = 35 };
+    cache.bindRequest(prefill_plan.requestHold(&cfg, 35, 2000, 4096, 8), 0);
+    try t.expectEqual(@as(usize, 547), cache.reserve_tokens);
+    try t.expectEqual(@as(u64, 768), cache.hold().?.fixedRows(35));
+    try t.expectEqual(@as(u64, 256), cache.hold().?.per(4).fixedRows(8));
+    var grows: usize = 0;
+    for (36..2044) |needed| {
+        const before = cache.reserve_tokens;
+        const hold = try cache.forwardHold(needed, 0);
+        try t.expect(hold.reserve >= needed and hold.reserve <= 2043);
+        if (before >= needed) try t.expectEqual(before, hold.reserve) else {
+            grows += 1;
+            try t.expect(hold.reserve >= @min(needed + 511, 2043));
+        }
+    }
+    try t.expectEqual(@as(usize, 3), grows);
+    try expectError(error.FixedBlocksHeld, cache.forwardHold(2044, 0));
+    try t.expectEqual(@as(usize, 2043), cache.end_tokens);
+
+    // Rebinding a restored seat replaces its old goal. A verify crosses the dense staging limit.
+    cache.bindRequest(prefill_plan.requestHold(&cfg, 35, 1_000_000, 4096, 0), 1028);
+    const verify = try cache.forwardHold(547 + 8, 1028);
+    try t.expectEqual(@as(u64, 1059), verify.reserve);
+    try t.expectEqual(@as(usize, 1028), cache.reserve_tokens);
+    try t.expectEqual(verify, try cache.forwardHold(1059, 1028));
+    try t.expectEqual(@as(usize, 1_000_035), cache.end_tokens);
+
+    // Long-context growth steps are capped at `KVCache.max_grow_tokens` (8192) instead of jumping +25% (50K+ rows).
+    const exp_cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 1_048_576 };
+    const long_hold = prefill_plan.requestHold(&exp_cfg, 200_000, 800_000, 4096, 0);
+    try t.expectEqual(@as(u64, 200_512), long_hold.reserve);
+    try t.expectEqual(@as(u64, 1_000_000), long_hold.end);
+    cache.bindRequest(long_hold, 0);
+    const next_long = try cache.forwardHold(200_513, 0);
+    try t.expectEqual(@as(u64, 200_512 + trunk.KVCache.max_grow_tokens), next_long.reserve);
+    try t.expectEqual(@as(usize, 200_512 + trunk.KVCache.max_grow_tokens), cache.reserve_tokens);
+
+    // Exact Qwen4 Exp pool-class byte footprint for prompt=35, max_tokens=1M (768 KV rows, 256 pooled blocks = 10.875 MiB).
+    const pool_class = @import("../tensor/pool_class.zig");
+    const short_hold = prefill_plan.requestHold(&exp_cfg, 35, 1_000_000, 4096, 0);
+    const kv_rows = short_hold.fixedRows(35);
+    const qsa_blocks = short_hold.per(4).fixedRows(0);
+    try t.expectEqual(@as(u64, 768), kv_rows);
+    try t.expectEqual(@as(u64, 256), qsa_blocks);
+    const exp_bytes: u64 = 12 * (2 * (pool_class.poolBytes(512 * kv_rows) + pool_class.poolBytes(64 * kv_rows)) + pool_class.poolBytes(256 * qsa_blocks));
+    try t.expectEqual(@as(u64, 11_403_264), exp_bytes);
+
+    // Non-Qwen4 architectures stay backwards-compatible (`reserve == 0`, logical `end` intact).
+    for ([_][]const u8{ "hy_v4_flash", "deepseek_v41", "mistral5" }) |mt| {
+        const other = model_mod.ModelConfig{ .model_type = mt, .max_position_embeddings = 1_048_576 };
+        const h = prefill_plan.requestHold(&other, 35, 1_000_000, 4096, 0);
+        try t.expectEqual(@as(u64, 0), h.reserve);
+        try t.expectEqual(@as(u64, 1_000_035), h.end);
+    }
+
+    // `reserveQsaHistory` overwrites stale larger goals when a seat is rebound to a shorter request.
+    var ssm = [_]trunk.SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    defer @import("qwen4_qsa_state.zig").ssmFreeQsaState(&ssm[0]);
+    const qsa = @import("qwen4_qsa_state.zig");
+    qsa.reserveQsaHistory(&ssm, .{ .reserve = 100_512, .end = 1_000_000 });
+    try t.expectEqual(@as(u64, 100_512), qsa.qsaHold(&ssm[0]).?.reserve);
+    qsa.reserveQsaHistory(&ssm, .{ .reserve = 547, .end = 1_000_035 });
+    try t.expectEqual(@as(u64, 547), qsa.qsaHold(&ssm[0]).?.reserve);
+    try t.expectEqual(@as(u64, 1_000_035), qsa.qsaHold(&ssm[0]).?.end);
+}

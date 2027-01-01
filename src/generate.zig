@@ -143,11 +143,21 @@ pub fn capturePrefillCheckpoint(allocator: std.mem.Allocator, xfm: *Trunk, ctx: 
 /// layers to the reservation before the prefill's first chunk writes (`KVCache.growToReservation`). Returns the
 /// reserved tokens.
 pub fn reserveRequestCapacity(cache: *KVCache, config: *const model_mod.ModelConfig, total_ctx: u64, max_tokens: u64, chunk: u64, past_end: u64, s: mlx.mlx_stream) !u64 {
-    const reserved = prefill_plan.reservedPrefillTokens(config, total_ctx, max_tokens, chunk, past_end);
-    cache.reserve(@intCast(reserved));
-    cache.bound(@intCast(KVCache.requestEnd(total_ctx, max_tokens, total_ctx +| max_tokens, past_end)));
+    const hold = prefill_plan.requestHold(config, total_ctx, max_tokens, chunk, past_end);
+    if (config.longCtxGated()) {
+        // A reused seat starts a new request. SSD staging has its own dense limit.
+        const limit = if (config.kv_offload_active and config.indexer_budget > 0)
+            @as(usize, config.indexer_budget) + @max(config.indexer_compress_ratio, 1)
+        else
+            0;
+        cache.bindRequest(hold, limit);
+        if (limit != 0 and @max(cache.step, cache.kvLenForBatching()) >= limit) return hold.reserve;
+    } else {
+        cache.reserve(@intCast(hold.reserve));
+        cache.bound(@intCast(hold.end));
+    }
     try cache.growToReservation(s);
-    return reserved;
+    return hold.reserve;
 }
 
 /// Step-based generator. Call `prefill_job.init` / `PrefillJob` to prefill, then `next` per token.
@@ -2688,7 +2698,7 @@ test "a warm prefill grows its restored layers to the reservation before the fir
     const t = std.testing;
     const s = mlx.gpuStream();
     const KVC = trunk.KVCache;
-    const seq: u64 = 40_000;
+    const seq: u64 = 40_800;
     const matched: c_int = 36_000;
     const capacity: usize = 40_960;
     const qwen4 = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 1_048_576 };

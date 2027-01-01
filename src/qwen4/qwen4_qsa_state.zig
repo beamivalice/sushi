@@ -2907,12 +2907,12 @@ fn growCapBufAhead(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_ar
     try mlx.check(mlx.mlx_slice(view, buf.array, &start, sh.len, &stop, sh.len, &strides, sh.len, s));
 }
 
-/// Ask every live entry's QSA history to hold `tokens` rows up front (same lever as `KVCache.reserve`).
+/// A new request can reuse a seat with a smaller physical goal and the same logical end.
 pub fn reserveQsaHistory(entries: ?[]SSMCacheEntry, hold: Hold) void {
     const es = entries orelse return;
     for (es) |*e| {
         const acc = qsaAccel(e);
-        if (hold.reserve > acc.reserve_rows) acc.reserve_rows = @intCast(hold.reserve);
+        acc.reserve_rows = @intCast(hold.reserve);
         acc.end_rows = @intCast(hold.end);
     }
 }

@@ -734,7 +734,7 @@ pub fn forwardQwen4VerifyRows(
     if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
         for (token_rows, ctxs) |tokens, ctx| {
             const seq: usize = @intCast(mlx.getShape(tokens)[1]);
-            try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, @max(ctx.cache.end_tokens, ctx.moe_seq_offset.* + seq), null);
+            try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, ctx.moe_seq_offset.* + seq, null);
         }
     } else if (loop_rt != null and plan_api.current().mode == .off) {
         for (ctxs) |ctx| try qwen4_store.ensureLoopExtra(self, ctx.cache, ctx.ssm_entries);
@@ -1119,7 +1119,7 @@ pub fn forwardQwen4DecodeRows(
         qwen4_hc.warmDraftPle(self, ctxs, tok_slices[0..n]);
     }
     if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
-        for (ctxs) |ctx| try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, @max(ctx.cache.end_tokens, ctx.moe_seq_offset.* + 1), null);
+        for (ctxs) |ctx| try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, ctx.moe_seq_offset.* + 1, null);
     } else if (loop_rt != null and plan_api.current().mode == .off) {
         for (ctxs) |ctx| try qwen4_store.ensureLoopExtra(self, ctx.cache, ctx.ssm_entries);
     }
@@ -1405,7 +1405,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             // A caller hosting this forward must reserve persistent storage before entering its arena.
             if (!qwen4_store.hasReservationFor(self, ctx.cache, entries, end)) return error.FixedBlocksHeld;
         } else if (plan_api.current().mode == .off) {
-            try qwen4_store.reserveFor(self, ctx.cache, entries, @max(ctx.cache.end_tokens, end), null);
+            try qwen4_store.reserveFor(self, ctx.cache, entries, end, null);
         }
     } else if (loop_rt != null and ctx.batch_slots == null and plan_api.current().mode == .off) {
         try qwen4_store.ensureLoopExtra(self, ctx.cache, entries);
@@ -2281,7 +2281,7 @@ pub fn forwardQwen4PrefillRows(
     for (ctxs) |ctx| try qwen4_ssm_group.ssmGroupRelease(self, ctx);
     try qwen4_hc.handOverIdsWriterBatch(self.s, token_rows);
     if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
-        for (ctxs, 0..) |ctx, i| try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, @max(ctx.cache.end_tokens, ctx.moe_seq_offset.* + @as(usize, @intCast(seqs[i]))), null);
+        for (ctxs, 0..) |ctx, i| try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, ctx.moe_seq_offset.* + @as(usize, @intCast(seqs[i])), null);
     }
     var ex = try qwen4_plan.beginExec(self, true);
     errdefer qwen4_plan.abortExec(&ex);
@@ -2581,7 +2581,7 @@ pub fn forwardMoeBatchedDecode(
 
     if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
         for (ctxs, rope_offsets) |ctx, off| {
-            try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, @max(ctx.cache.end_tokens, @as(usize, off) + 1), null);
+            try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, @as(usize, off) + 1, null);
         }
     }
 
@@ -2684,6 +2684,14 @@ pub fn forwardMoeBatchedRows(
     if (qwen4_state.ofConst(self).model == null) return error.BatchedRowsNeedQwen4State;
     if (activeLoopOf(self) != null) return error.BatchedGdnUnsupportedWithLoop;
     if (activeLoraOf(self) != null) return error.LoraUnsupportedInBatchedDecode;
+
+    if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
+        const sh = mlx.getShape(token_arr);
+        const seq: usize = @intCast(if (sh.len >= 2) sh[1] else 1);
+        for (ctxs, rope_offsets) |ctx, off| {
+            try qwen4_store.reserveFor(self, ctx.cache, ctx.ssm_entries, @as(usize, off) + seq, null);
+        }
+    }
 
     const qs = qwen4_state.of(self);
     const persist = qs.persistent_group_state_override orelse true;

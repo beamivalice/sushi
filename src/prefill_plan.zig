@@ -389,11 +389,16 @@ pub fn effectiveCaptureGrid(ssm_cp_stride: usize, min_capture_stride: usize) usi
         (std.math.maxInt(usize) - (std.math.maxInt(usize) % ssm_cp_stride));
 }
 
-/// Tokens of KV capacity this prefill reserves up front (#353): removes the grow transient a
-/// long prefill pays, at the price of allocating generation headroom early. Gated on
-/// Sushi Cooler reserves the request's last row, the one `reserveRequestCapacity` binds
-/// (`KVCache.requestEnd`: `max_tokens` is the reply the context leaves), whatever the prompt, so no buffer grows after
-/// the first chunk.
+/// Absolute prompt rows are prepaid so even a restored prefill never grows mid-chunk.
+pub fn requestHold(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, chunk: u64, past_end: u64) trunk.Hold {
+    const billed = reservedPrefillTokens(config, seq, max_tokens, chunk, past_end);
+    return .{
+        .reserve = if (config.longCtxGated()) @min(billed, seq +| trunk.Hold.INITIAL_DECODE_SLACK) else billed,
+        .end = trunk.KVCache.requestEnd(seq, max_tokens, seq +| max_tokens, past_end),
+    };
+}
+
+/// Admission prices the full logical hold even when the initial allocation is smaller.
 pub fn reservedPrefillTokens(
     config: *const model_mod.ModelConfig,
     seq: u64,

@@ -90,27 +90,20 @@ pub const Cache = struct {
             .reserve = @min(hold.reserve, win.max_tokens),
             .end = @min(hold.end, win.max_tokens),
         } else hold;
+        const kv_cache = &m.cache;
+        const limit = if (local_win == null and qs.kv_offload != null and self.t.config.indexer_budget > 0)
+            @as(usize, self.t.config.indexer_budget) + @max(self.t.config.indexer_compress_ratio, 1)
+        else
+            0;
+        kv_cache.bindRequest(eff_hold, limit);
+        const qsa = @import("qwen4_qsa_state.zig");
         if (qs.plans != null) {
             var live = qwen4_mtp.qwen4MtpLiveModule(m);
-            try @import("qwen4_store.zig").reserveMtpLive(self.t, &live, @intCast(@max(eff_hold.reserve, eff_hold.end)));
+            try @import("qwen4_store.zig").reserveMtpLive(self.t, &live, @intCast(eff_hold.reserve));
             return;
         }
-        const kv_cache = &m.cache;
-        if (local_win != null) {
-            kv_cache.reserve(@intCast(eff_hold.reserve));
-            kv_cache.bound(@intCast(eff_hold.end));
-            try kv_cache.growToReservation(s);
-        } else if (qs.kv_offload != null and self.t.config.indexer_budget > 0) {
-            const cap: usize = @min(@as(usize, @intCast(@max(eff_hold.reserve, eff_hold.end))), @as(usize, self.t.config.indexer_budget) + @as(usize, @max(self.t.config.indexer_compress_ratio, 1)));
-            kv_cache.reserve(cap);
-            kv_cache.bound(cap);
-            if (kv_cache.step <= cap) try kv_cache.growToReservation(s);
-        } else {
-            kv_cache.reserve(@intCast(eff_hold.reserve));
-            kv_cache.bound(@intCast(eff_hold.end));
-            try kv_cache.growToReservation(s);
-        }
-        @import("qwen4_qsa_state.zig").reserveQsaHistory((&m.entry)[0..1], eff_hold);
+        if (limit == 0 or kv_cache.step < limit) try kv_cache.growToReservation(s);
+        qsa.reserveQsaHistory((&m.entry)[0..1], eff_hold);
     }
 
     pub fn truncate(self: *const Cache, len: usize, _: mlx.mlx_stream) !void {
@@ -206,7 +199,7 @@ pub fn appendHistory(t: Head, _: *Trunk, cache: *Cache, token_ids: []const u32, 
     if (qwen4_state.ofConst(t).plans != null and @import("../tensor/plan/plan_api.zig").current().mode == .off) {
         if (qwen4_state.of(t).mtp) |*m| {
             var live = qwen4_mtp.qwen4MtpLiveModule(m);
-            try store_mod.reserveMtpLive(t, &live, @max(live.cache.end_tokens, live.seq_offset.* + token_ids.len));
+            try store_mod.reserveMtpLive(t, &live, live.seq_offset.* + token_ids.len);
         }
     }
     const narrow_max: usize = @intCast(plan_mod.narrowMaxRows(t));
