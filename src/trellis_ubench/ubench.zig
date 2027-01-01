@@ -1075,7 +1075,7 @@ fn redoStep(c: RedoCtx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!
             defer kept.deinit();
             break :blk (try rate_groups.moeDecodeClampedSharedFusedKeep(s, x, b.rb, slots, b.scores, b.topk, .float32, c.se, LIMIT, null, &kept)) orelse error.SharedFuseDeclined;
         },
-        .redo => (try rate_groups.moeDecodeClampedSharedRedo(s, x, b.rb, slots, c.host, b.scores, b.topk, .float32, c.se, LIMIT, c.kept, c.bad)) orelse error.SharedFuseDeclined,
+        .redo => (try rate_groups.moeDecodeClampedSharedRedo(s, x, b.rb, slots, c.host, b.scores, b.topk, .float32, c.se, LIMIT, c.kept, c.bad, null)) orelse error.SharedFuseDeclined,
     };
 }
 

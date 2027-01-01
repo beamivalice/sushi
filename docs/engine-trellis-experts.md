@@ -307,7 +307,8 @@ Key policy constants and rules:
   prep/GEMV/mid launches (with renamed `s_`/`S_`/`sx_trellis_` symbols) and adds one simdgroup per threadgroup to the
   finish reduce, cutting 10 launches/layer to 5 at identical bytes. `moeDecodeClampedSharedFusedExpand` fuses the
   4-copy HC expand into the reduce; `moeDecodeClampedSharedRedo` (`Kept`) recomputes only cache-missed picks on
-  route-spec settles via `sushi_trellis_down_reduce_fused_shared_redo`.
+  route-spec settles. A folded expand reads the replacements in pick order in `sushi_trellis_down_reduce_fused_expand_redo[_fp32]`.
+  A plain sum uses `sushi_trellis_down_reduce_fused_shared_redo`.
 - <a id="dsv41-shared-prefill"></a>**Shared expert riding routed prefill (`moePrefillClampedSharedFused`):** folds the
   shared expert's pair prepare, SwiGLU middle, and finish reduce (`PREFILL_REDUCE_PLANES_SOURCE`, zeroing sentinel
   slots `eid >= svh_shape[0]` before the barrier) onto the routed launches using runtime grid splits

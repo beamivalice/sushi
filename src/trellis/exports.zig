@@ -281,8 +281,8 @@ pub const fns = struct {
     pub fn rate_groups_moeDecodeClampedSharedFusedWith(s: Stream, x: Arr, rb: *const types.Ragged, slots: Arr, scores: Arr, topk: c_int, out_dtype: Dt, se: types.SharedExpert, limit: c_int, opts: types.SharedFusedOpts) anyerror!?Arr {
         return rate_groups.moeDecodeClampedSharedFusedWith(s, x, asImpl(*const rate_groups.Ragged, rb), slots, scores, topk, out_dtype, types.bitReinterpret(rate_groups.SharedExpert, se), limit, opts);
     }
-    pub fn rate_groups_moeDecodeClampedSharedRedo(s: Stream, x: Arr, rb: *const types.Ragged, slots: Arr, host_slots: []const u16, scores: Arr, topk: c_int, out_dtype: Dt, se: types.SharedExpert, limit: c_int, kept: types.Kept, bad: []const u32) anyerror!?Arr {
-        return rate_groups.moeDecodeClampedSharedRedo(s, x, asImpl(*const rate_groups.Ragged, rb), slots, host_slots, scores, topk, out_dtype, types.bitReinterpret(rate_groups.SharedExpert, se), limit, kept, bad);
+    pub fn rate_groups_moeDecodeClampedSharedRedo(s: Stream, x: Arr, rb: *const types.Ragged, slots: Arr, host_slots: []const u16, scores: Arr, topk: c_int, out_dtype: Dt, se: types.SharedExpert, limit: c_int, kept: types.Kept, bad: []const u32, expand: ?types.StreamExpand) anyerror!?Arr {
+        return rate_groups.moeDecodeClampedSharedRedo(s, x, asImpl(*const rate_groups.Ragged, rb), slots, host_slots, scores, topk, out_dtype, types.bitReinterpret(rate_groups.SharedExpert, se), limit, kept, bad, expand);
     }
     pub fn rate_groups_moeDecodeClampedWith(s: Stream, x: Arr, rb: *const types.Ragged, slots: Arr, scores: Arr, topk: c_int, out_dtype: Dt, shared: ?Arr, gate: ?Arr, limit: c_int, opts: types.DecodeOpts) anyerror!Arr {
         return rate_groups.moeDecodeClampedWith(s, x, asImpl(*const rate_groups.Ragged, rb), slots, scores, topk, out_dtype, shared, gate, limit, opts);

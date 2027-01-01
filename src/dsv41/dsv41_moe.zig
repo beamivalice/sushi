@@ -720,12 +720,16 @@ fn loraDownCb(s: mlx.mlx_stream, x: A, a_t: A, out: *A) callconv(.c) exl3.rate_g
     return .success();
 }
 
+fn streamExpand(expand: ?Expand) ?exl3.rate_groups.StreamExpand {
+    return if (expand) |e| .{ .x = e.x, .post = e.post, .comb = e.comb, .fp32 = kernels.hcExpandIsFp32() } else null;
+}
+
 fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !?A {
     const ly = sl.ly;
     const has_lora = w_mod.sharedLora(ly);
     if (has_lora and (!allow_shared_lora or keep != null or sl.act != .bfloat16 or mlx.mlx_array_dtype(x) != .bfloat16 or sl.tap != null)) return null;
     const se = (if (has_lora) sharedBankRaw(ly) else w_mod.sharedBank(ly)) orelse return null;
-    const epi: ?exl3.rate_groups.StreamExpand = if (expand) |e| .{ .x = e.x, .post = e.post, .comb = e.comb, .fp32 = kernels.hcExpandIsFp32() } else null;
+    const epi = streamExpand(expand);
     var shared_lora: ?exl3.rate_groups.SharedLora = null;
     var msc = sc.child();
     defer msc.deinit();
@@ -821,8 +825,8 @@ pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *con
         return try sc.reshape(try sc.keep(y), &.{ ci(L), ci(dim(x, 1)) });
     }
     const se = w_mod.sharedBank(sl.ly) orelse return null;
-    const y = try exl3.rate_groups.moeDecodeClampedSharedRedo(sc.s, x, rb, flat, host_slots, scores, k, out_dt, se, limit, kept, bad) orelse return null;
-    return try sc.reshape(try sc.keep(y), &.{ ci(L), ci(dim(x, 1)) });
+    const y = try exl3.rate_groups.moeDecodeClampedSharedRedo(sc.s, x, rb, flat, host_slots, scores, k, out_dt, se, limit, kept, bad, streamExpand(sl.expand)) orelse return null;
+    return try sc.reshape(try sc.keep(y), if (sl.expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
 }
 
 /// `stqRouted` with shared-folded LoRA disabled (used by speculative settle on streamed layers so
@@ -1032,17 +1036,19 @@ pub fn residentLayer(ctx: MoeCtx, li: usize) bool {
     return if (hk.all_resident) |ar| ar(hk.ctx) else false;
 }
 
-/// Whether the layer's routed chain, queued from the cache map or mapped on a resident layer, writes the new
-/// hyper-connection stream itself: a trellis layer of the backbone at decode width, where `hcExpand` is the kernel and
-/// nothing reads the sum.
+/// Whether the routed chain can write the hyper-connection stream directly at decode width.
 pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
     const rows = dim(x1, 0);
-    const resident_or_dspark = if (li < ctx.cfg.layers)
-        (sh.spec_on or (residentLayer(ctx, li) and ctx.layers[li].shared[0].stq != null)) and ctx.experts.* == .hook
-    else
-        ctx.dspark != null and ctx.layers[li].shared[0].stq != null;
+    const ly = &ctx.layers[li];
+    const can_fold = if (li < ctx.cfg.layers) blk: {
+        if (ctx.experts.* != .hook) return false;
+        if (sh.spec_on) break :blk true;
+        // Waiting for the picks must preserve the shared projection and rounding of a queued hit.
+        const waiting = rows <= cfg_mod.route_spec_rows and ctx.act == .bfloat16 and ctx.experts.hook.spec != null and !w_mod.sharedLora(ly);
+        break :blk ly.shared[0].stq != null and (waiting or residentLayer(ctx, li));
+    } else ctx.dspark != null and ly.shared[0].stq != null;
     const decode_rows = rows <= exl3.kernels.DECODE_ROWS_MAX or (!sh.spec_on and joinedDecodeMoeRow(rows, ctx.layers[li].top_k, ctx.rows));
-    return !tp.on() and (!w_mod.sharedLora(&ctx.layers[li]) or sh.spec_on or !kernels.hcExpandIsFp32()) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
+    return !tp.on() and (!w_mod.sharedLora(&ctx.layers[li]) or sh.spec_on or !kernels.hcExpandIsFp32()) and ctx.fused and mlx.streamIsGpu(ctx.s) and can_fold and sh.img.ctx == null and ctx.cfg.expert_dec != null and
         decode_rows and ctx.trace == null and ctx.tap == null and ctx.prof(rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }
@@ -1127,7 +1133,7 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r_in: kernels.
             var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, .{ .layer = ctx.sharedLayer(li, expand) }, if (early_submit) rode[0..rode_n] else null);
             errdefer q.kept.deinit();
             const out = try sc.astype(q.out, ctx.act);
-            sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .early_submitted = early_submit, .kept = q.kept };
+            sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .early_submitted = early_submit, .folded = expand != null, .kept = q.kept };
             if (pred.ctx != null) {
                 const tight = if (hk.tight_residency) |tr| tr(hk.ctx) else false;
                 sh.spec.?.pred = sc.out(pred);
@@ -1137,21 +1143,19 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r_in: kernels.
             }
             return out;
         }
-        // At decode widths the GPU runs the shared expert while the host reads the picks and fills the misses, and the
-        // layer is only submitted: the next layer's picks depend on it, so their read is the one wait per layer.
+        // Submit the picks before reading them on the host. A separate shared expert can run during the fill.
         // On Cooler resident layers the host never reads the picks, so skip the per-layer CB split.
         const early = !ctx.sync_layers and rows <= exl3.kernels.DECODE_ROWS_MAX;
         const resident = residentLayer(ctx, li);
         if (early and !resident) try w_mod.submitWith(r.idx, ride);
-        // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
-        // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
+        // A folded expand consumes the shared plane directly, including when the host waited for the picks.
         // Joined 17..64-row resident passes keep the `moeDecodeClampedWith` entry (sorted INT8/BF16 NAX MoE on
         // matrix-unit GPUs, `group = 4` SIMD fallback off-NAX) paired with INT8 NAX row-32 `sharedExpert` and
         // folded `hcExpand` epilogue (`!wide`, `!rides`).
         const joined_decode = resident and joinedDecodeMoeRow(rows, ly.top_k, ctx.rows);
         const wide = !w_mod.sharedLora(ly) and ctx.tap == null and ctx.shared_fold and rows > exl3.kernels.DECODE_ROWS_MAX and !joined_decode and ly.shared[0].stq != null;
         const lora_rides = w_mod.sharedLora(ly) and rows <= exl3.kernels.DECODE_ROWS_MAX and ctx.act == .bfloat16 and mlx.mlx_array_dtype(h) == .bfloat16;
-        const rides = (!w_mod.sharedLora(ly) or lora_rides) and !wide and rows <= exl3.kernels.DECODE_ROWS_MAX and ctx.tap == null and pf == null and ly.shared[0].stq != null and resident;
+        const rides = (!w_mod.sharedLora(ly) or lora_rides) and !wide and rows <= exl3.kernels.DECODE_ROWS_MAX and ctx.tap == null and pf == null and ly.shared[0].stq != null and (resident or expand != null);
         const sy: SharedOp = if (wide)
             .{ .layer = ctx.sharedLayer(li, null) }
         else if (rides)
@@ -1362,7 +1366,9 @@ pub fn settleRecordAt(ctx: MoeCtx, u: *const Unresolved, latest_visit: usize) !?
     var sc = ctx.scope();
     defer sc.deinit();
     const t0 = w_mod.readStart();
-    const sum = try hk.spec.?.settle(hk.ctx, &sc, u.li, u.h, u.idx, u.wts, .{ .layer = ctx.sharedLayer(u.li, null) }, u.map, u.kept);
+    // Replay the queued epilogue on the same down planes. Precomputed shared outputs use a separate expand.
+    const expand: ?Expand = if (u.folded and !u.kept.pre_shared and u.kept.down.ctx != null) .{ .x = u.x1, .post = u.post, .comb = u.comb } else null;
+    const sum = try hk.spec.?.settle(hk.ctx, &sc, u.li, u.h, u.idx, u.wts, .{ .layer = ctx.sharedLayer(u.li, expand) }, u.map, u.kept);
     w_mod.readDone(w_mod.shared().settle_site, t0);
     if (plan_api.current().mode != .dry) {
         const st = shared();
@@ -1370,6 +1376,7 @@ pub fn settleRecordAt(ctx: MoeCtx, u: *const Unresolved, latest_visit: usize) !?
         if ((st.spec_kept + st.spec_rebuilt) % 4096 == 0) log.info("[dsv41] route-spec: {d} layers kept, {d} rebuilt after a pick left the map ({d} of those {d} picks recomputed)\n", .{ st.spec_kept, st.spec_rebuilt, st.spec_redo_picks, st.spec_rebuilt_picks });
     }
     if (sum == null) return null;
+    if (expand != null) return sc.out(sum.?);
     var esc = sc.child();
     defer esc.deinit();
     return esc.out(try w_mod.hcExpand(&esc, ctx.fused, u.x1, try esc.astype(sum.?, ctx.act), u.post, u.comb));

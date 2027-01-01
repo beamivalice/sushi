@@ -1031,6 +1031,19 @@ pub const REDUCE_EXPAND_SOURCE: [:0]const u8 =
     \\}
 ;
 
+/// Only the routed input changes on replay. Keep the queued reduction and expand order.
+pub fn expandRedo(comptime source: []const u8) [:0]const u8 {
+    return src_f16.metalReplaceFound(source,
+        \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base + lane4;
+        \\  v = float4(*(const device half4 *)(inner + xb));
+    ,
+        \\  const int at = redo[slot];
+        \\  const device half *planes = at >= 0 ? part : inner;
+        \\  const size_t xb = (size_t)(at >= 0 ? uint(at) : slot) * uint(ODIM) + base + lane4;
+        \\  v = float4(*(const device half4 *)(planes + xb));
+    );
+}
+
 pub const REDUCE_EXPAND_FP32_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     src_f16.metalReplaceFound(
         REDUCE_EXPAND_SOURCE,

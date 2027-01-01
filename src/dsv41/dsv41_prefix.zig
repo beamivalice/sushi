@@ -627,10 +627,10 @@ pub fn markRows(cache: *transformer.KVCache, s: mlx.mlx_stream) !void {
 }
 
 /// Names the canonical trunk layout for the SSD cache namespace: trunk MLA/KV rows are identical whether DSpark
-/// drafting is enabled or disabled, so both modes share `"dsv41-state-v6"` and remap window slack on cross-mode restore.
+/// drafting is enabled or disabled, so both modes share `"dsv41-state-v7"` and remap window slack on cross-mode restore.
 pub fn namespaceTag(dspark: bool) []const u8 {
     _ = dspark;
-    return "dsv41-state-v6";
+    return "dsv41-state-v7";
 }
 
 /// Tokens of compressed rows and index keys one `g<n>` segment of an SSD entry holds.
@@ -1878,21 +1878,21 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
 
     // C2: DSV4.1 trunk namespace is decoupled from drafterOn() so toggling --mtp preserves SSD trunk cache,
     // while inexact DSpark verify (`dspark && !dspark_exact`) and lossy `-cbias3-` remain strictly isolated.
-    try testing.expectEqualStrings("dsv41-state-v6", full);
-    try testing.expectEqualStrings("dsv41-state-v6-simd", k_simd);
-    try testing.expectEqualStrings("dsv41-state-v6", k_dspark);
-    try testing.expectEqualStrings("dsv41-state-v6-dsparkinexact", k_dspark_inexact);
-    try testing.expectEqualStrings("dsv41-state-v6-tp2", k_tp2);
-    try testing.expectEqualStrings("dsv41-state-v6-tp4", k_tp4);
-    try testing.expectEqualStrings("dsv41-state-v6-tp2", k_dspark_tp2);
+    try testing.expectEqualStrings("dsv41-state-v7", full);
+    try testing.expectEqualStrings("dsv41-state-v7-simd", k_simd);
+    try testing.expectEqualStrings("dsv41-state-v7", k_dspark);
+    try testing.expectEqualStrings("dsv41-state-v7-dsparkinexact", k_dspark_inexact);
+    try testing.expectEqualStrings("dsv41-state-v7-tp2", k_tp2);
+    try testing.expectEqualStrings("dsv41-state-v7-tp4", k_tp4);
+    try testing.expectEqualStrings("dsv41-state-v7-tp2", k_dspark_tp2);
     try testing.expectEqualStrings(k8, k8_dspark);
     // The ALU mix sums in another order than the matrix-unit one: its states are their own, beside either attention arm.
     const k_hcalu = try layoutKey(a, false, true, true, true, null, 0, false, .off, 1);
     defer a.free(k_hcalu);
     const k_simd_hcalu = try layoutKey(a, false, false, true, true, null, 0, false, .off, 1);
     defer a.free(k_simd_hcalu);
-    try testing.expectEqualStrings("dsv41-state-v6-hcalu", k_hcalu);
-    try testing.expectEqualStrings("dsv41-state-v6-simd-hcalu", k_simd_hcalu);
+    try testing.expectEqualStrings("dsv41-state-v7-hcalu", k_hcalu);
+    try testing.expectEqualStrings("dsv41-state-v7-simd-hcalu", k_simd_hcalu);
     {
         const attn_override = @import("dsv41_forward_call.zig").attnSmatOverridePtr();
         const prev = attn_override.*;
@@ -1900,10 +1900,10 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
         attn_override.* = true;
         const k_smat_hcalu = try layoutKey(a, false, false, true, true, null, 0, false, .off, 1);
         defer a.free(k_smat_hcalu);
-        try testing.expectEqualStrings("dsv41-state-v6-smat-hcalu", k_smat_hcalu);
+        try testing.expectEqualStrings("dsv41-state-v7-smat-hcalu", k_smat_hcalu);
         const k_nax_unaffected = try layoutKey(a, false, true, true, true, null, 0, true, .off, 1);
         defer a.free(k_nax_unaffected);
-        try testing.expectEqualStrings("dsv41-state-v6", k_nax_unaffected);
+        try testing.expectEqualStrings("dsv41-state-v7", k_nax_unaffected);
     }
     const no_dspark = try layoutKey(a, false, true, true, false, null, 0, true, .off, 1);
     defer a.free(no_dspark);
@@ -1959,17 +1959,17 @@ test "diskLayoutKey: L-70 separates single-node and TP boots sharing one SSD pre
     tp.shared().planned_size = 1;
     const k1 = (try diskLayoutKey(a, &cfg, "", &xfm)).?;
     defer a.free(k1);
-    try testing.expectEqualStrings("dsv41-state-v6", k1);
+    try testing.expectEqualStrings("dsv41-state-v7", k1);
 
     tp.shared().planned_size = 2;
     const k2 = (try diskLayoutKey(a, &cfg, "", &xfm)).?;
     defer a.free(k2);
-    try testing.expectEqualStrings("dsv41-state-v6-tp2", k2);
+    try testing.expectEqualStrings("dsv41-state-v7-tp2", k2);
 
     tp.shared().planned_size = 4;
     const k4 = (try diskLayoutKey(a, &cfg, "", &xfm)).?;
     defer a.free(k4);
-    try testing.expectEqualStrings("dsv41-state-v6-tp4", k4);
+    try testing.expectEqualStrings("dsv41-state-v7-tp4", k4);
 }
 
 /// Thought tokens under which the prompt-end snapshot's re-prefill is cheap enough to skip a decode restore point.

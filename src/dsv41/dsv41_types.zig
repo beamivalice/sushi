@@ -852,6 +852,7 @@ pub const Unresolved = struct {
     pred_bos: BosKind = .all,
     pred_visit: usize = 0,
     early_submitted: bool = false,
+    folded: bool = false,
     kept: exl3.rate_groups.Kept = .{},
 
     pub fn deinit(self: *Unresolved) void {

@@ -1528,7 +1528,7 @@ fn redoCaseSteps(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se:
     defer _ = mlx.mlx_array_free(xb);
     const n: u32 = @intCast(rows * topk);
     const one = [_]u32{n / 2};
-    const two = [_]u32{ 0, n - 1 };
+    const two = [_]u32{ n - 1, 0 };
     const three = [_]u32{ 1, n / 2, n - 2 };
     var all: [128]u32 = undefined;
     for (all[0..n], 0..) |*v, i| v.* = @intCast(i);
@@ -1556,7 +1556,8 @@ fn redoCaseSteps(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se:
     const r: c_int = @intCast(rows);
     const xa = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ r, 4, @intCast(hidden) }, 3, .bfloat16));
     defer _ = mlx.mlx_array_free(xa);
-    const pa = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ r, 4 }, 2, .float32));
+    const post: [4 * kernels.DECODE_ROWS_MAX]f32 = @splat(1);
+    const pa = try host_side.made(mlx.mlx_array_new_data(&post, &[_]c_int{ r, 4 }, 2, .float32));
     defer _ = mlx.mlx_array_free(pa);
     const ca = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ r, 4, 4 }, 3, .float32));
     defer _ = mlx.mlx_array_free(ca);
@@ -1582,7 +1583,7 @@ fn redoCaseSteps(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se:
         try mlx.check(mlx.mlx_array_eval(first));
         kernels.setDecodeParams(dec);
         kernels.resetFusedDispatchCount();
-        const got = (try rg.moeDecodeClampedSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, se, limit, kept, bad)) orelse return error.TestUnexpectedResult;
+        const got = (try rg.moeDecodeClampedSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, se, limit, kept, bad, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(got);
         var cg = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cg);
@@ -1590,6 +1591,19 @@ fn redoCaseSteps(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se:
         // The picks' prepare, pair, mid and down, then the reduce over the kept planes.
         try std.testing.expectEqual(@as(u32, 5), kernels.fusedDispatchCount());
         try std.testing.expectEqualSlices(u8, want_bytes, got_bytes);
+        if (folded and step.kind == .two) {
+            const expand: rg.StreamExpand = .{ .x = xa, .post = pa, .comb = ca, .fp32 = rows == 1 };
+            const ref = (try rg.moeDecodeClampedSharedFusedExpand(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, limit, expand)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(ref);
+            kernels.resetFusedDispatchCount();
+            const replay = (try rg.moeDecodeClampedSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, se, limit, kept, bad, expand)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(replay);
+            var cr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cr);
+            const pair = try bytesPair(s, ref, replay, &cr, &cg);
+            try std.testing.expectEqual(@as(u32, 5), kernels.fusedDispatchCount());
+            try std.testing.expectEqualSlices(u8, pair[0], pair[1]);
+        }
     }
 }
 
@@ -1709,7 +1723,7 @@ fn preSharedRedoCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture,
         try std.testing.expect(kept.down.ctx != null and kept.shared.ctx != null);
 
         // Guardrails: incompatible redo mode, empty/OOB bad, invalid limit, or mismatched shared size decline cleanly.
-        try std.testing.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, se, limit, kept, bad));
+        try std.testing.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, se, limit, kept, bad, null));
         try std.testing.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedPreSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, limit, kept, &.{}));
         const oob = [_]u32{n};
         try std.testing.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedPreSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, limit, kept, &oob));
@@ -6138,7 +6152,7 @@ test "exl3 rate groups: fz_{pair,down}[_g2]_smat NSG=8 matches NSG=4 on GPU and 
             for (slots_u32, host16) |sv, *dv| dv.* = @intCast(sv);
             const bad = [_]u32{ 0, 5 };
             kernels.setDecodeParams(dec);
-            const redo_ex = (try rg.moeDecodeClampedSharedRedo(es, xb, &tm_wide, f_wide.slots, host16, f_wide.scores, f_wide.topk(), .float32, se_wide, limit, kept_ex, &bad)) orelse return error.TestUnexpectedResult;
+            const redo_ex = (try rg.moeDecodeClampedSharedRedo(es, xb, &tm_wide, f_wide.slots, host16, f_wide.scores, f_wide.topk(), .float32, se_wide, limit, kept_ex, &bad, null)) orelse return error.TestUnexpectedResult;
             defer _ = mlx.mlx_array_free(redo_ex);
             var cr = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(cr);

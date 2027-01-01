@@ -6,6 +6,8 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- DeepSeek-V4.1 keeps the same rounding on streamed expert hits, misses and waits during fused decoding.
+
 - Mistral 5 ragged-MXFP4 prefill uses wider NAX matrix tiles for faster prefill while keeping model outputs unchanged.
 - `--expert-cache-bias` now weighs each row of a draft round of up to 16 rows (DeepSeek-V4.1, Mistral 5, Hy4.1-Flash, and a Qwen 4 request that drafts alone): rows whose token the drafter is sure of, or that are unlikely to be kept, lean more on cached experts, and open ones less, which lowers a preset's KLD at about the same SSD reads.
 - Bare JSON tool calls whose keys use JSON escapes (such as `"n\u0061me"`) now parse and stream like their plain-key equivalents.
