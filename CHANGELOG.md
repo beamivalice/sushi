@@ -9,6 +9,7 @@ earlier history is mlx-serve's, in that project's changelog.
 - Mistral 5 ragged-MXFP4 prefill uses wider NAX matrix tiles for faster prefill while keeping model outputs unchanged.
 - Bare JSON tool calls whose keys use JSON escapes (such as `"n\u0061me"`) now parse and stream like their plain-key equivalents.
 - No-tool streams now trim trailing tabs and carriage returns at thought closures and cut tool markup like non-stream replies, while keeping interior part tabs intact.
+- MTP can skip rejected draft steps on Mistral 5 Flash when a flat residual previously forced the whole chain to run.
 
 ---
 

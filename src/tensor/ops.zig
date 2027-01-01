@@ -552,7 +552,14 @@ fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *
         p.constant(n, n_in + 1);
         const threads = (out.size() + flat_per_thread - 1) / flat_per_thread;
         const max_tg = if (pipeline.max_threads > 0) @min(pipeline.max_threads, 256) else 256;
-        core.dispatch(p, .{ .x = threads }, .{ .x = @min(threads, max_tg) });
+        var group: usize = @min(threads, max_tg);
+        // A partial group makes the whole pending draft chain run unconditionally.
+        // Flat lanes are independent, so use an exact divisor when it keeps full SIMD groups.
+        if (p.rec) |rec| {
+            if (rec.gate != null and group % 32 == 0 and threads % 32 == 0)
+                group = std.math.gcd(threads, group);
+        }
+        core.dispatch(p, .{ .x = threads }, .{ .x = group });
         return out;
     }
     var narrow = out.size() <= std.math.maxInt(i32);
