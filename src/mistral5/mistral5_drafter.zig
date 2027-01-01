@@ -7,6 +7,7 @@ const dr = @import("../drafter_round.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
 const types = @import("mistral5_types.zig");
 const state = @import("mistral5_state.zig");
+const prefix = @import("mistral5_prefix.zig");
 const m5_tp = @import("mistral5_tp.zig");
 const mtp = fwd_call.drafter;
 const tp = @import("../tp_types.zig");
@@ -96,7 +97,12 @@ pub const Hooks = struct {
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
         const cap: u32 = @intCast(stageBlock(xfm));
-        const block = try mtp.draft(m, r, t1, @min(cap, limit orelse cap));
+        const eff_limit: usize = @min(cap, limit orelse cap);
+        if (fwd_call.modelMtpEnabled(m) and r.cache.pos > 0 and r.hidden.ctx != null) {
+            const need = @min(r.limit, r.cache.pos + @min(types.mtp_depth, eff_limit) + 1);
+            try prefix.reserveForStep(xfm, m, r, need);
+        }
+        const block = try mtp.draft(m, r, t1, eff_limit);
         if (meter) |timer| timer.mark(.stage);
         return block;
     }
@@ -119,7 +125,12 @@ pub const Hooks = struct {
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
         const cap: u32 = @intCast(stageBlock(xfm));
-        const block = try mtp.draftSampled(m, r, t1, @min(cap, limit orelse cap), sampling, round_root, draw_base);
+        const eff_limit: usize = @min(cap, limit orelse cap);
+        if (fwd_call.modelMtpEnabled(m) and r.cache.pos > 0 and r.hidden.ctx != null) {
+            const need = @min(r.limit, r.cache.pos + @min(types.mtp_depth, eff_limit) + 1);
+            try prefix.reserveForStep(xfm, m, r, need);
+        }
+        const block = try mtp.draftSampled(m, r, t1, eff_limit, sampling, round_root, draw_base);
         if (meter) |timer| timer.mark(.stage);
         return block;
     }
@@ -144,6 +155,7 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
+        try prefix.reserveForStep(xfm, m, r, r.cache.pos + 1);
         if (tp.canLeadLive()) try m5_tp.leadVerifyPlain(m, r, id);
         const logits = if (fwd_call.modelGreedyVerifyEligible(m, ctx, xfm.suppress_mask != null, 1))
             try fwd_call.modelVerifyPlainGreedy(m, r, id, xfm.suppress_mask)
@@ -163,6 +175,11 @@ pub const Hooks = struct {
         const v_rows: u16 = @intCast(@min(ids.len, std.math.maxInt(u16)));
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = 1, .total_rows = v_rows, .verify_rows = v_rows });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
+        if (r.verify != null) return error.Mistral5VerifyOpen;
+        if (ids.len == 0 or ids.len > types.verify_max) return error.SpecDecodeUnsupported;
+        if (r.cache.pos + ids.len > r.limit) return error.Mistral5ContextExceeded;
+        if (r.spec.gdp_count > state.max_gdp) return error.TensorShape;
+        try prefix.reserveForStep(xfm, m, r, r.cache.pos + ids.len);
         try r.beginVerify(ids);
         errdefer r.abortVerify();
         if (tp.canLeadLive()) try m5_tp.leadVerify(m, r, ids);
@@ -215,8 +232,13 @@ pub fn beginGroupVerify(xfm: *Trunk, ctx: *Ctx, ids: []const u32) !void {
     const m = try fwd_call.of(xfm);
     const r = fwd_call.modelRequest(m, ctx);
     if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
+    if (r.verify != null) return error.Mistral5VerifyOpen;
+    if (ids.len == 0 or ids.len > types.verify_max) return error.SpecDecodeUnsupported;
+    if (r.cache.pos + ids.len > r.limit) return error.Mistral5ContextExceeded;
+    if (r.spec.gdp_count > state.max_gdp) return error.TensorShape;
     const scope = api.enter(fwd_call.modelStream(m));
     defer scope.end();
+    try prefix.reserveForStep(xfm, m, r, r.cache.pos + ids.len);
     const VerifyCtx = struct {
         m: *types.ModelOpaque,
         r: *state.Request,

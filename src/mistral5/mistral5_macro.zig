@@ -559,10 +559,12 @@ pub fn forwardWithWidth(xfm: *Trunk, m: *model.Model, r: *state.Request, ctx: *F
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
     if (r.offload_rt != null or m.kv_offload != null) return error.TensorUnsupported;
 
-    const reserve_need = if (ctx.cache.end_tokens > 0) @min(r.limit, ctx.cache.end_tokens) else r.cache.pos +| ids.len;
+    const end_bound = ctx.cache.end_tokens;
+    const reserve_need = r.reserveGoal(r.cache.pos +| ids.len, end_bound);
     const wide_cap = try model.ScopedWideCap.enterIf(xfm, true);
     defer wide_cap.end();
     if (reserve_need > 0) try r.reserve(reserve_need);
+    r.end_tokens = end_bound;
 
     const prev_pp = mlx.engine.setPassPhase(.{
         .kind = .prefill,
@@ -637,11 +639,15 @@ const TestShardWriter = struct {
     }
 
     fn add(self: *@This(), name: []const u8, dtype: []const u8, shape: []const usize, data: []const u8) !void {
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        const owned_data = try self.allocator.dupe(u8, data);
+        errdefer self.allocator.free(owned_data);
         var e = Entry{
-            .name = try self.allocator.dupe(u8, name),
+            .name = owned_name,
             .dtype = dtype,
             .ndim = shape.len,
-            .data = try self.allocator.dupe(u8, data),
+            .data = owned_data,
         };
         for (shape, 0..) |d, i| e.shape[i] = d;
         try self.entries.append(self.allocator, e);
@@ -1613,4 +1619,11 @@ test "mistral5_macro: a group halves its sub-chunk until headroom holds the most
     try t.expectEqual(Group{ .sub = 4096, .rows = 4096 }, pickGroup(4096, 16384, Fake{ .rows = 8192 }));
     // Odd widths are never split.
     try t.expectEqual(Group{ .sub = 3001, .rows = 3001 }, pickGroup(3001, 12004, Fake{ .rows = 6002 }));
+}
+
+pub fn testShardAdd(a: std.mem.Allocator) !void {
+    var writer: TestShardWriter = .{ .allocator = a };
+    defer writer.deinit();
+    try writer.add("weight", "U8", &.{4}, "data");
+    try writer.add("bias", "F32", &.{2}, "01234567");
 }

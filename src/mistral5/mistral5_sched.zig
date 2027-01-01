@@ -188,6 +188,7 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         }
     }
     var goals: [types.max_batch]usize = undefined;
+    var targets: [types.max_batch]usize = undefined;
     var resets: [types.max_batch]bool = undefined;
     var will_reserve = false;
     for (groups, ctxs, 0..) |g, ctx, i| {
@@ -197,13 +198,15 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
             if (g.req.cache.pos != 0 or g.req.verify != null or g.req.hidden.ctx != null) g.req.reset() else g.req.cache.reset();
         }
         try fwd_call.modelEnsureOffload(m, g.req);
-        const need = @max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens));
+        const need = g.req.reserveGoal(ctx.cache.step + g.rows, goals[i]);
+        targets[i] = need;
         if (need > g.req.cache.capacity or g.req.cache.offload_kv != (g.req.offload_rt != null)) will_reserve = true;
     }
     const cap = try @import("mistral5_prefix.zig").ScopedLiveCap.enter(xfm, fwd_call.modelStream(m), total > types.verify_max or will_reserve);
     defer cap.end();
-    for (groups, ctxs) |g, ctx| {
-        try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
+    for (groups, targets[0..n], goals[0..n]) |g, target, goal| {
+        try g.req.reserve(target);
+        g.req.end_tokens = goal;
     }
     if (tp.canLeadLive()) try m5_tp.leadForwardPrefillGroups(m, groups, goals[0..n], resets[0..n], ids[0..total]);
     const emb = try fwd_call.modelEmbed(m, ids[0..total]);
@@ -488,6 +491,7 @@ const SchedSpec = struct {
     ) !group_sched.PlainForwardRaw {
         if (plainGreedyBatchEligible(m, batch)) |g| {
             const n = reqs.len;
+            for (reqs) |r| try @import("mistral5_prefix.zig").reserveForStep(xfm, m, r, r.cache.pos + 1);
             const pp = group_sched.ScopedPassPhase.enter(.decode, n, n);
             defer pp.end();
             forwarded.* = true;
@@ -517,6 +521,7 @@ const SchedSpec = struct {
         forwarded: *bool,
     ) !group_sched.PlainForwardRaw {
         const n = reqs.len;
+        for (reqs) |r| try @import("mistral5_prefix.zig").reserveForStep(xfm, m, r, r.cache.pos + 1);
         const pp = group_sched.ScopedPassPhase.enter(.decode, n, n);
         defer pp.end();
         forwarded.* = true;
@@ -529,7 +534,7 @@ const SchedSpec = struct {
     }
 
     pub fn forwardVerify(
-        _: *Trunk,
+        xfm: *Trunk,
         m: *Model,
         reqs: []const *Request,
         perm: []const usize,
@@ -542,6 +547,7 @@ const SchedSpec = struct {
     ) !api.Arr {
         var groups: [types.max_batch]state.GroupSpec = undefined;
         for (perm, 0..) |orig, k| groups[k] = .{ .req = reqs[orig], .ids = ids[orig] };
+        for (groups[0..reqs.len]) |g| try @import("mistral5_prefix.zig").reserveForStep(xfm, m, g.req, g.req.cache.pos + g.ids.len);
         const pp = group_sched.ScopedPassPhase.enter(.mtp_verify, reqs.len, total);
         defer pp.end();
         rollback_reset.* = true;
