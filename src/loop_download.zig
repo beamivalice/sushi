@@ -397,13 +397,14 @@ fn fetchRemoteManifestOnce(
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
-        "curl",              "-sL",
-        "--connect-timeout", "3",
-        "--max-time",        "8",
-        "--max-filesize",    "262144",
-        "-D",                hdr_tmp.path,
-        "-w",                "%{http_code}",
-        "-o",                body_tmp.path,
+        "curl",         "-g",
+        "-sL",          "--connect-timeout",
+        "3",            "--max-time",
+        "8",            "--max-filesize",
+        "262144",       "-D",
+        hdr_tmp.path,   "-w",
+        "%{http_code}", "-o",
+        body_tmp.path,
     });
     if (auth.arg) |hdr| try argv.appendSlice(allocator, &.{ "-H", hdr });
     try argv.append(allocator, url);
@@ -1130,12 +1131,13 @@ fn downloadOneTransfer(
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
-        "curl",              "-L",
-        "--connect-timeout", "5",
-        "--speed-limit",     "1024",
-        "--speed-time",      "60",
-        "--create-dirs",     "-sS",
-        "-w",                "%{http_code}",
+        "curl",         "-g",
+        "-L",           "--connect-timeout",
+        "5",            "--speed-limit",
+        "1024",         "--speed-time",
+        "60",           "--create-dirs",
+        "-sS",          "-w",
+        "%{http_code}",
     });
     if (hdr_path) |hp| try argv.appendSlice(allocator, &.{ "-D", hp });
     if (auth.arg) |hdr| try argv.appendSlice(allocator, &.{ "-H", hdr });
