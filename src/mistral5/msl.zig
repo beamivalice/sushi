@@ -4174,42 +4174,11 @@ pub const moe = struct {
         \\    *reinterpret_cast<threadgroup half4*>(dst)=half4(0);
         \\    *reinterpret_cast<threadgroup half4*>(dst+4)=half4(0);
         \\}
-        \\inline __attribute__((always_inline)) float m5g_dot_row_expert(const device bfloat16_t* x_base,const device bfloat16_t* g_row,uint K,uint lane,bool n_eq_1){
+        \\inline __attribute__((always_inline)) float m5g_dot_row_expert(const device bfloat16_t* x_base,const device bfloat16_t* g_row,uint K,uint lane){
         \\    float a0=0.f;
         \\    if(!(K&7u)) {
         \\        const bool aligned16=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&15u)==0u);
         \\        if(aligned16) {
-        \\            if(n_eq_1) {
-        \\                float acc0=0.f, acc1=0.f;
-        \\                uint k=lane*8u;
-        \\                for(;k+768u<K;k+=1024u) {
-        \\                    const size_t ks=size_t(k);
-        \\                    uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
-        \\                    uint4 x0=*reinterpret_cast<const device uint4*>(x_base+ks);
-        \\                    uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
-        \\                    uint4 x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
-        \\                    uint4 w2=*reinterpret_cast<const device uint4*>(g_row+ks+512u);
-        \\                    uint4 x2=*reinterpret_cast<const device uint4*>(x_base+ks+512u);
-        \\                    uint4 w3=*reinterpret_cast<const device uint4*>(g_row+ks+768u);
-        \\                    uint4 x3=*reinterpret_cast<const device uint4*>(x_base+ks+768u);
-        \\                    acc0+=m5g_dot8(x0,w0);
-        \\                    acc1+=m5g_dot8(x1,w1);
-        \\                    acc0+=m5g_dot8(x2,w2);
-        \\                    acc1+=m5g_dot8(x3,w3);
-        \\                }
-        \\                for(;k+256u<K;k+=512u) {
-        \\                    const size_t ks=size_t(k);
-        \\                    uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks), x0=*reinterpret_cast<const device uint4*>(x_base+ks);
-        \\                    uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u), x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
-        \\                    acc0+=m5g_dot8(x0,w0);
-        \\                    acc1+=m5g_dot8(x1,w1);
-        \\                }
-        \\                for(;k<K;k+=256u) {
-        \\                    const size_t ks=size_t(k);
-        \\                    acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+ks),*reinterpret_cast<const device uint4*>(g_row+ks));
-        \\                }
-        \\                return simd_sum(acc0+acc1);
-        \\            }
         \\            uint k=lane*8u;
         \\            for(;k+768u<K;k+=1024u) {
         \\                const size_t ks=size_t(k);
@@ -4231,20 +4200,6 @@ pub const moe = struct {
         \\                a0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+ks),*reinterpret_cast<const device uint4*>(g_row+ks));
         \\            }
         \\        } else {
-        \\            if(n_eq_1) {
-        \\                float acc0=0.f, acc1=0.f;
-        \\                uint k=lane*8u;
-        \\                for(;k+256u<K;k+=512u) {
-        \\                    const size_t ks=size_t(k);
-        \\                    acc0+=m5g_dot8_bf(x_base+ks,g_row+ks);
-        \\                    acc1+=m5g_dot8_bf(x_base+ks+256u,g_row+ks+256u);
-        \\                }
-        \\                for(;k<K;k+=256u) {
-        \\                    const size_t ks=size_t(k);
-        \\                    acc0+=m5g_dot8_bf(x_base+ks,g_row+ks);
-        \\                }
-        \\                return simd_sum(acc0+acc1);
-        \\            }
         \\            for(uint k=lane*8u;k<K;k+=256u) {
         \\                const size_t ks=size_t(k);
         \\                a0+=m5g_dot8_bf(x_base+ks,g_row+ks);
@@ -4400,39 +4355,6 @@ pub const moe = struct {
         \\if(!(K&7u)) {
         \\    const bool aligned16=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&15u)==0u);
         \\    if(aligned16) {
-        \\        if(n==1u) {
-        \\            float acc0=0.f, acc1=0.f;
-        \\            uint k=lane*8u;
-        \\            for(;k+768u<K;k+=1024u) {
-        \\                const size_t ks=size_t(k);
-        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
-        \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+ks);
-        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
-        \\                uint4 x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
-        \\                uint4 w2=*reinterpret_cast<const device uint4*>(g_row+ks+512u);
-        \\                uint4 x2=*reinterpret_cast<const device uint4*>(x_base+ks+512u);
-        \\                uint4 w3=*reinterpret_cast<const device uint4*>(g_row+ks+768u);
-        \\                uint4 x3=*reinterpret_cast<const device uint4*>(x_base+ks+768u);
-        \\                acc0+=m5g_dot8(x0,w0);
-        \\                acc1+=m5g_dot8(x1,w1);
-        \\                acc0+=m5g_dot8(x2,w2);
-        \\                acc1+=m5g_dot8(x3,w3);
-        \\            }
-        \\            for(;k+256u<K;k+=512u) {
-        \\                const size_t ks=size_t(k);
-        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks), x0=*reinterpret_cast<const device uint4*>(x_base+ks);
-        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u), x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
-        \\                acc0+=m5g_dot8(x0,w0);
-        \\                acc1+=m5g_dot8(x1,w1);
-        \\            }
-        \\            for(;k<K;k+=256u) {
-        \\                const size_t ks=size_t(k);
-        \\                acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+ks),*reinterpret_cast<const device uint4*>(g_row+ks));
-        \\            }
-        \\            float y=simd_sum(acc0+acc1);
-        \\            if(!lane) logits[size_t(t)*E+e]=y;
-        \\            return;
-        \\        }
         \\        if(!second) {
         \\            uint k=lane*8u;
         \\            for(;k+768u<K;k+=1024u) {
@@ -4481,22 +4403,6 @@ pub const moe = struct {
         \\            }
         \\        }
         \\    } else {
-        \\        if(n==1u) {
-        \\            float acc0=0.f, acc1=0.f;
-        \\            uint k=lane*8u;
-        \\            for(;k+256u<K;k+=512u) {
-        \\                const size_t ks=size_t(k);
-        \\                acc0+=m5g_dot8_bf(x_base+ks,g_row+ks);
-        \\                acc1+=m5g_dot8_bf(x_base+ks+256u,g_row+ks+256u);
-        \\            }
-        \\            for(;k<K;k+=256u) {
-        \\                const size_t ks=size_t(k);
-        \\                acc0+=m5g_dot8_bf(x_base+ks,g_row+ks);
-        \\            }
-        \\            float y=simd_sum(acc0+acc1);
-        \\            if(!lane) logits[size_t(t)*E+e]=y;
-        \\            return;
-        \\        }
         \\        for(uint k=lane*8u;k<K;k+=256u) {
         \\            const size_t ks=size_t(k);
         \\            const device bfloat16_t* gp=g_row+ks;
@@ -4661,10 +4567,10 @@ pub const moe = struct {
         \\                m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+size_t(e),y1);
         \\            }
         \\        } else {
-        \\            float y=m5g_dot_row_expert(x_base,g_row,K,lane,n==1u);
+        \\            float y=m5g_dot_row_expert(x_base,g_row,K,lane);
         \\            if(!lane) m5_coh_write_f32(scratch,size_t(t+sg)*E+size_t(e),y);
         \\            if(second) {
-        \\                float y1=m5g_dot_row_expert(x_base+size_t(4u)*K,g_row,K,lane,false);
+        \\                float y1=m5g_dot_row_expert(x_base+size_t(4u)*K,g_row,K,lane);
         \\                if(!lane) m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+size_t(e),y1);
         \\            }
         \\        }
