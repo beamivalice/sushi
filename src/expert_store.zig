@@ -4,6 +4,7 @@ const test_note = @import("test_note.zig");
 const io_mod = @import("expert_io.zig");
 const arch_meta = @import("arch/meta.zig");
 const expert_geometry = @import("expert_geometry.zig");
+const expert_drop = @import("expert_drop.zig");
 const expert_usage = @import("expert_usage.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -1109,6 +1110,17 @@ pub fn pair1Layer(catalog: *const CheckpointCatalog, meta: *const catalog_mod.Te
 }
 
 pub fn pair1LayerRange(catalog: *const CheckpointCatalog, meta: *const catalog_mod.TensorEntry, experts: u32, range: ?TpExpertRange) !Pair1Layer {
+    return pair1LayerFor(catalog, meta, experts, range, 0, null);
+}
+
+fn pair1LayerFor(
+    catalog: *const CheckpointCatalog,
+    meta: *const catalog_mod.TensorEntry,
+    experts: u32,
+    range: ?TpExpertRange,
+    layer: u16,
+    drop: ?*const expert_drop.DropSet,
+) !Pair1Layer {
     const slots = @import("pair1_slots.zig");
     if (meta.ndim != 2 or meta.wire_dtype != .u32 or meta.shape[0] == 0 or meta.shape[0] > experts or
         (meta.shape[1] != 3 and meta.shape[1] != 4)) return error.InvalidExpertGeometry;
@@ -1127,7 +1139,8 @@ pub fn pair1LayerRange(catalog: *const CheckpointCatalog, meta: *const catalog_m
                 group = part.shape[0];
                 const ov_lo: u64 = if (range) |r| @max(count, @as(u64, r.lo)) else count;
                 const ov_hi: u64 = if (range) |r| @min(count + group, @as(u64, r.hi)) else count + group;
-                take_n = ov_hi -| ov_lo;
+                const dropped_n: u64 = if (drop) |d| if (ov_hi > ov_lo) d.droppedIn(layer, @intCast(ov_lo), @intCast(ov_hi)) else 0 else 0;
+                take_n = (ov_hi -| ov_lo) -| dropped_n;
                 if (take_n > 0) kept_groups += 1;
             }
             if (group == 0 or group > experts or part.shape[0] != group or part.nbytes % group != 0)
@@ -1142,7 +1155,7 @@ pub fn pair1LayerRange(catalog: *const CheckpointCatalog, meta: *const catalog_m
         count += group;
     }
     if (count != experts) return error.InvalidExpertGeometry;
-    result.sizes[0] = if (range != null) kept_groups * @as(u64, meta.shape[1]) * 4 else meta.nbytes;
+    result.sizes[0] = if (range != null or drop != null) kept_groups * @as(u64, meta.shape[1]) * 4 else meta.nbytes;
     return result;
 }
 
@@ -1171,7 +1184,7 @@ fn pair1Bill(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, ge
         if (!std.mem.endsWith(u8, meta.name, suffix)) continue;
         if (layers == banks.len or meta.name.len <= "layers.".len + suffix.len) return error.UnknownWeight;
         const id = std.fmt.parseInt(u16, meta.name["layers.".len .. meta.name.len - suffix.len], 10) catch return error.UnknownWeight;
-        const bank = try pair1LayerRange(catalog, meta, total_experts, geometry.tp_expert_range);
+        const bank = try pair1LayerFor(catalog, meta, total_experts, geometry.tp_expert_range, id, geometry.drop);
         expected += 1 + slots.columns.len * meta.shape[0];
         try slabs.add(bank.layout);
         widest = @max(widest, bank.layout.offset(1, 6));
@@ -2527,4 +2540,94 @@ test "trellis grouped store slices tp_expert_range across rate groups" {
     var bad_geo = g0_geo;
     bad_geo.tp_expert_range = .{ .lo = 0, .hi = 4, .total = 16 };
     try expectError(error.TrellisRouterWidthMismatch, QuantStore.openForLayoutFromCatalogWithMode(t.allocator, &cat, bad_geo, .trellis_k4, false));
+}
+
+test "pair1Bill excludes experts dropped by geometry.drop" {
+    const t = std.testing;
+    const slots = @import("pair1_slots.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var hdr = std.ArrayList(u8).empty;
+    defer hdr.deinit(t.allocator);
+    var wm = std.ArrayList(u8).empty;
+    defer wm.deinit(t.allocator);
+    try hdr.append(t.allocator, '{');
+    try wm.appendSlice(t.allocator, "{\"metadata\":{},\"weight_map\":{");
+    var data_len: u64 = 0;
+    var first = true;
+    const appendTensor = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            h: *std.ArrayList(u8),
+            w: *std.ArrayList(u8),
+            f: *bool,
+            off: *u64,
+            name: []const u8,
+            dtype: []const u8,
+            s0: u64,
+            s1: u64,
+            nbytes: u64,
+        ) !void {
+            if (!f.*) {
+                try h.append(alloc, ',');
+                try w.append(alloc, ',');
+            }
+            f.* = false;
+            try h.print(alloc, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, dtype, s0, s1, off.*, off.* + nbytes });
+            try w.print(alloc, "\"{s}\":\"s.safetensors\"", .{name});
+            off.* += nbytes;
+        }
+    }.run;
+
+    const meta_name = "layers.0.experts.pair1_meta";
+    try appendTensor(t.allocator, &hdr, &wm, &first, &data_len, meta_name, "U32", 2, 3, 2 * 3 * 4);
+    for (0..2) |g| {
+        for (slots.columns) |suffix| {
+            const name = try std.fmt.allocPrint(t.allocator, "layers.0.experts.g{d}.{s}", .{ g, suffix });
+            defer t.allocator.free(name);
+            try appendTensor(t.allocator, &hdr, &wm, &first, &data_len, name, "U8", 2, 256, 2 * 256);
+        }
+    }
+    try hdr.append(t.allocator, '}');
+    try wm.appendSlice(t.allocator, "}}");
+
+    const blob = try t.allocator.alloc(u8, 8 + hdr.items.len + @as(usize, @intCast(data_len)));
+    defer t.allocator.free(blob);
+    @memset(blob, 0);
+    std.mem.writeInt(u64, blob[0..8], hdr.items.len, .little);
+    @memcpy(blob[8..][0..hdr.items.len], hdr.items);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "s.safetensors", .data = blob });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data = wm.items });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    var cat = try CheckpointCatalog.open(t.allocator, t.io, path);
+    defer cat.deinit();
+
+    var rows = [_][expert_drop.words]u64{@splat(0)};
+    rows[0][0] = 0b1100; // drop all of group 1 (experts 2 and 3)
+    var src: [0]u8 = .{};
+    const drop: expert_drop.DropSet = .{
+        .allocator = t.allocator,
+        .n = 2,
+        .first_layer = 0,
+        .rows = &rows,
+        .source = &src,
+    };
+
+    const full_geo: Geometry = .{ .layers = 1, .experts = 4, .hidden = 256, .intermediate = 256 };
+    var dropped_geo = full_geo;
+    dropped_geo.drop_n = 2;
+    dropped_geo.drop = &drop;
+
+    const full_bill = try mxfp4W12BillFromCatalog(t.allocator, &cat, full_geo, .pair1_w12);
+    const drop_bill = try mxfp4W12BillFromCatalog(t.allocator, &cat, dropped_geo, .pair1_w12);
+    try t.expectEqual(@as(u32, 1), full_bill.shape.pair1_slabs.?.counts[6 * 256 / 256]);
+    try t.expect(drop_bill.shape.all_bytes <= full_bill.shape.all_bytes);
+
+    const meta = cat.get(meta_name).?;
+    const kept_layer = try pair1LayerFor(&cat, meta, 4, null, 0, &drop);
+    try t.expectEqual(@as(u64, 3 * 4), kept_layer.sizes[0]);
+    for (1..7) |i| try t.expectEqual(@as(u64, 2 * 256), kept_layer.sizes[i]);
 }

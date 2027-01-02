@@ -383,12 +383,22 @@ pub fn ledgerTermsOffloaded(c: *const Config, kv_bits: u64, _: u64, copy_cap: u6
     };
 }
 
+fn copyCap(config: *const ModelConfig, chunk: u64) u64 {
+    const policy = @import("../billing/policy.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
+    const stride = bills_ledger.walkStride(config, policy.launchCheckpointStride(config), chunk);
+    const ssd_first = policy.ssdFirstActive(config, policy.diskTierOn(config), policy.ramTierOn(config));
+    if (stride == 0 or !ssd_first or policy.diskBytesFor(config) == 0) return 0;
+    return @import("../runtime_state.zig").shared().disk_writer_permit_bytes;
+}
+
 pub fn ledgerTerms(config: *const ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     const c = Config.ofPtr(config) orelse return null;
+    const cap = copyCap(config, chunk);
     var t = if (config.kv_offload_active and pageGeometryFor(c, config.stream_mtp_head).offloaded_layers > 0)
-        ledgerTermsOffloaded(c, kv_bits, 1, 0, config.stream_mtp_head)
+        ledgerTermsOffloaded(c, kv_bits, 1, cap, config.stream_mtp_head)
     else
-        ledgerTermsForWithMtp(c, kv_bits, 1, 0, config.stream_mtp_head);
+        ledgerTermsForWithMtp(c, kv_bits, 1, cap, config.stream_mtp_head);
     t.fixed +|= prefillScratchBytesFor(c, scratchRows(c, chunk, config.stream_mtp_head), isMultiWave(config, c));
     return t;
 }
@@ -582,7 +592,9 @@ test "mistral5 joined decode bills each request for its own maximum width" {
         for ([_]u32{ 1, 4, 8, 16 }) |n| {
             config.max_concurrent = @intCast(n);
             try std.testing.expectEqualDeep(one, ledgerTerms(&config, 8, 1).?);
-            try std.testing.expectEqual(one.at(20) + checkpointReserve(&config, 19, 1), requestBill(&config, 19, 1, 8, 1, .{}).?);
+            var peak = one;
+            peak.copy_cap = 0; // `requestBill` adds `checkpointReserve` explicitly instead of `copy_cap`.
+            try std.testing.expectEqual(peak.at(20) + checkpointReserve(&config, 19, 1), requestBill(&config, 19, 1, 8, 1, .{}).?);
         }
     }
 }
@@ -1117,4 +1129,36 @@ test "mistral5_bill: pageIndexBytesPerToken accounts for heterogeneous BF16 MTP 
     nano.num_dsa_blocks = 0;
     try t.expectEqual(@as(u64, 1), pageIndexBytesPerToken(&nano, true));
     try t.expectEqual(@as(u64, 0), pageIndexBytesPerToken(&nano, false));
+}
+
+test "mistral5_bill: ledgerTerms sets live copy_cap when SSD-first disk tier is active" {
+    const t = std.testing;
+    const rt = @import("../runtime_state.zig");
+    const was_stride = rt.shared().ssm_checkpoint_stride;
+    const was_permit = rt.shared().disk_writer_permit_bytes;
+    defer {
+        rt.shared().ssm_checkpoint_stride = was_stride;
+        rt.shared().disk_writer_permit_bytes = was_permit;
+    }
+    rt.shared().ssm_checkpoint_stride = 4096;
+    rt.shared().disk_writer_permit_bytes = 64 << 20;
+
+    var c = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer c.deinit(t.allocator);
+    var mc: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .stream_mtp_head = false };
+    Config.set(&mc, c);
+
+    mc.prefix_cache.stamped = true;
+    mc.prefix_cache.plan.ram = .{ .enabled = false };
+    mc.prefix_cache.plan.disk = .{ .mode = .off, .bytes = 0 };
+    try t.expectEqual(@as(u64, 0), ledgerTerms(&mc, 8, 2048).?.copy_cap);
+
+    mc.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 1 << 30 };
+    try t.expectEqual(@as(u64, 64 << 20), ledgerTerms(&mc, 8, 2048).?.copy_cap);
+
+    mc.kv_offload_active = true;
+    try t.expectEqual(@as(u64, 64 << 20), ledgerTerms(&mc, 8, 2048).?.copy_cap);
+
+    rt.shared().ssm_checkpoint_stride = 0;
+    try t.expectEqual(@as(u64, 0), ledgerTerms(&mc, 8, 2048).?.copy_cap);
 }

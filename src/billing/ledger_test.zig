@@ -912,3 +912,25 @@ test "splithunt2: #1094 Ledger.reserveMany must refuse 0-byte reserve when alrea
     try t.expectEqual(Verdict.refuse, decide(l.snapshot(), 0));
     try expectError(error.OverBudget, l.reserve(.state, 0, null));
 }
+
+test "ledger: setLine and replaceLine recompute unseen immediately when parked changes" {
+    const t = std.testing;
+    var l: Ledger = .{};
+    l.setBudget(1000);
+    try l.reserve(.weights, 200, null);
+    l.sealFloor(200, 1, 1, 200);
+    l.holdWhole(200);
+    defer l.letGo();
+    try t.expectEqual(@as(u64, 800), l.unseenNow());
+
+    try t.expect(l.setLine(.parked, 300));
+    try t.expectEqual(@as(u64, 500), l.unseenNow());
+    try t.expect(l.setLine(.parked, 100));
+    try t.expectEqual(@as(u64, 700), l.unseenNow());
+
+    try l.reserve(.state, 250, null);
+    l.replaceLine(&.{.{ .state, 250 }}, .parked, 400);
+    try t.expectEqual(@as(u64, 400), l.unseenNow());
+    l.replaceLine(&.{.{ .parked, 400 }}, .parked_host, 400);
+    try t.expectEqual(@as(u64, 800), l.unseenNow());
+}

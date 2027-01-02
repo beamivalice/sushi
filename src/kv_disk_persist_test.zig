@@ -996,13 +996,13 @@ test "DiskTier: an extended spec sidecar writes only its new segments and the ta
     try fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
     var tokens: [800]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null,  .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
     const first = wroteKind(&tier, .spec);
     try testing.expectEqual(@as(usize, 4), tier.entries.items[0].spec_segs.len);
 
     try fillCache(&cache, s, 2, 200, 8, 600.0, .float32);
     try fillCache(&mtp, s, 1, 200, 8, 9.5 + 590 * 8, .float32);
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, null,  .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, null, .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
     const e = &tier.entries.items[0];
     try testing.expectEqual(@as(usize, 6), e.spec_segs.len);
     // Segments 0..3 are kept: the extension wrote segments 4 and 5 and the tail file.
@@ -1012,7 +1012,7 @@ test "DiskTier: an extended spec sidecar writes only its new segments and the ta
     var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-spec-segs", 0, 128);
     defer tier2.deinit();
     const m = tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, .{}).?;
-    var loaded = tier2.loadSpecSnap(m.idx,  1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
+    var loaded = tier2.loadSpecSnap(m.idx, 1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
     try testing.expectEqual(@as(usize, 790), loaded.snap.step);
     var mtp2 = try KVCache.init(testing.allocator, 1);
     defer mtp2.deinit();
@@ -1044,16 +1044,16 @@ test "DiskTier: a diverging entry links the donor's spec segments, bills them on
     try fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
     const spec: SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
     const toks = chunkShareTokens(520);
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.a, false, null,  spec, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.a, false, null, spec, s);
     const donor_total = tier.total_bytes;
     const before = wroteKind(&tier, .spec);
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.b, false, null,  spec, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.b, false, null, spec, s);
     const heir = &tier.entries.items[1];
     try testing.expectEqual(@as(u32, 4), heir.spec_segs_inherited);
     try testing.expectEqual(heir.spec_bytes, wroteKind(&tier, .spec) - before);
     try testing.expectEqual(donor_total + heir.bytes, tier.total_bytes);
     tier.removeAt(0);
-    var loaded = tier.loadSpecSnap(0,  1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
+    var loaded = tier.loadSpecSnap(0, 1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
     var mtp2 = try KVCache.init(testing.allocator, 1);
     defer mtp2.deinit();
     try mtp2.restore(&loaded.snap);
@@ -1079,16 +1079,16 @@ test "DiskTier: a prefill write-through without spec leaves the entry spec-less 
     try fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
     var tokens: [800]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null,  .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
     try fillCache(&cache, s, 2, 200, 8, 600.0, .float32);
-    _ = try tier.appendCommitWithSpec(cache.entries, 700, cache.config, tokens[0..700], false, null,  null, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, 700, cache.config, tokens[0..700], false, null, null, s);
     // A restore sees what it always saw after such a commit: no spec. The bill is the bytes on disk.
     try testing.expectEqual(@as(usize, 4), tier.entries.items[0].spec_segs.len);
-    try testing.expect(tier.loadSpecSnap(0,  1, kv_quant.KVQuantConfig.dense) == null);
+    try testing.expect(tier.loadSpecSnap(0, 1, kv_quant.KVQuantConfig.dense) == null);
     try testing.expectEqual(try uniqueDirBytes(io, &tier), tier.total_bytes);
     const before = wroteKind(&tier, .spec);
     try fillCache(&mtp, s, 1, 200, 8, 9.5 + 590 * 8, .float32);
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, null,  .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, null, .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
     const e = &tier.entries.items[0];
     try testing.expectEqual(@as(usize, 6), e.spec_segs.len);
     try testing.expectEqual(e.spec_segs[4].bytes + e.spec_segs[5].bytes + e.spec_bytes, wroteKind(&tier, .spec) - before);
@@ -1114,15 +1114,15 @@ test "DiskTier: spare spec segments survive a restart, billed, with the entry st
         var tier = try DiskTier.init(testing.allocator, io, base, "fp-spec-spare", 0, 128);
         defer tier.deinit();
         tier.seg_span = 128;
-        _ = try tier.appendCommitWithSpec(cache.entries, 600, cache.config, tokens[0..600], false, null,  .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
-        _ = try tier.appendCommitWithSpec(cache.entries, 700, cache.config, &tokens, false, null,  null, s);
+        _ = try tier.appendCommitWithSpec(cache.entries, 600, cache.config, tokens[0..600], false, null, .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
+        _ = try tier.appendCommitWithSpec(cache.entries, 700, cache.config, &tokens, false, null, null, s);
         total = tier.total_bytes;
     }
     var scanned = try DiskTier.init(testing.allocator, io, base, "fp-spec-spare", 0, 128);
     defer scanned.deinit();
     try testing.expectEqual(@as(usize, 1), scanned.entryCount());
     try testing.expectEqual(@as(usize, 4), scanned.entries.items[0].spec_segs.len);
-    try testing.expect(scanned.loadSpecSnap(0,  1, kv_quant.KVQuantConfig.dense) == null);
+    try testing.expect(scanned.loadSpecSnap(0, 1, kv_quant.KVQuantConfig.dense) == null);
     try testing.expectEqual(total, scanned.total_bytes);
     try testing.expectEqual(try uniqueDirBytes(io, &scanned), scanned.total_bytes);
 }
@@ -1147,12 +1147,12 @@ test "DiskTier: an entry the prefill wrote without spec links the spec segments 
     try fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
     const spec: SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
     const toks = chunkShareTokens(520);
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.a, false, null,  spec, s);
-    _ = try tier.appendCommitWithSpec(cache.entries, 560, cache.config, toks.b[0..560], false, null,  null, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.a, false, null, spec, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, 560, cache.config, toks.b[0..560], false, null, null, s);
     try testing.expectEqual(@as(usize, 0), tier.entries.items[1].spec_segs.len);
     const heir_id = tier.entries.items[1].id;
     const before = wroteKind(&tier, .spec);
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.b, false, null,  spec, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.b, false, null, spec, s);
     try testing.expectEqual(@as(usize, 2), tier.entryCount());
     const heir = &tier.entries.items[1];
     try testing.expectEqual(heir_id, heir.id);
@@ -1241,7 +1241,7 @@ test "DiskTier: a dense MTP sidecar is rewritten at affine-8 on the next commit"
         s,
     );
     try testing.expectEqual(kv_quant.KVQuantConfig.dense, tier.entries.items[0].spec_mtp.?.quant);
-    try testing.expect(tier.loadSpecSnap(0,  1, kv_quant.KVQuantConfig.affine(8)) == null);
+    try testing.expect(tier.loadSpecSnap(0, 1, kv_quant.KVQuantConfig.affine(8)) == null);
 
     const q8 = kv_quant.KVQuantConfig.affine(8);
     var mtp_q = try KVCache.initWithConfig(testing.allocator, 1, q8);
@@ -1258,7 +1258,7 @@ test "DiskTier: a dense MTP sidecar is rewritten at affine-8 on the next commit"
         s,
     );
     try testing.expectEqual(q8, tier.entries.items[0].spec_mtp.?.quant);
-    var loaded = tier.loadSpecSnap(0,  1, q8) orelse return error.TestExpectedSpecSnap;
+    var loaded = tier.loadSpecSnap(0, 1, q8) orelse return error.TestExpectedSpecSnap;
     defer loaded.snap.deinit();
     try testing.expectEqual(@as(usize, 590), loaded.snap.step);
 }
@@ -1295,7 +1295,7 @@ test "DiskTier: a quantized MTP sidecar is rewritten to dense on the next commit
         s,
     );
     try testing.expectEqual(q8, tier.entries.items[0].spec_mtp.?.quant);
-    try testing.expect(tier.loadSpecSnap(0,  1, kv_quant.KVQuantConfig.dense) == null);
+    try testing.expect(tier.loadSpecSnap(0, 1, kv_quant.KVQuantConfig.dense) == null);
 
     var mtp_dense = try KVCache.init(testing.allocator, 1);
     defer mtp_dense.deinit();
@@ -1311,7 +1311,7 @@ test "DiskTier: a quantized MTP sidecar is rewritten to dense on the next commit
         s,
     );
     try testing.expectEqual(kv_quant.KVQuantConfig.dense, tier.entries.items[0].spec_mtp.?.quant);
-    var loaded = tier.loadSpecSnap(0,  1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
+    var loaded = tier.loadSpecSnap(0, 1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
     defer loaded.snap.deinit();
     try testing.expectEqual(@as(usize, 590), loaded.snap.step);
 }
@@ -2678,7 +2678,7 @@ test "kv_disk_persist: appendSsmOnly frees qsa_segs on writeMeta failure" {
         .last_used = 1,
     });
     // appendSsmOnly dupes qsa_segs inside persistQsaHistory, then fails in writeMeta; testing.allocator catches any leak!
-    try expectError(error.NoSpaceLeft, tier.appendSsmOnly(0, null,  null, &.{}, s));
+    try expectError(error.NoSpaceLeft, tier.appendSsmOnly(0, null, null, &.{}, s));
 }
 
 test "kv_disk_persist: appendCommitWith uses max(restored.rows, rows_base) as landed so superseded off-grid points are pruned" {
@@ -3217,7 +3217,7 @@ test "L-82: failed index commit keeps prior ring restore-point files intact on d
         defer tier.deinit();
         for (initial_positions) |pos| {
             const rc: disk.RingCommit = .{ .window = 64 };
-            _ = try tier.appendCommitWithRing(cache.entries, pos, cache.config, tokens[0..pos], false, null,  null, rc, s);
+            _ = try tier.appendCommitWithRing(cache.entries, pos, cache.config, tokens[0..pos], false, null, null, rc, s);
         }
         try testing.expectEqual(@as(usize, 1), tier.entryCount());
         try testing.expectEqual(@as(usize, RING_DISK_MAX_PER_ENTRY), tier.entries.items[0].rings.len);
@@ -3228,7 +3228,7 @@ test "L-82: failed index commit keeps prior ring restore-point files intact on d
 
         // Extending to 1536 wants a 9th ring file, which causes retention to drop one prior ring file.
         const rc_next: disk.RingCommit = .{ .window = 64 };
-        try expectError(error.NoSpaceLeft, tier.appendCommitWithRing(cache.entries, 1536, cache.config, tokens[0..1536], false, null,  null, rc_next, s));
+        try expectError(error.NoSpaceLeft, tier.appendCommitWithRing(cache.entries, 1536, cache.config, tokens[0..1536], false, null, null, rc_next, s));
 
         // ALL 8 prior ring files must STILL exist intact on disk because the index commit failed!
         for (initial_positions) |pos| {
@@ -3385,7 +3385,7 @@ test "R3S-06: failed appendSsmOnly does not leak unlisted ghost held points in D
     var cp2 = try trunk.captureSsmCheckpoint(testing.allocator, &ssm2, 560, s);
     defer cp2.deinit(testing.allocator);
 
-    try expectError(error.DiskCacheBadShape, tier.appendSsmOnly(0, &.{cp2},  null, &.{bad_ring}, s));
+    try expectError(error.DiskCacheBadShape, tier.appendSsmOnly(0, &.{cp2}, null, &.{bad_ring}, s));
     try testing.expect(tier.heldIndex(id, 560) == null);
     try testing.expectEqual(held_before, tier.held.items.len);
     try testing.expectEqual(held_bytes_before, tier.held_bytes);
@@ -3547,7 +3547,7 @@ test "R2D-04: writeSpecSidecar failure after segment mutation or shrink preserve
     defer mcache1.deinit();
     try fillCache(&mcache1, s, 1, 12, 8, 1.0, .float32);
     const mtp1: SpecCommit = .{ .entries = mcache1.entries, .step = 12, .config = mcache1.config, .base_pos = 500 };
-    _ = try tier.appendCommitWithSpec(cache.entries, 512, cache.config, tokens[0..512], false, null,  mtp1, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, 512, cache.config, tokens[0..512], false, null, mtp1, s);
     const id = tier.entries.items[0].id;
     try testing.expectEqual(@as(usize, 1), tier.entries.items[0].spec_segs.len);
     const p0_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/p00000.safetensors", .{ tier.root, id });
@@ -3561,12 +3561,12 @@ test "R2D-04: writeSpecSidecar failure after segment mutation or shrink preserve
     try fillCache(&mcache_short, s, 1, 4, 8, 2.0, .float32);
     const mtp_short: SpecCommit = .{ .entries = mcache_short.entries, .step = 4, .config = mcache_short.config, .base_pos = 636 };
     tier.fs.vfs.fail_write_substr = "spec.safetensors";
-    _ = try tier.appendCommitWithSpec(cache.entries, 640, cache.config, tokens[0..640], false, null,  mtp_short, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, 640, cache.config, tokens[0..640], false, null, mtp_short, s);
     tier.fs.vfs.fail_write_substr = null;
     try testing.expect(tier.fs.stat(p0_path) != null);
     try testing.expectEqual(@as(usize, 1), tier.entries.items[0].spec_segs.len);
     {
-        var loaded = tier.loadSpecSnap(0,  1, mcache1.config) orelse return error.TestUnexpectedResult;
+        var loaded = tier.loadSpecSnap(0, 1, mcache1.config) orelse return error.TestUnexpectedResult;
         defer loaded.snap.deinit();
         try testing.expectEqual(@as(usize, 500), loaded.base);
     }
@@ -3578,12 +3578,12 @@ test "R2D-04: writeSpecSidecar failure after segment mutation or shrink preserve
     try fillCache(&mcache_mut, s, 1, 12, 8, 99.0, .float32);
     const mtp_mut: SpecCommit = .{ .entries = mcache_mut.entries, .step = 12, .config = mcache_mut.config, .base_pos = 756 };
     tier.fs.vfs.fail_write_substr = "p00000.safetensors";
-    _ = try tier.appendCommitWithSpec(cache.entries, 640, cache.config, tokens[0..640], false, null,  mtp_mut, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, 640, cache.config, tokens[0..640], false, null, mtp_mut, s);
     tier.fs.vfs.fail_write_substr = null;
     try testing.expect(tier.fs.stat(p0_path) != null);
     try testing.expectEqual(@as(usize, 1), tier.entries.items[0].spec_segs.len);
     {
-        var loaded = tier.loadSpecSnap(0,  1, mcache1.config) orelse return error.TestUnexpectedResult;
+        var loaded = tier.loadSpecSnap(0, 1, mcache1.config) orelse return error.TestUnexpectedResult;
         defer loaded.snap.deinit();
         try testing.expectEqual(@as(usize, 500), loaded.base);
     }
@@ -3591,11 +3591,11 @@ test "R2D-04: writeSpecSidecar failure after segment mutation or shrink preserve
     // Case C: extend with mutated p0 (different values -> p0 overwritten), fail saving spec.safetensors.
     // Because p0 was overwritten, stale spec.safetensors must be invalidated instead of joining mismatched p0 + old spec.
     tier.fs.vfs.fail_write_substr = "spec.safetensors";
-    _ = try tier.appendCommitWithSpec(cache.entries, 768, cache.config, tokens[0..768], false, null,  mtp_mut, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, 768, cache.config, tokens[0..768], false, null, mtp_mut, s);
     tier.fs.vfs.fail_write_substr = null;
     try testing.expect(tier.entries.items[0].spec_mtp == null);
     try testing.expectEqual(@as(usize, 0), tier.entries.items[0].spec_segs.len);
-    try testing.expect(tier.loadSpecSnap(0,  1, mcache1.config) == null);
+    try testing.expect(tier.loadSpecSnap(0, 1, mcache1.config) == null);
 }
 
 test "R2D-05: extending donor whose qsa.safetensors is hard-linked preserves total_bytes across heir eviction" {
@@ -3677,4 +3677,65 @@ test "R2D-05: extending donor whose qsa.safetensors is hard-linked preserves tot
     // Evict donor: total_bytes returns to 0.
     tier.removeAt(0);
     try testing.expectEqual(@as(u64, 0), tier.total_bytes);
+}
+
+test "kv_disk_persist: donor RAM-held checkpoint survives failed extending commit write" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 1200, 8, 0.0, .float32);
+
+    var toks: [1200]u32 = undefined;
+    for (&toks, 0..) |*tk, i| tk.* = @intCast(7000 + i);
+
+    var srcs: [2][3]trunk.SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*sr, i| sr.* = buildHybridEntries(s, 3.0 + 10.0 * @as(f64, @floatFromInt(i)), 9.0 + 10.0 * @as(f64, @floatFromInt(i)));
+    defer for (&srcs) |*sr| freeHybridEntries(sr);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-donor-held-survive", 0, 128);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.hold_stride = 512;
+    tier.enableBackgroundWriter();
+    tier.armTestSpace(1 << 40, 2 << 40);
+    tier.held_cap_for_test = 1 << 30;
+
+    // Seed donor entry e1 with an off-grid RAM-held checkpoint at 700.
+    var cp_donor = try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 700, s);
+    defer cp_donor.deinit(testing.allocator);
+    _ = try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = 700,
+        .config = cache.config,
+        .tokens = toks[0..700],
+        .has_tools = false,
+        .ssm_checkpoints = &.{cp_donor},
+    }, s, .{});
+    tier.drainWriter();
+    const donor_id = tier.entries.items[0].id;
+    try testing.expect(tier.heldIndex(donor_id, 700) != null);
+
+    // Extending fork writes on-grid checkpoint 1024; inject a write failure on s0001024.safetensors.
+    tier.writer.?.injectFailure("s0001024.safetensors", .write);
+    defer tier.writer.?.injectFailure(null, .write);
+    var cp_grid = try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 1024, s);
+    defer cp_grid.deinit(testing.allocator);
+    _ = try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = 1100,
+        .config = cache.config,
+        .tokens = toks[0..1100],
+        .has_tools = false,
+        .ssm_checkpoints = &.{cp_grid},
+    }, s, .{});
+    tier.drainWriter();
+
+    try testing.expect(tier.heldIndex(donor_id, 700) != null);
+    try testing.expect(tier.holdsPoint(donor_id, 700));
 }
