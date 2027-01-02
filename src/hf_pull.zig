@@ -63,9 +63,46 @@ pub fn endpoint() []const u8 {
     return if (trimmed.len == 0) default_endpoint else trimmed;
 }
 
-/// `base` + a formatted path, e.g. `hfUrl(a, endpoint(), "/api/models/{s}", .{repo})`.
+/// Percent-encodes a URL path while preserving `/`, keeping RFC 3986 unreserved bytes literal.
+pub fn writeEncodedPath(w: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
+    const hex = "0123456789ABCDEF";
+    for (path) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~' or c == '/') {
+            try w.writeByte(c);
+        } else {
+            try w.writeAll(&.{ '%', hex[c >> 4], hex[c & 0x0f] });
+        }
+    }
+}
+
+pub fn encodePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    try writeEncodedPath(&out.writer, path);
+    return out.toOwnedSlice();
+}
+
+/// `base` + a formatted path, percent-encoding every `{s}` argument (preserving `/`).
 pub fn hfUrl(allocator: std.mem.Allocator, base: []const u8, comptime tail_fmt: []const u8, args: anytype) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}" ++ tail_fmt, .{base} ++ args);
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    try out.writer.writeAll(base);
+    comptime var pos: usize = 0;
+    comptime var arg_idx: usize = 0;
+    inline while (comptime std.mem.indexOfPos(u8, tail_fmt, pos, "{s}")) |idx| {
+        if (comptime std.mem.indexOfScalar(u8, tail_fmt[pos..idx], '{') != null)
+            @compileError("hfUrl only supports {s} placeholders");
+        try out.writer.writeAll(tail_fmt[pos..idx]);
+        const s: []const u8 = args[arg_idx];
+        try writeEncodedPath(&out.writer, s);
+        pos = idx + 3;
+        arg_idx += 1;
+    }
+    if (comptime std.mem.indexOfScalar(u8, tail_fmt[pos..], '{') != null)
+        @compileError("hfUrl only supports {s} placeholders");
+    if (arg_idx != args.len) @compileError("hfUrl arg count does not match {s} placeholders");
+    try out.writer.writeAll(tail_fmt[pos..]);
+    return out.toOwnedSlice();
 }
 
 fn relHasNext(raw_val: []const u8) bool {
@@ -691,6 +728,24 @@ test "hf pull: hfUrl joins the base and the formatted path" {
     const u = try hfUrl(testing.allocator, "http://127.0.0.1:1", "/{s}/resolve/main/{s}", .{ "o/r", "a.json" });
     defer testing.allocator.free(u);
     try testing.expectEqualStrings("http://127.0.0.1:1/o/r/resolve/main/a.json", u);
+}
+
+test "hf pull: encodePath and hfUrl percent-encode special and non-ASCII bytes while keeping slashes and unreserved chars" {
+    const clean = try encodePath(testing.allocator, "dir/A-Z_a-z.0~9.safetensors");
+    defer testing.allocator.free(clean);
+    try testing.expectEqualStrings("dir/A-Z_a-z.0~9.safetensors", clean);
+
+    const tricky = try encodePath(testing.allocator, "docs/eval #1 [v2]{a}?x=%20\"'\\!\n\xC3\xA9");
+    defer testing.allocator.free(tricky);
+    try testing.expectEqualStrings("docs/eval%20%231%20%5Bv2%5D%7Ba%7D%3Fx%3D%2520%22%27%5C%21%0A%C3%A9", tricky);
+
+    const u = try hfUrl(testing.allocator, "http://127.0.0.1:1", "/{s}/resolve/main/{s}", .{ "org/repo #1", "docs/eval #1 [v2]{a}.txt" });
+    defer testing.allocator.free(u);
+    try testing.expectEqualStrings("http://127.0.0.1:1/org/repo%20%231/resolve/main/docs/eval%20%231%20%5Bv2%5D%7Ba%7D.txt", u);
+
+    const q = try hfUrl(testing.allocator, "http://127.0.0.1:1", "/api/models/{s}/tree/main?recursive=true", .{"org/my repo"});
+    defer testing.allocator.free(q);
+    try testing.expectEqualStrings("http://127.0.0.1:1/api/models/org/my%20repo/tree/main?recursive=true", q);
 }
 
 test "hf pull: the tree listing yields the sha256 of an LFS file and the blob id of a small one" {

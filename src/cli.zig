@@ -398,7 +398,7 @@ const curl_doc_bounds = [_][]const u8{ "--connect-timeout", "5", "--max-time", "
 
 /// Appends the shared curl argv prefix and the Hugging Face credentials.
 fn curlBaseArgs(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator, auth: HfAuth) !void {
-    try list.appendSlice(allocator, &.{ "curl", "-fL" });
+    try list.appendSlice(allocator, &.{ "curl", "-g", "-fL" });
     try list.appendSlice(allocator, &curl_stall_bounds);
     try auth.appendArgs(list, allocator);
 }
@@ -496,7 +496,7 @@ fn curlCaptureTransfer(allocator: std.mem.Allocator, io: std.Io, argv: []const [
 fn curlGetOnce(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: bool, auth: HfAuth, reporter: Reporter) !struct { status: u16, body: []u8 } {
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
-    try argv.appendSlice(allocator, &.{ "curl", "-sL" });
+    try argv.appendSlice(allocator, &.{ "curl", "-g", "-sL" });
     if (quick) {
         try argv.appendSlice(allocator, &.{ "--connect-timeout", "3", "--max-time", "6" });
     } else {
@@ -552,7 +552,7 @@ fn curlGetPageOnce(allocator: std.mem.Allocator, io: std.Io, url: []const u8, au
 
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
-    try argv.appendSlice(allocator, &.{ "curl", "-sL", "-D", hdr_path });
+    try argv.appendSlice(allocator, &.{ "curl", "-g", "-sL", "-D", hdr_path });
     try argv.appendSlice(allocator, &curl_doc_bounds);
     try auth.appendArgs(&argv, allocator);
     try argv.appendSlice(allocator, &.{ "-w", "\n%{http_code}", url });
@@ -808,7 +808,7 @@ const ParallelCtx = struct {
         var argv = std.ArrayList([]const u8).empty;
         defer argv.deinit(self.allocator);
         // No `--retry` on piped range curls: retries are owned here so a partial retry never duplicates stdout bytes.
-        argv.appendSlice(self.allocator, &.{ "curl", "-fL", "-sS" }) catch return .{ .outcome = .retryable, .status = null };
+        argv.appendSlice(self.allocator, &.{ "curl", "-g", "-fL", "-sS" }) catch return .{ .outcome = .retryable, .status = null };
         argv.appendSlice(self.allocator, &curl_stall_bounds) catch return .{ .outcome = .retryable, .status = null };
         if (send_auth) self.auth.appendArgs(&argv, self.allocator) catch return .{ .outcome = .retryable, .status = null };
         argv.appendSlice(self.allocator, &.{ "-r", range_str, "-D", hdr_path, self.url }) catch return .{ .outcome = .retryable, .status = null };
@@ -1460,10 +1460,6 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
     }
     reporter.say("{d} files, {d} MB total", .{ wanted, total_bytes / (1024 * 1024) });
     if (!reporter.event(.{ .listed = .{ .files = wanted, .bytes = total_bytes, .present = hf_pull.bytesPresent(io, dest_dir, wanted_files.items) } })) return error.PullCancelled;
-    setPullMarker(io, dest_dir, resolved.repo) catch {
-        reporter.say("error: cannot write to {s}", .{dest_dir});
-        return error.PullFailed;
-    };
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -1474,8 +1470,8 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
     defer to_hash.deinit(allocator);
     var hash_slot = std.ArrayList(usize).empty;
     defer hash_slot.deinit(allocator);
-    var dest = std.Io.Dir.openDirAbsolute(io, dest_dir, .{}) catch {
-        reporter.say("error: cannot read {s}", .{dest_dir});
+    var dest = std.Io.Dir.cwd().createDirPathOpen(io, dest_dir, .{}) catch {
+        reporter.say("error: cannot write to {s}", .{dest_dir});
         return error.PullFailed;
     };
     defer dest.close(io);
@@ -1495,6 +1491,12 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
         if (reporter.stop) |st| if (st.load(.monotonic)) return error.PullCancelled;
         for (match, hash_slot.items) |ok, i| actions[i] = if (ok) .skip else .download;
     }
+    if (reporter.stop) |st| if (st.load(.monotonic)) return error.PullCancelled;
+    // Write the marker only once mutation starts so cancelling during listing/checking leaves untouched packs loadable.
+    setPullMarker(io, dest_dir, resolved.repo) catch {
+        reporter.say("error: cannot write to {s}", .{dest_dir});
+        return error.PullFailed;
+    };
     // Files are replaced from here on: a manifest left behind would vouch for bytes that are about to change.
     hf_pull.removeManifest(io, dest_dir);
 
@@ -3572,4 +3574,211 @@ test "cli: curlDownloadSingleOnce preserves truncated HTTP 200 failure and HTTP 
     defer a.free(auth_part);
     try std.testing.expectEqual(SingleDownloadResult.unauthorized_401, try curlDownloadSingleOnce(a, io, auth_url, auth_part, false, .{}, stderr_reporter));
     try std.testing.expectEqual(@as(u32, 1), stub.unauth_hits.load(.monotonic));
+}
+
+test "cli: curlBaseArgs includes -g to disable URL globbing" {
+    const a = std.testing.allocator;
+    var argv = std.ArrayList([]const u8).empty;
+    defer argv.deinit(a);
+    try curlBaseArgs(&argv, a, .{});
+    var saw_g = false;
+    for (argv.items) |arg| {
+        if (std.mem.eql(u8, arg, "-g")) saw_g = true;
+    }
+    try std.testing.expect(saw_g);
+}
+
+test "cli: pullRepo cancel during checking preserves untouched pack and pre-existing marker" {
+    const expectError = @import("test_expect.zig").expectError;
+    const env_c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const StubServer = struct {
+        listener: std.Io.net.Server,
+        io: std.Io,
+        stop_srv: std.atomic.Value(bool) = .init(false),
+
+        fn serve(self: *@This()) void {
+            const tree = "[{\"type\":\"file\",\"path\":\"config.json\",\"size\":2,\"oid\":\"aa\"}," ++
+                "{\"type\":\"file\",\"path\":\"model.safetensors\",\"size\":5,\"oid\":\"bb\"}]";
+            while (!self.stop_srv.load(.acquire)) {
+                var stream = self.listener.accept(self.io) catch break;
+                defer stream.close(self.io);
+                if (self.stop_srv.load(.acquire)) break;
+                var req_buf: [2048]u8 = undefined;
+                if (std.c.read(stream.socket.handle, &req_buf, req_buf.len) <= 0) continue;
+                var wbuf: [1024]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                var hbuf: [256]u8 = undefined;
+                const hdr = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{tree.len}) catch continue;
+                writer.interface.writeAll(hdr) catch continue;
+                writer.interface.writeAll(tree) catch continue;
+                writer.interface.flush() catch continue;
+            }
+        }
+    };
+
+    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try bind_addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.ip4.port;
+    var stub: StubServer = .{ .listener = listener, .io = io };
+    const srv_thread = try std.Thread.spawn(.{}, StubServer.serve, .{&stub});
+    defer {
+        stub.stop_srv.store(true, .release);
+        const wake_addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (std.Io.net.IpAddress.connect(&wake_addr, io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        srv_thread.join();
+        stub.listener.deinit(io);
+    }
+
+    const old_ep: ?[:0]u8 = if (std.c.getenv("SUSHI_HF_ENDPOINT")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    defer {
+        if (old_ep) |z| {
+            _ = env_c.setenv("SUSHI_HF_ENDPOINT", z.ptr, 1);
+            a.free(z);
+        } else _ = env_c.unsetenv("SUSHI_HF_ENDPOINT");
+    }
+    var ep_buf: [64:0]u8 = undefined;
+    const ep = try std.fmt.bufPrint(&ep_buf, "http://127.0.0.1:{d}", .{port});
+    ep_buf[ep.len] = 0;
+    _ = env_c.setenv("SUSHI_HF_ENDPOINT", ep_buf[0..ep.len :0].ptr, 1);
+
+    const CancelOnCheck = struct {
+        saw_checking: bool = false,
+        fn report(_: *anyopaque, _: []const u8) void {}
+        fn event(impl: *anyopaque, ev: PullEvent) bool {
+            const self: *@This() = @ptrCast(@alignCast(impl));
+            if (ev == .checking) {
+                self.saw_checking = true;
+                return false;
+            }
+            return true;
+        }
+    };
+
+    // Untouched installed pack: cancelling during .checking leaves no marker and stays loadable.
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "12345" });
+        const dest = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dest);
+        var state: CancelOnCheck = .{};
+        const reporter: Reporter = .{ .impl = &state, .reportFn = &CancelOnCheck.report, .eventFn = &CancelOnCheck.event };
+        try expectError(error.PullCancelled, pullRepo(a, io, .{ .repo = "beamster/CheckCancel" }, dest, reporter, false, 1));
+        try std.testing.expect(state.saw_checking);
+        try expectError(error.FileNotFound, tmp.dir.statFile(io, pack_state.pull_marker, .{}));
+        try std.testing.expect(pack_state.of(io, dest).loadable());
+    }
+
+    // Previously interrupted pack: cancelling during .checking must not remove the existing marker.
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "12345" });
+        try tmp.dir.writeFile(io, .{ .sub_path = pack_state.pull_marker, .data = "beamster/CheckCancel" });
+        const dest = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dest);
+        var state: CancelOnCheck = .{};
+        const reporter: Reporter = .{ .impl = &state, .reportFn = &CancelOnCheck.report, .eventFn = &CancelOnCheck.event };
+        try expectError(error.PullCancelled, pullRepo(a, io, .{ .repo = "beamster/CheckCancel" }, dest, reporter, false, 1));
+        try std.testing.expect(state.saw_checking);
+        _ = try tmp.dir.statFile(io, pack_state.pull_marker, .{});
+        try std.testing.expect(!pack_state.of(io, dest).loadable());
+    }
+}
+
+test "cli: pullRepo fetches percent-encoded special filenames with curl -g" {
+    const env_c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const special_rel = "mtp/eval #1 [v2]{a}.txt";
+    const special_enc = "GET /beamster/Special/resolve/main/mtp/eval%20%231%20%5Bv2%5D%7Ba%7D.txt ";
+
+    const StubServer = struct {
+        listener: std.Io.net.Server,
+        io: std.Io,
+        stop_srv: std.atomic.Value(bool) = .init(false),
+        saw_encoded: std.atomic.Value(bool) = .init(false),
+
+        fn serve(self: *@This()) void {
+            const tree = "[{\"type\":\"file\",\"path\":\"config.json\",\"size\":2}," ++
+                "{\"type\":\"file\",\"path\":\"mtp/eval #1 [v2]{a}.txt\",\"size\":11}]";
+            while (!self.stop_srv.load(.acquire)) {
+                var stream = self.listener.accept(self.io) catch break;
+                defer stream.close(self.io);
+                if (self.stop_srv.load(.acquire)) break;
+                var req_buf: [2048]u8 = undefined;
+                const n_raw = std.c.read(stream.socket.handle, &req_buf, req_buf.len);
+                if (n_raw <= 0) continue;
+                const req = req_buf[0..@intCast(n_raw)];
+                var wbuf: [1024]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                var hbuf: [256]u8 = undefined;
+                const body: []const u8 = if (std.mem.indexOf(u8, req, "GET /api/models/beamster/Special/tree/main") != null)
+                    tree
+                else if (std.mem.indexOf(u8, req, "GET /api/models/beamster/Special ") != null)
+                    "{\"sha\":\"deadbeef\"}"
+                else if (std.mem.indexOf(u8, req, "GET /beamster/Special/resolve/main/config.json ") != null)
+                    "{}"
+                else if (std.mem.indexOf(u8, req, special_enc) != null) blk: {
+                    self.saw_encoded.store(true, .release);
+                    break :blk "hello world";
+                } else {
+                    writer.interface.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch continue;
+                    writer.interface.flush() catch continue;
+                    continue;
+                };
+                const hdr = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch continue;
+                writer.interface.writeAll(hdr) catch continue;
+                writer.interface.writeAll(body) catch continue;
+                writer.interface.flush() catch continue;
+            }
+        }
+    };
+
+    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try bind_addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.ip4.port;
+    var stub: StubServer = .{ .listener = listener, .io = io };
+    const srv_thread = try std.Thread.spawn(.{}, StubServer.serve, .{&stub});
+    defer {
+        stub.stop_srv.store(true, .release);
+        const wake_addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (std.Io.net.IpAddress.connect(&wake_addr, io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        srv_thread.join();
+        stub.listener.deinit(io);
+    }
+
+    const old_ep: ?[:0]u8 = if (std.c.getenv("SUSHI_HF_ENDPOINT")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    defer {
+        if (old_ep) |z| {
+            _ = env_c.setenv("SUSHI_HF_ENDPOINT", z.ptr, 1);
+            a.free(z);
+        } else _ = env_c.unsetenv("SUSHI_HF_ENDPOINT");
+    }
+    var ep_buf: [64:0]u8 = undefined;
+    const ep = try std.fmt.bufPrint(&ep_buf, "http://127.0.0.1:{d}", .{port});
+    ep_buf[ep.len] = 0;
+    _ = env_c.setenv("SUSHI_HF_ENDPOINT", ep_buf[0..ep.len :0].ptr, 1);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dest = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dest);
+
+    try pullRepo(a, io, .{ .repo = "beamster/Special" }, dest, stderr_reporter, false, 1);
+    try std.testing.expect(stub.saw_encoded.load(.acquire));
+    const got = try tmp.dir.readFileAlloc(io, special_rel, a, .limited(64));
+    defer a.free(got);
+    try std.testing.expectEqualStrings("hello world", got);
 }
