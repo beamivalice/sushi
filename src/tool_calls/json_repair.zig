@@ -1025,7 +1025,7 @@ fn repairBrokenToolCallJson(allocator: std.mem.Allocator, text: []const u8) ?[]c
 
 /// Repair `{"name":"x", arguments":{...}}` (missing OPENING quote on
 /// `arguments`/`parameters`) by injecting the quote.
-fn repairUnquotedArgsKey(allocator: std.mem.Allocator, text: []const u8) ?[]const u8 {
+pub fn repairUnquotedArgsKey(allocator: std.mem.Allocator, text: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, text, " \t\n\r");
     // Look for the unquoted-key pattern. Both `arguments` and `parameters`
     // have been observed; both are short fixed strings, so direct search is fine.

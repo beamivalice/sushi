@@ -2980,6 +2980,7 @@ test "dsv41 grouped copy: slotCopyEligible, slotCopyVerifyMax, DraftScope, calib
     var m: dsv41_model.Model = undefined;
     m.cfg = .{ .dspark = .{ .block = 5 } };
     m.plans = null;
+    m.verify_slack = dsv41_config.ring_slack;
     const arm = @import("../drafter_round.zig").CopyArm{ .exact_rows = 16, .block = 5 };
     try testing.expectEqual(@as(usize, 6), slotCopyVerifyMax(&xfm, &m, &gen, arm, true));
     try testing.expectEqual(@as(usize, 16), slotCopyVerifyMax(&xfm, &m, &gen, arm, false));
@@ -3258,6 +3259,7 @@ test "dsv41_sched: block=16 fillSlotBounds clamps verify rows to ring_slack" {
     var m: dsv41_model.Model = undefined;
     m.cfg = .{ .dspark = .{ .block = 16 } };
     m.plans = null;
+    m.verify_slack = dsv41_config.ring_slack;
 
     var gs: group_policy.GroupSchedState = .{};
     gs.ensure(cost_policy, true);
@@ -3493,6 +3495,7 @@ test "dsv41_sched: fillSlotBounds applies SUSHI_DSV41_SURV_CUTOFF per stream whi
     var m: dsv41_model.Model = undefined;
     m.cfg = .{ .dspark = .{ .block = 5 } };
     m.plans = null;
+    m.verify_slack = dsv41_config.ring_slack;
 
     var gs: group_policy.GroupSchedState = .{};
     gs.ensure(cost_policy, true);
