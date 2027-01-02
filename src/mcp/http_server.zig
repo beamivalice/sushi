@@ -225,6 +225,11 @@ pub const HttpMcpServer = struct {
         return self.ext_workers.hasLiveNameOrId(name);
     }
 
+    fn poolHasLiveNameOrIdLocked(raw_ctx: *anyopaque, name: []const u8) bool {
+        const pool: *worker_pool.WorkerPool = @ptrCast(@alignCast(raw_ctx));
+        return pool.hasLiveNameOrIdLocked(name);
+    }
+
     fn fastModelResolverBridge(raw_ctx: *anyopaque, primary_model: []const u8, out_buf: []u8) ?[]const u8 {
         const self: *HttpMcpServer = @ptrCast(@alignCast(raw_ctx));
         self.hooks_mu.lockUncancelable(self.io);
@@ -1322,7 +1327,10 @@ pub const HttpMcpServer = struct {
                 break :blk @as(u8, @intCast(@min(v, 255)));
             },
             .compact_threshold_pct = blk: {
-                const v = extOptU64(obj, "compact_threshold_pct") orelse break :blk null;
+                const v_opt = getOptBoardU64(obj, "compact_threshold_pct") catch {
+                    return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be 0 or an integer in 50..98");
+                };
+                const v = v_opt orelse break :blk null;
                 const pct = std.math.cast(u8, v) orelse {
                     return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be 0 or an integer in 50..98");
                 };
@@ -1407,7 +1415,10 @@ pub const HttpMcpServer = struct {
                 input.logs = logs_buf[0..logs_n];
             }
         }
-        const json = self.ensureExtRegistry().heartbeat(worker_id, input) catch |err| return extErrorResponse(allocator, err);
+        // Lock order: `pool.mu` -> `ext_workers.mu` so TTL revival cannot collide with a live native name.
+        self.ctx.pool.mu.lockUncancelable(self.io);
+        defer self.ctx.pool.mu.unlock(self.io);
+        const json = self.ensureExtRegistry().heartbeatWithNameCheck(worker_id, input, &self.ctx.pool, poolHasLiveNameOrIdLocked) catch |err| return extErrorResponse(allocator, err);
         return self.forwardSelfOwnedJson(allocator, json);
     }
 

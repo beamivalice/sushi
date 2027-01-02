@@ -8,7 +8,8 @@
 //! anything about the worker's provider/model backend: the worker merely
 //! reports its display `model` string in telemetry.
 //!
-//! Lock order: `ExternalWorkerRegistry.mu` is a leaf lock. Registry rows are
+//! Lock order: `ExternalWorkerRegistry.mu` sits below `WorkerPool.mu` (and only
+//! calls `WorkerPool`'s `Telemetry.mu` leaf check during `heartbeatWithNameCheck`). Registry rows are
 //! rendered with exactly the same JSON shape as `WorkerPool` status rows
 //! (with `"flavor":"external"`), and the log renderer mirrors
 //! `WorkerLog.queryJsonWithLive`, so the WebUI board renders external rows
@@ -576,6 +577,18 @@ pub const ExternalWorkerRegistry = struct {
     /// Applies a heartbeat and drains queued commands into the returned JSON.
     /// `events` must already be validated single-line JSON objects.
     pub fn heartbeat(self: *ExternalWorkerRegistry, target: []const u8, input: HeartbeatInput) anyerror![]u8 {
+        return self.heartbeatWithNameCheck(target, input, null, null);
+    }
+
+    /// Like `heartbeat`, additionally consulting `name_taken_fn` before reviving a
+    /// TTL-expired worker so cross-namespace uniqueness holds under `pool.mu -> ext_workers.mu`.
+    pub fn heartbeatWithNameCheck(
+        self: *ExternalWorkerRegistry,
+        target: []const u8,
+        input: HeartbeatInput,
+        name_ctx: ?*anyopaque,
+        name_taken_fn: ?*const fn (ctx: *anyopaque, name: []const u8) bool,
+    ) anyerror![]u8 {
         const a = self.allocator;
         if (input.ttl_ms) |t| if (t < 0) return error.InvalidTtl;
         if (input.compact_threshold_pct) |v| {
@@ -595,7 +608,8 @@ pub const ExternalWorkerRegistry = struct {
             if (req_state == .exited) {
                 w.exit_reason = .unregistered;
             } else {
-                if (self.isNameTakenLocked(w.name, w)) return error.DuplicateWorkerName;
+                const taken_ext = if (name_taken_fn) |f| f(name_ctx.?, w.name) else false;
+                if (self.isNameTakenLocked(w.name, w) or taken_ext) return error.DuplicateWorkerName;
                 w.exit_reason = .none;
                 w.state = .running;
                 w.active_started_ms = now_ms;
@@ -1087,6 +1101,8 @@ pub const ExternalWorkerRegistry = struct {
                 } else {
                     summary.steered += 1;
                 }
+            } else if (w.state == .paused) {
+                summary.queued += 1;
             } else {
                 summary.woken += 1;
             }
@@ -1954,6 +1970,13 @@ test "external_workers: read_only default, compact_threshold_pct validation, max
     try std.testing.expectEqual(@as(usize, 1), d_idle.woken);
     const d_self = reg.deliverBoardNotificationWithMode("ext-ro", 4, "@all self", &.{}, true, false, false, .follow_up);
     try std.testing.expectEqual(@as(usize, 1), d_self.woken); // only ext-idle, sender ext-ro skipped
+
+    // Paused external worker counts explicit mention as queued (matching native_worker), not woken.
+    const r_paused = try reg.register(.{ .name = "ext-paused", .state = "paused" });
+    defer a.free(r_paused);
+    const d_paused = reg.deliverBoardNotificationWithMode("coordinator", 5, "@ext-paused hold", &.{"ext-paused"}, false, false, false, .auto);
+    try std.testing.expectEqual(@as(usize, 1), d_paused.queued);
+    try std.testing.expectEqual(@as(usize, 0), d_paused.woken);
 
     const hb_ro = try reg.heartbeat("ext-ro", .{});
     defer a.free(hb_ro);

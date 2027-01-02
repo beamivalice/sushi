@@ -799,6 +799,7 @@ pub fn requestWithOptions(
     var raw_head: std.ArrayList(u8) = .empty;
     defer raw_head.deinit(allocator);
     const sep = try readHttpHead(allocator, sock, io, cancel_slot, &raw_head, opts.max_response_bytes);
+    if (opts.max_response_bytes < 4 or sep > opts.max_response_bytes - 4) return error.ResponseTooLarge;
     const head = raw_head.items[0..sep];
     const leftover = raw_head.items[sep + 4 ..];
 
@@ -1357,7 +1358,7 @@ test "http_client: requestWithOptions stops at Content-Length without EOF and re
         io: std.Io,
 
         fn run(self: *@This()) void {
-            for (0..3) |i| {
+            for (0..4) |i| {
                 const cfd_raw = std.c.accept(self.listen_fd, null, null);
                 if (cfd_raw < 0) return;
                 const cfd: posix.socket_t = @intCast(cfd_raw);
@@ -1368,6 +1369,9 @@ test "http_client: requestWithOptions stops at Content-Length without EOF and re
                     const resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
                     writeAllFd(cfd, resp) catch {};
                     std.Io.sleep(self.io, .fromMilliseconds(2000), .awake) catch {};
+                } else if (i == 3) {
+                    const resp = "HTTP/1.1 200 OK\r\n\r\n";
+                    writeAllFd(cfd, resp) catch {};
                 } else {
                     const resp = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n\x1f\x8b";
                     writeAllFd(cfd, resp) catch {};
@@ -1416,4 +1420,7 @@ test "http_client: requestWithOptions stops at Content-Length without EOF and re
     };
     var dummy: u8 = 0;
     try expectError(error.UnsupportedContentEncoding, postSseStream(a, io, url, "/sse", null, "{}", null, &dummy, Sink.onLine, .{ .recv_timeout_sec = 5 }));
+
+    // 3. Headers + CRLFCRLF exceeding max_response_bytes returns ResponseTooLarge even when sep <= limit.
+    try expectError(error.ResponseTooLarge, requestWithOptions(a, io, url, "GET", "/hdr", null, "*/*", null, "", null, .{ .recv_timeout_sec = 5, .max_response_bytes = 17 }));
 }

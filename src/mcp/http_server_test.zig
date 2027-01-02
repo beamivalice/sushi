@@ -2493,9 +2493,37 @@ test "http_server: external mention delivery, read_only default, compact_thresho
     defer hb_bad_pct.deinit(a);
     try std.testing.expectEqual(@as(u16, 400), hb_bad_pct.status_code);
 
+    const hb_neg_pct = srv.handleBoardWorkerExternalHeartbeat(a, "ext-ping", "{\"compact_threshold_pct\":-1}");
+    defer hb_neg_pct.deinit(a);
+    try std.testing.expectEqual(@as(u16, 400), hb_neg_pct.status_code);
+
+    const hb_str_pct = srv.handleBoardWorkerExternalHeartbeat(a, "ext-ping", "{\"compact_threshold_pct\":\"200\"}");
+    defer hb_str_pct.deinit(a);
+    try std.testing.expectEqual(@as(u16, 400), hb_str_pct.status_code);
+
     const r_bad_mt = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"ext-mt\",\"max_turns\":257}");
     defer r_bad_mt.deinit(a);
     try std.testing.expectEqual(@as(u16, 400), r_bad_mt.status_code);
+
+    // TTL-expired external worker cannot revive via heartbeat after a live native worker takes its name.
+    const r_rev = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"ext-rev\",\"ttl_ms\":1000}");
+    defer r_rev.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), r_rev.status_code);
+    {
+        const reg = srv.extRegistry();
+        reg.mu.lockUncancelable(io);
+        reg.workers.items[reg.workers.items.len - 1].last_heartbeat_ms -= 5000;
+        reg.mu.unlock(io);
+    }
+    const nat_rev = try srv.ctx.pool.spawn(.{
+        .prompt = "quick check",
+        .name = "ext-rev",
+        .model = "mock-model",
+    }, null);
+    defer a.free(nat_rev);
+    const hb_rev = srv.handleBoardWorkerExternalHeartbeat(a, "ext-rev", "{\"state\":\"running\"}");
+    defer hb_rev.deinit(a);
+    try std.testing.expectEqual(@as(u16, 409), hb_rev.status_code);
 
     // Both handleBoardPost and board_hooks.postFn deliver @mentions to registered external workers.
     const p1 = srv.handleBoardPost(a, "{\"agent\":\"coordinator\",\"text\":\"@ext-ping from-http\"}");

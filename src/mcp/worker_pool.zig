@@ -420,6 +420,9 @@ pub const WorkerPool = struct {
                         break;
                     }
                 }
+                if (!clash) {
+                    if (self.external_name_check) |chk| clash = chk.isTakenFn(chk.ctx, cand);
+                }
                 if (!clash) break cand;
             };
             wid_owned = try a.dupe(u8, wid_slice);
