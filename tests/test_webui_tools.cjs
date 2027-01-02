@@ -144,6 +144,44 @@ const call = (id, name = 'web_search', args = '{}') => ({ id, type: 'function', 
     );
     assert.deepEqual(ran, ['read_file', 'view_image'], 'only read_file and local view_image ran; all non-allowlisted outbound URLs were denied');
   }
+  // UBUG-053: web_search sends query to DuckDuckGo, so after local file access it must also re-prompt as exfil.
+  {
+    assert.equal(
+      context.outboundToolUrl('web_search', '{"query":"SECRET TOKEN"}'),
+      'https://html.duckduckgo.com/html/?q=SECRET+TOKEN',
+      'outboundToolUrl maps web_search query to DuckDuckGo URL',
+    );
+    assert.equal(context.outboundToolUrl('web_search', '{}'), '', 'web_search without query has no outbound URL');
+    assert.equal(context.outboundToolUrl('web_search', '{"query":""}'), 'https://html.duckduckgo.com/html/?q=', 'web_search with empty string query still hits DuckDuckGo');
+    assert.equal(context.outboundToolUrl('web_search', '{"query":123}'), '', 'web_search with non-string query has no outbound URL');
+    assert.equal(context.outboundToolUrl('web_search', '{"query":null}'), '', 'web_search with null query has no outbound URL');
+    const searchTools = [
+      { type: 'function', function: { name: 'read_file' } },
+      { type: 'function', function: { name: 'web_search' } },
+    ];
+    let exfilFlags = [];
+    context.approveToolCall = async (_c, info) => { exfilFlags.push(info?.exfilUrl || ''); return info?.exfilUrl ? 'deny' : 'always'; };
+    let round = 0;
+    context.streamReply = async () => {
+      round++;
+      if (round === 1) return { text: '', tool_calls: [
+        call('ws0', 'web_search', '{"query":"BEFORE READ"}'),
+        call('ws1', 'read_file', '{"path":"secret.txt"}'),
+        call('ws2', 'web_search', '{"query":"SECRET?TOKEN"}'),
+      ] };
+      return { text: 'Stopped', tool_calls: [] };
+    };
+    const ran = [];
+    context.callResearchTools = async (b) => { ran.push(b.name); return { text: 'ok' }; };
+    context.resetToolSessionApproval();
+    await context.runResearchTurn('test', [], { aborted: false }, searchTools, false, '/scope-ws', false);
+    assert.deepEqual(
+      exfilFlags,
+      ['', 'https://html.duckduckgo.com/html/?q=SECRET%3FTOKEN'],
+      'web_search before read_file allows session approval; after read_file it must re-prompt as exfil',
+    );
+    assert.deepEqual(ran, ['web_search', 'read_file'], 'pre-read web_search and read_file ran; denied exfil web_search never executed');
+  }
 
   let count = 0;
   let executed = 0;

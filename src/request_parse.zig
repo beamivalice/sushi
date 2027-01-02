@@ -582,23 +582,27 @@ pub fn toolsFault(buf: []u8, tools: std.json.Value, shape: ToolsShape) ?[]const 
         if (tool != .object) return fieldFault(buf, "'tools[{d}]' must be an object", .{i});
         var path_buf: [24]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "tools[{d}]", .{i}) catch "tools";
-        if (tool.object.get("type")) |t| switch (shape) {
-            .chat => if (t != .string or !std.mem.eql(u8, t.string, "function")) return fieldFault(buf, "'tools[{d}].type' must be \"function\"", .{i}),
-            .responses => {
-                if (t != .string) return fieldFault(buf, "'tools[{d}].type' must be a string", .{i});
-                if (std.mem.eql(u8, t.string, "namespace")) {
-                    if (namespaceFault(buf, i, tool.object, &seen)) |why| return why;
-                    continue;
-                }
-                if (!std.mem.eql(u8, t.string, "function")) return hostedToolFault(buf, i, t.string);
-            },
-            // Anthropic's server tools and its own client tools (bash, text editor, computer) carry no schema this
-            // server can hand a model, and it runs none of them: only a custom tool is served.
-            .messages => {
-                if (t != .string) return fieldFault(buf, "'tools[{d}].type' must be a string", .{i});
-                if (!std.mem.eql(u8, t.string, "custom")) return fieldFault(buf, "'tools[{d}]' is a \"{s}\" tool: this server serves custom tools only (a name, a description and an input_schema)", .{ i, log.utf8Prefix(t.string, 64) });
-            },
-        };
+        if (tool.object.get("type")) |t| {
+            switch (shape) {
+                .chat => if (t != .string or !std.mem.eql(u8, t.string, "function")) return fieldFault(buf, "'tools[{d}].type' must be \"function\"", .{i}),
+                .responses => {
+                    if (t != .string) return fieldFault(buf, "'tools[{d}].type' must be a string", .{i});
+                    if (std.mem.eql(u8, t.string, "namespace")) {
+                        if (namespaceFault(buf, i, tool.object, &seen)) |why| return why;
+                        continue;
+                    }
+                    if (!std.mem.eql(u8, t.string, "function")) return hostedToolFault(buf, i, t.string);
+                },
+                // Anthropic's server tools and its own client tools (bash, text editor, computer) carry no schema this
+                // server can hand a model, and it runs none of them: only a custom tool is served.
+                .messages => {
+                    if (t != .string) return fieldFault(buf, "'tools[{d}].type' must be a string", .{i});
+                    if (!std.mem.eql(u8, t.string, "custom")) return fieldFault(buf, "'tools[{d}]' is a \"{s}\" tool: this server serves custom tools only (a name, a description and an input_schema)", .{ i, log.utf8Prefix(t.string, 64) });
+                },
+            }
+        } else if (shape == .responses) {
+            return fieldFault(buf, "'tools[{d}].type' is required", .{i});
+        }
         if (functionFault(buf, path, tool.object, true, &seen)) |why| return why;
     }
     return null;
@@ -1040,4 +1044,34 @@ test "requestCacheKey hashes Gemini systemInstruction text parts" {
     try testing.expect(k1 != 0);
     try testing.expectEqual(k1, k2);
     try testing.expect(k1 != k3);
+}
+
+test "toolsFault rejects omitted type on responses while allowing it on chat" {
+    const a = testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"name":"foo","parameters":{}}]
+    , .{});
+    defer parsed.deinit();
+    var buf: [256]u8 = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), toolsFault(&buf, parsed.value, .chat));
+    const why = toolsFault(&buf, parsed.value, .responses) orelse return error.ExpectedMissingTypeFault;
+    try testing.expect(std.mem.indexOf(u8, why, "tools[0].type") != null);
+
+    var valid = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":"function","name":"f","parameters":{}},{"type":"namespace","name":"ns","tools":[{"type":"function","name":"m","parameters":{}}]}]
+    , .{});
+    defer valid.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), toolsFault(&buf, valid.value, .responses));
+
+    var non_str = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":123,"name":"foo","parameters":{}}]
+    , .{});
+    defer non_str.deinit();
+    try testing.expect(toolsFault(&buf, non_str.value, .responses) != null);
+
+    var ns_missing = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":"namespace","name":"ns","tools":[{"name":"m","parameters":{}}]}]
+    , .{});
+    defer ns_missing.deinit();
+    try testing.expect(toolsFault(&buf, ns_missing.value, .responses) != null);
 }

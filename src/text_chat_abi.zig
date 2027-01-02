@@ -400,6 +400,8 @@ pub const Protocol = struct {
         return p;
     }
 
+    /// Restricts the protocol to jump directly to the final JSON body.
+    /// Must be called before compiling marker tokens; returns `false` if already compiled and rewriting headers would be needed.
     pub fn finalOnly(self: *Protocol, buffer: []u8) bool {
         const state = self.startState();
         if (state.phase == .json_body) return true;
@@ -424,6 +426,7 @@ pub const Protocol = struct {
                 return true;
             }
         }
+        if (self.isCompiled()) return false;
         var prefix: []const u8 = "";
         if (state.phase == .header) {
             for (self.headers[0..self.header_len], 0..) |rule, i| {
@@ -440,6 +443,18 @@ pub const Protocol = struct {
         self.initial_cursor = if (state.phase == .header) state.header_cursor else 0;
         self.initial_candidates = 1;
         return true;
+    }
+
+    fn isCompiled(self: *const Protocol) bool {
+        if (self.closer_atomic != null or self.opener_atomic != null) return true;
+        if (self.closer_suffix_buf.len != 0 or self.opener_suffix_buf.len != 0) return true;
+        if (self.closer_suffix.ptr != &empty_suffix or self.opener_suffix.ptr != &empty_suffix) return true;
+        if (self.closer_span_candidates.len != 0 or self.opener_candidates.len != 0) return true;
+        if (self.forced_len != 0 or self.special_len != 0) return true;
+        for (self.headers[0..self.header_len]) |h| {
+            if (h.candidates.len != 0 or h.tokens.len != 0 or h.suffix.ptr != &empty_suffix) return true;
+        }
+        return false;
     }
 
     fn addHeader(self: *Protocol, text: []const u8, target: Phase) void {
