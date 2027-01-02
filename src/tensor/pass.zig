@@ -1592,15 +1592,13 @@ pub const Scheduler = struct {
                         f.cmd.waitDone();
                         if (!flying_failed and f.cmd.failed()) {
                             flying_failed = true;
-                            rs.gpu_done_ptr.store(tok, .release);
                             rs.rdma_done_ptr.store(tok, .release);
                         }
                     }
                     waited_flying = true;
-                    // On the healthy path, advance ONLY `gpu_done_ptr` so queued RDMA jobs from this
-                    // discarded pass do not stall; leave `rdma_done_ptr` untouched so GPU `fence_wait`
-                    // still synchronizes against real RDMA worker completions.
-                    if (!flying_failed) rs.gpu_done_ptr.store(tok, .release);
+                    // Advance `gpu_done_ptr` only after all flying passes drain so no flying `fence_update`
+                    // regresses it; on healthy discards leave `rdma_done_ptr` to real RDMA completions.
+                    rs.gpu_done_ptr.store(tok, .release);
                 }
             }
             self.rdma.pass_rdma_ops = 0;
