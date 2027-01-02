@@ -3364,7 +3364,8 @@ pub const chain = struct {
         \\  return (x < 0) ? y : 1 - y;
         \\}
         \\inline metal::vec<float, 4> hy4_kv8_unpack4(uint32_t word, half scale) {
-        \\  const float s = float(scale);
+        \\  const float _s = float(scale);
+        \\  const float s = metal::isfinite(_s) ? _s : 0.0f;
         \\  return metal::vec<float, 4>(
         \\    float(as_type<char>(uchar(word & 0xffu))) * s,
         \\    float(as_type<char>(uchar((word >> 8) & 0xffu))) * s,
