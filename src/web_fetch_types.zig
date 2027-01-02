@@ -36,8 +36,20 @@ pub fn classifyIp6(b: [16]u8) HostClass {
     if (b[0] == 0xfe and b[1] & 0xc0 == 0x80) return .link_local;
     if (b[0] == 0xfe and b[1] & 0xc0 == 0xc0) return .private;
     if (b[0] & 0xfe == 0xfc) return .private;
-    // Documentation and Teredo prefixes, then anything outside global unicast 2000::/3.
-    if (b[0] == 0x20 and b[1] == 0x01 and ((b[2] == 0x0d and b[3] == 0xb8) or (b[2] == 0 and b[3] == 0))) return .reserved;
+    // Special-use / non-globally-reachable blocks inside 2000::/3:
+    // - 2001::/32 (Teredo), 2001:2::/48 (benchmarking), 2001:10::/28 (ORCHIDv1),
+    //   2001:20::/28 (ORCHIDv2), 2001:30::/28 (DRIP), 2001:db8::/32 (documentation),
+    //   3fff::/20 (documentation, RFC 9637).
+    if (b[0] == 0x20 and b[1] == 0x01) {
+        if (b[2] == 0x0d and b[3] == 0xb8) return .reserved;
+        if (b[2] == 0x00) {
+            if (b[3] == 0x00) return .reserved;
+            if (b[3] == 0x02 and b[4] == 0x00 and b[5] == 0x00) return .reserved;
+            const hi = b[3] & 0xf0;
+            if (hi == 0x10 or hi == 0x20 or hi == 0x30) return .reserved;
+        }
+    }
+    if (b[0] == 0x3f and b[1] == 0xff and (b[2] & 0xf0) == 0x00) return .reserved;
     if (b[0] & 0xe0 != 0x20) return .reserved;
     return .public;
 }

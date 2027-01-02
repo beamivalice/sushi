@@ -27,7 +27,7 @@ pub fn fetch(allocator: std.mem.Allocator, io: std.Io, opts: wft.FetchOptions) a
         .method = method,
         .payload = opts.payload,
         .keep_alive = false,
-        .redirect_behavior = if (opts.unhandled_redirects or opts.authorization != null) .unhandled else @enumFromInt(3),
+        .redirect_behavior = if (opts.unhandled_redirects or opts.authorization != null) .unhandled else @fromBackingInt(@intCast(3)),
         .headers = .{
             .content_type = if (opts.content_type) |ct| .{ .override = ct } else .default,
             .authorization = if (opts.authorization) |auth| .{ .override = auth } else .omit,
@@ -109,6 +109,101 @@ pub fn streamPost(
     }
 }
 
+/// Only true redirect status codes (301, 302, 303, 307, 308) require a `Location` header;
+/// `304 Not Modified` (and other 3xx statuses) must not be treated as redirects.
+pub fn isRedirectStatus(status: std.http.Status) bool {
+    return switch (status) {
+        .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => true,
+        else => false,
+    };
+}
+
+/// Concatenated RFC 1952 §2.2 multi-member gzip reader over `std.compress.flate.Decompress`.
+/// Loops across subsequent `0x1f 0x8b` members without modifying Zig stdlib.
+pub const MultiGzipReader = struct {
+    input: *std.Io.Reader,
+    window_buf: []u8,
+    flate: std.compress.flate.Decompress,
+    reader: std.Io.Reader,
+
+    const vtable: std.Io.Reader.VTable = .{
+        .stream = stream,
+    };
+
+    pub fn init(input: *std.Io.Reader, window_buf: []u8) MultiGzipReader {
+        return .{
+            .input = input,
+            .window_buf = window_buf,
+            .flate = .init(input, .gzip, window_buf),
+            .reader = .{
+                .vtable = &vtable,
+                .buffer = &.{},
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *MultiGzipReader = @alignCast(@fieldParentPtr("reader", r));
+        while (true) {
+            return self.flate.reader.stream(w, limit) catch |err| switch (err) {
+                error.EndOfStream => {
+                    const magic = self.input.peek(2) catch |pe| switch (pe) {
+                        error.EndOfStream => return error.EndOfStream,
+                        error.ReadFailed => return error.ReadFailed,
+                    };
+                    if (magic[0] != 0x1f or magic[1] != 0x8b) return error.EndOfStream;
+                    self.flate = .init(self.input, .gzip, self.window_buf);
+                    continue;
+                },
+                error.ReadFailed, error.WriteFailed => |e| return e,
+            };
+        }
+    }
+};
+
+/// Handle an HTTP response head (redirects, 204/304 bodiless statuses, multi-member gzip,
+/// deflate/zstd/identity). Split from `webHop` so loopback unit tests exercise it directly.
+pub fn handleWebResponse(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    response: *std.http.Client.Response,
+    max_bytes: usize,
+    hops_left: usize,
+) !wft.Hop {
+    const status = response.head.status;
+    if (isRedirectStatus(status)) {
+        const location = response.head.location orelse return .{ .done = try wft.failText(allocator, "error: {s} redirected without a Location", .{url}) };
+        if (hops_left == 0) return .{ .done = try wft.failText(allocator, "error: more than {d} redirects from {s}", .{ wft.max_redirects, url }) };
+        const next = try http_head.resolveUrl(allocator, url, location) orelse
+            return .{ .done = try wft.failText(allocator, "refused: {s} redirected to a non-http location", .{url}) };
+        return .{ .redirect = next };
+    }
+    const content_type = response.head.content_type;
+    const content_encoding = response.head.content_encoding;
+    if (status == .not_modified or status == .no_content) {
+        var empty: std.Io.Reader = .fixed(&.{});
+        return wft.readHopBody(allocator, url, @backingInt(status), content_type, &empty, response, max_bytes);
+    }
+    const decompress_buffer: []u8 = switch (content_encoding) {
+        .identity => &.{},
+        .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return .{ .done = try wft.failText(allocator, "error: {s} uses an unsupported compression", .{url}) },
+    };
+    defer allocator.free(decompress_buffer);
+    var transfer_buffer: [64]u8 = undefined;
+    if (content_encoding == .gzip) {
+        const raw_reader = response.reader(&transfer_buffer);
+        var gzip_reader: MultiGzipReader = .init(raw_reader, decompress_buffer);
+        return wft.readHopBody(allocator, url, @backingInt(status), content_type, &gzip_reader.reader, response, max_bytes);
+    }
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    return wft.readHopBody(allocator, url, @backingInt(status), content_type, reader, response, max_bytes);
+}
+
 fn webHop(client: *std.http.Client, allocator: std.mem.Allocator, url: []const u8, max_bytes: usize, hops_left: usize) !wft.Hop {
     if (try wft.urlRefusal(allocator, client.io, url)) |msg| return .{ .done = .{ .fail = msg } };
     const uri = std.Uri.parse(url) catch unreachable;
@@ -129,25 +224,7 @@ fn webHop(client: *std.http.Client, allocator: std.mem.Allocator, url: []const u
     if (peer != .public) return .{ .done = try wft.failText(allocator, "refused: {s} connected to a {t} address", .{ url, peer }) };
     req.sendBodiless() catch |err| return .{ .done = try wft.failText(allocator, "error: request to {s} failed ({t})", .{ url, err }) };
     var response = req.receiveHead(&.{}) catch |err| return .{ .done = try wft.failText(allocator, "error: no response from {s} ({t})", .{ url, err }) };
-    const status = response.head.status;
-    if (status.class() == .redirect) {
-        const location = response.head.location orelse return .{ .done = try wft.failText(allocator, "error: {s} redirected without a Location", .{url}) };
-        if (hops_left == 0) return .{ .done = try wft.failText(allocator, "error: more than {d} redirects from {s}", .{ wft.max_redirects, url }) };
-        const next = try http_head.resolveUrl(allocator, url, location) orelse
-            return .{ .done = try wft.failText(allocator, "refused: {s} redirected to a non-http location", .{url}) };
-        return .{ .redirect = next };
-    }
-    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
-        .identity => &.{},
-        .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
-        .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
-        .compress => return .{ .done = try wft.failText(allocator, "error: {s} uses an unsupported compression", .{url}) },
-    };
-    defer allocator.free(decompress_buffer);
-    var transfer_buffer: [64]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-    return wft.readHopBody(allocator, url, @backingInt(status), response.head.content_type, reader, &response, max_bytes);
+    return handleWebResponse(allocator, url, &response, max_bytes, hops_left);
 }
 
 /// GET with every redirect hop re-checked (verbatim from `repl_tools.webGetFollow`).

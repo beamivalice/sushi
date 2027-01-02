@@ -173,6 +173,13 @@ fn getBodyWithToken(arena: Allocator, io: std.Io, url: []const u8, token: ?[]con
     };
 }
 
+fn isRedirectStatus(status: std.http.Status) bool {
+    return switch (status) {
+        .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => true,
+        else => false,
+    };
+}
+
 fn getBodyWithTokenResult(arena: Allocator, io: std.Io, url: []const u8, token: ?[]const u8) BodyResult {
     const origin_uri = std.Uri.parse(url) catch return .failed;
     if (defaultPortForScheme(origin_uri.scheme) == null) return .failed;
@@ -198,7 +205,7 @@ fn getBodyWithTokenResult(arena: Allocator, io: std.Io, url: []const u8, token: 
         req.sendBodiless() catch return .failed;
         var head_buf: [8 * 1024]u8 = undefined;
         var response = req.receiveHead(&head_buf) catch return .failed;
-        if (response.head.status.class() == .redirect) {
+        if (isRedirectStatus(response.head.status)) {
             if (hops >= 5) return .failed;
             const loc = response.head.location orelse return .failed;
             cur_url = (http_head.resolveUrl(arena, cur_url, loc) catch return .failed) orelse return .failed;
@@ -1096,4 +1103,298 @@ test "issue #1601: pack update retries anonymously when HF token gets HTTP 401 o
     // 3. Private repo (401 auth -> 403 anon) returns null cleanly.
     const priv_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/beamster/Priv/resolve/main/config.json", .{port});
     try testing.expectEqual(@as(?[]const u8, null), getBodyWithFallback(a, io, priv_url, "expired-tok"));
+}
+
+test "pack_update: 304 Not Modified without Location is not treated as a redirect" {
+    try testing.expect(isRedirectStatus(.moved_permanently));
+    try testing.expect(isRedirectStatus(.found));
+    try testing.expect(isRedirectStatus(.see_other));
+    try testing.expect(isRedirectStatus(.temporary_redirect));
+    try testing.expect(isRedirectStatus(.permanent_redirect));
+    try testing.expect(!isRedirectStatus(.not_modified));
+    try testing.expect(!isRedirectStatus(.multiple_choice));
+    try testing.expect(!isRedirectStatus(.use_proxy));
+    try testing.expect(!isRedirectStatus(.ok));
+
+    const a = testing.allocator;
+    const io = testing.io;
+    const srv = try bindLoopbackForTest();
+    defer _ = std.c.close(srv.fd);
+
+    const Srv = struct {
+        fd: c_int,
+        hits: std.atomic.Value(u32) = .init(0),
+        fn run(self: *@This()) void {
+            const c = std.c.accept(self.fd, null, null);
+            if (c < 0) return;
+            defer _ = std.c.close(c);
+            var req: [1024]u8 = undefined;
+            _ = std.c.read(c, &req, req.len);
+            _ = self.hits.fetchAdd(1, .monotonic);
+            const resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
+            var off: usize = 0;
+            while (off < resp.len) {
+                const w = std.c.write(c, resp[off..].ptr, resp.len - off);
+                if (w <= 0) break;
+                off += @intCast(w);
+            }
+        }
+    };
+    var state: Srv = .{ .fd = srv.fd };
+    const th = try std.Thread.spawn(.{}, Srv.run, .{&state});
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const url = try std.fmt.allocPrint(arena_state.allocator(), "http://127.0.0.1:{d}/config.json", .{srv.port});
+    const res = getBodyWithTokenResult(arena_state.allocator(), io, url, null);
+    th.join();
+    try testing.expect(res == .failed);
+    try testing.expectEqual(@as(u32, 1), state.hits.load(.monotonic));
+}
+
+test "web_fetch: classifyIp6 reserves 2001:2::/48, 2001:10::/28, 2001:20::/28, 2001:30::/28, and 3fff::/20" {
+    const wft = @import("web_fetch_types.zig");
+    const parseIp6 = struct {
+        fn f(s: []const u8) [16]u8 {
+            return (std.Io.net.IpAddress.parseIp6(s, 0) catch unreachable).ip6.bytes;
+        }
+    }.f;
+
+    // Reserved prefixes and boundaries
+    for ([_][]const u8{
+        "2001:2::",
+        "2001:2::1",
+        "2001:2:0:ffff:ffff:ffff:ffff:ffff",
+        "2001:10::",
+        "2001:10::1",
+        "2001:1f:ffff::1",
+        "2001:20::",
+        "2001:20::1",
+        "2001:2f:ffff::1",
+        "2001:30::",
+        "2001:30::1",
+        "2001:3f:ffff::1",
+        "3fff::",
+        "3fff::1",
+        "3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff",
+        // Existing reserved prefixes stay reserved
+        "2001:db8::1",
+        "2001::1",
+    }) |addr| {
+        try testing.expectEqual(wft.HostClass.reserved, wft.classifyIp6(parseIp6(addr)));
+    }
+
+    // Neighboring public addresses stay public
+    for ([_][]const u8{
+        "2001:2:1::1",
+        "2001:f:ffff::1",
+        "2001:40::1",
+        "2001:4860:4860::8888",
+        "3fff:1000::1",
+        "2606:4700:4700::1111",
+    }) |addr| {
+        try testing.expectEqual(wft.HostClass.public, wft.classifyIp6(parseIp6(addr)));
+    }
+}
+
+fn testGzipMember(allocator: Allocator, payload: []const u8) ![]u8 {
+    // Emit a valid RFC 1952 gzip member using stored deflate block(s) (no external tools needed).
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    // Header: ID1 ID2 CM FLG MTIME(4) XFL OS
+    try out.appendSlice(allocator, &.{ 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff });
+    var pos: usize = 0;
+    while (true) {
+        const rem = payload.len - pos;
+        const n: u16 = @intCast(@min(rem, 0xffff));
+        const is_final: u8 = if (pos + n == payload.len) 1 else 0;
+        try out.append(allocator, is_final);
+        var len_buf: [2]u8 = undefined;
+        std.mem.writeInt(u16, &len_buf, n, .little);
+        try out.appendSlice(allocator, &len_buf);
+        std.mem.writeInt(u16, &len_buf, ~n, .little);
+        try out.appendSlice(allocator, &len_buf);
+        try out.appendSlice(allocator, payload[pos .. pos + n]);
+        pos += n;
+        if (is_final == 1) break;
+    }
+    var trailer: [8]u8 = undefined;
+    std.mem.writeInt(u32, trailer[0..4], std.hash.Crc32.hash(payload), .little);
+    std.mem.writeInt(u32, trailer[4..8], @truncate(payload.len), .little);
+    try out.appendSlice(allocator, &trailer);
+    return out.toOwnedSlice(allocator);
+}
+
+fn testZlibPayload(allocator: Allocator, payload: []const u8) ![]u8 {
+    // RFC 1950 zlib wrapper around stored deflate block(s).
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, &.{ 0x78, 0x01 });
+    var pos: usize = 0;
+    while (true) {
+        const rem = payload.len - pos;
+        const n: u16 = @intCast(@min(rem, 0xffff));
+        const is_final: u8 = if (pos + n == payload.len) 1 else 0;
+        try out.append(allocator, is_final);
+        var len_buf: [2]u8 = undefined;
+        std.mem.writeInt(u16, &len_buf, n, .little);
+        try out.appendSlice(allocator, &len_buf);
+        std.mem.writeInt(u16, &len_buf, ~n, .little);
+        try out.appendSlice(allocator, &len_buf);
+        try out.appendSlice(allocator, payload[pos .. pos + n]);
+        pos += n;
+        if (is_final == 1) break;
+    }
+    var adler_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &adler_buf, std.hash.Adler32.hash(payload), .big);
+    try out.appendSlice(allocator, &adler_buf);
+    return out.toOwnedSlice(allocator);
+}
+
+test "http_client_bridge: MultiGzipReader decodes concatenated RFC 1952 gzip members" {
+    const bridge = @import("http_client_bridge.zig");
+    const a = testing.allocator;
+
+    const m1 = try testGzipMember(a, "member-one-");
+    defer a.free(m1);
+    const m_empty = try testGzipMember(a, "");
+    defer a.free(m_empty);
+    const m2 = try testGzipMember(a, "member-two!");
+    defer a.free(m2);
+
+    const combined = try std.mem.concat(a, u8, &.{ m1, m_empty, m2 });
+    defer a.free(combined);
+
+    const window = try a.alloc(u8, std.compress.flate.max_window_len);
+    defer a.free(window);
+
+    // Full multi-member decode (including empty intermediate member).
+    var in: std.Io.Reader = .fixed(combined);
+    var gz: bridge.MultiGzipReader = .init(&in, window);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try gz.reader.appendRemaining(a, &out, .limited(1024));
+    try testing.expectEqualStrings("member-one-member-two!", out.items);
+
+    // Enforces output size cap across concatenated members.
+    var in_cap: std.Io.Reader = .fixed(combined);
+    var gz_cap: bridge.MultiGzipReader = .init(&in_cap, window);
+    var out_cap = std.ArrayList(u8).empty;
+    defer out_cap.deinit(a);
+    const expectError = @import("test_expect.zig").expectError;
+    try expectError(error.StreamTooLong, gz_cap.reader.appendRemaining(a, &out_cap, .limited(15)));
+    try testing.expectEqual(@as(usize, 15), out_cap.items.len);
+    try testing.expectEqualStrings("member-one-memb", out_cap.items);
+
+    // Single member + non-gzip trailing bytes stops cleanly after member 1.
+    const padded = try std.mem.concat(a, u8, &.{ m1, "ZZ" });
+    defer a.free(padded);
+    var in_pad: std.Io.Reader = .fixed(padded);
+    var gz_pad: bridge.MultiGzipReader = .init(&in_pad, window);
+    var out_pad = std.ArrayList(u8).empty;
+    defer out_pad.deinit(a);
+    try gz_pad.reader.appendRemaining(a, &out_pad, .limited(1024));
+    try testing.expectEqualStrings("member-one-", out_pad.items);
+}
+
+test "http_client_bridge: handleWebResponse decodes multi-member gzip, deflate, identity, and 304 without Location" {
+    const bridge = @import("http_client_bridge.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+
+    const m1 = try testGzipMember(a, "hello ");
+    defer a.free(m1);
+    const m2 = try testGzipMember(a, "world");
+    defer a.free(m2);
+    const gz_body = try std.mem.concat(a, u8, &.{ m1, m2 });
+    defer a.free(gz_body);
+    const zlib_body = try testZlibPayload(a, "deflated-ok");
+    defer a.free(zlib_body);
+
+    const gz_hdr = try std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{gz_body.len});
+    defer a.free(gz_hdr);
+    const gz_resp = try std.mem.concat(a, u8, &.{ gz_hdr, gz_body });
+    defer a.free(gz_resp);
+
+    const deflate_hdr = try std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: deflate\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{zlib_body.len});
+    defer a.free(deflate_hdr);
+    const deflate_resp = try std.mem.concat(a, u8, &.{ deflate_hdr, zlib_body });
+    defer a.free(deflate_resp);
+
+    const id_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nidentity";
+    const not_mod_resp = "HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
+    const redir_missing_loc = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    const cases = [_]struct {
+        resp: []const u8,
+        want_status: u16,
+        want_body: []const u8,
+        want_fail: bool = false,
+        want_truncated: bool = false,
+        max_bytes: usize = 1024,
+    }{
+        .{ .resp = gz_resp, .want_status = 200, .want_body = "hello world" },
+        .{ .resp = gz_resp, .want_status = 200, .want_body = "hello wo", .want_truncated = true, .max_bytes = 8 },
+        .{ .resp = deflate_resp, .want_status = 200, .want_body = "deflated-ok" },
+        .{ .resp = id_resp, .want_status = 200, .want_body = "identity" },
+        .{ .resp = not_mod_resp, .want_status = 304, .want_body = "" },
+        .{ .resp = redir_missing_loc, .want_status = 0, .want_body = "", .want_fail = true },
+    };
+
+    const Srv = struct {
+        fd: c_int,
+        resp: []const u8,
+        fn run(self: *@This()) void {
+            const c = std.c.accept(self.fd, null, null);
+            if (c < 0) return;
+            defer _ = std.c.close(c);
+            var req: [1024]u8 = undefined;
+            _ = std.c.read(c, &req, req.len);
+            var off: usize = 0;
+            while (off < self.resp.len) {
+                const w = std.c.write(c, self.resp[off..].ptr, self.resp.len - off);
+                if (w <= 0) break;
+                off += @intCast(w);
+            }
+        }
+    };
+
+    for (cases) |tc| {
+        const srv = try bindLoopbackForTest();
+        defer _ = std.c.close(srv.fd);
+        var state: Srv = .{ .fd = srv.fd, .resp = tc.resp };
+        const th = try std.Thread.spawn(.{}, Srv.run, .{&state});
+        defer th.join();
+
+        var client: std.http.Client = .{ .allocator = a, .io = io };
+        defer client.deinit();
+        const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/test", .{srv.port});
+        defer a.free(url);
+        var req = try client.request(.GET, try std.Uri.parse(url), .{
+            .keep_alive = false,
+            .redirect_behavior = .unhandled,
+            .headers = .{ .accept_encoding = .{ .override = "gzip, deflate" } },
+        });
+        defer req.deinit();
+        try req.sendBodiless();
+        var response = try req.receiveHead(&.{});
+        const hop = try bridge.handleWebResponse(a, url, &response, tc.max_bytes, 5);
+        switch (hop) {
+            .done => |res| {
+                defer res.deinit(a);
+                if (tc.want_fail) {
+                    try testing.expect(res == .fail);
+                    try testing.expect(std.mem.indexOf(u8, res.fail, "redirected without a Location") != null);
+                } else {
+                    try testing.expect(res == .page);
+                    try testing.expectEqual(tc.want_status, res.page.status);
+                    try testing.expectEqualStrings(tc.want_body, res.page.body);
+                    try testing.expectEqual(tc.want_truncated, res.page.truncated);
+                }
+            },
+            .redirect => |next| {
+                a.free(next);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
 }
