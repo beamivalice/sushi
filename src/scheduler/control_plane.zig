@@ -356,7 +356,7 @@ pub fn hotCacheMemForLoad(
 /// idle. Without a byte budget the count is the only ceiling, so it is the load's `max_concurrent`.
 pub fn hotCacheMaxEntries(max_kv_bytes: u64, max_concurrent: u32) u32 {
     if (max_kv_bytes == 0) return max_concurrent;
-    return @max(32, max_concurrent *| 4);
+    return @max(128, max_concurrent *| 4);
 }
 
 pub const ParkedBytesFn = *const fn (*LoadedModel) callconv(.c) u64;
@@ -1254,9 +1254,10 @@ test "control_plane: reviseHotCacheBudgets isolates per-model RAM asks across sn
 test "control_plane: reviseHotCacheBudgets syncs max_entries via hotCacheMaxEntries on 0 <-> positive transitions" {
     try testing.expectEqual(@as(u32, 1), hotCacheMaxEntries(0, 1));
     try testing.expectEqual(@as(u32, 8), hotCacheMaxEntries(0, 8));
-    try testing.expectEqual(@as(u32, 32), hotCacheMaxEntries(4 << 30, 1));
-    try testing.expectEqual(@as(u32, 32), hotCacheMaxEntries(4 << 30, 8));
-    try testing.expectEqual(@as(u32, 64), hotCacheMaxEntries(4 << 30, 16));
+    try testing.expectEqual(@as(u32, 128), hotCacheMaxEntries(4 << 30, 1));
+    try testing.expectEqual(@as(u32, 128), hotCacheMaxEntries(4 << 30, 8));
+    try testing.expectEqual(@as(u32, 128), hotCacheMaxEntries(4 << 30, 16));
+    try testing.expectEqual(@as(u32, 256), hotCacheMaxEntries(4 << 30, 64));
 
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
@@ -1276,7 +1277,7 @@ test "control_plane: reviseHotCacheBudgets syncs max_entries via hotCacheMaxEntr
         e.config = null;
     }
 
-    // Seed 6 resident entries under the 32-entry byte-budgeted cap.
+    // Seed 6 resident entries under the 128-entry byte-budgeted cap.
     for (1..7) |i| {
         try e.prefix_cache.?.entries.append(testing.allocator, .{
             .id = i,
@@ -1289,7 +1290,7 @@ test "control_plane: reviseHotCacheBudgets syncs max_entries via hotCacheMaxEntr
         });
         e.prefix_cache.?.current_kv_bytes += 64 << 20;
     }
-    try testing.expectEqual(@as(u32, 32), e.prefix_cache.?.max_entries);
+    try testing.expectEqual(@as(u32, 128), e.prefix_cache.?.max_entries);
     try testing.expectEqual(@as(usize, 6), e.prefix_cache.?.entries.items.len);
 
     const Hooks = struct {
@@ -1328,7 +1329,7 @@ test "control_plane: reviseHotCacheBudgets syncs max_entries via hotCacheMaxEntr
     try testing.expectEqual(@as(u32, 4), e.prefix_cache.?.max_entries);
     try testing.expectEqual(@as(usize, 4), e.prefix_cache.?.entries.items.len);
 
-    // 2. Transition max_kv_bytes -> 2 GiB: max_entries expands back to 32.
+    // 2. Transition max_kv_bytes -> 2 GiB: max_entries expands back to 128.
     Hooks.next_budget = 2 << 30;
     reviseHotCacheBudgets(.{
         .residency = .{
@@ -1347,7 +1348,7 @@ test "control_plane: reviseHotCacheBudgets syncs max_entries via hotCacheMaxEntr
         .sync_parked = Hooks.syncParked,
     });
     try testing.expectEqual(@as(u64, 2 << 30), e.prefix_cache.?.max_kv_bytes);
-    try testing.expectEqual(@as(u32, 32), e.prefix_cache.?.max_entries);
+    try testing.expectEqual(@as(u32, 128), e.prefix_cache.?.max_entries);
 }
 
 test "H2-01: flushLiveStates and rearmDeclinedTiers visit all >16 resident models without truncation" {

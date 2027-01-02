@@ -1463,7 +1463,7 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
         defer cfg.static_ledger = null;
 
         const max_entries = control_plane.hotCacheMaxEntries(16 << 30, cfg.max_concurrent);
-        try testing.expectEqual(@as(u32, 32), max_entries);
+        try testing.expectEqual(@as(u32, 128), max_entries);
         var lm: model_registry.LoadedModel = .{
             .allocator = a,
             .id = "dsv41-ledger-test",
