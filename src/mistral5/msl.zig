@@ -2307,15 +2307,17 @@ pub const gdp_trace = struct {
         spec.name = spec.name ++ "_trace";
         spec.source = spec.source[0..start] ++
             \\for (uint r=0; r<3; ++r)
-            \\  *reinterpret_cast<device float4*>(hist_seq+r*ch+c)=p[r];
+            \\  *reinterpret_cast<device float4*>(hist_seq+(t0*3+r)*ch+c)=p[r];
         ++ "\n" ++ spec.source[start..end] ++ "\n" ++
             \\  if (size_t(t + 1) < count) {
             \\    for (uint r=0; r<3; ++r)
-            \\      *reinterpret_cast<device float4*>(hist_seq+(size_t(t + 1)*3+r)*ch+c)=p[r];
+            \\      *reinterpret_cast<device float4*>(hist_seq+((t0+size_t(t + 1))*3+r)*ch+c)=p[r];
             \\  }
             \\}
-            \\for (uint r=0; r<3; ++r)
-            \\  *reinterpret_cast<device float4*>(post_hist+r*ch+c)=p[r];
+            \\if (t0 + count == total) {
+            \\  for (uint r=0; r<3; ++r)
+            \\    *reinterpret_cast<device float4*>(post_hist+r*ch+c)=p[r];
+            \\}
         ;
         spec.outputs = spec.outputs ++ &[_]custom.OutputSlot{
             output("hist_seq", .float32),

@@ -416,6 +416,7 @@ pub const greedy_tile =
     \\if (thread_index_in_simdgroup == 0) {
     \\  uint2 best = uint2(0u, UINT_MAX);
     \\  for (uint i = 0; i < NR; ++i) {
+    \\    if (first + i >= uint(N)) break;
     \\    uint b = as_type<uint>(scores[i]);
     \\    uint mag = b & 0x7fffffffu;
     \\    if (mag > 0x7f800000u || (suppress_shape[0] > 1 && suppress[first + i])) b = 0xff800000u;
@@ -430,7 +431,7 @@ pub const greedy_tile =
     \\  uint2 winner = local[0];
     \\  for (uint i = 1; i < 4; ++i)
     \\    if (local[i].x > winner.x) winner = local[i];
-    \\  ((device uint2*)pairs)[row_base * (N / (4 * NR)) + threadgroup_position_in_grid.x] = winner;
+    \\  ((device uint2*)pairs)[row_base * threadgroups_per_grid.x + threadgroup_position_in_grid.x] = winner;
     \\}
 ;
 
@@ -464,14 +465,54 @@ pub const greedy_source =
     \\const int K = x_shape[1], N = w_shape[0];
     \\const int g_shift = sc_shape[0] * 64 == K ? 6 : 7;
     \\const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
-    \\const int n_base = (threadgroup_position_in_grid.x * 4 + sg) * NR;
-    \\const int row_base = threadgroup_position_in_grid.y;
+    \\const int n_base = int((threadgroup_position_in_grid.x * 4 + sg) * NR);
+    \\const int row_base = int(threadgroup_position_in_grid.y);
     \\const device T* x_g = x;
-    \\const device int8_t* w_base = w + int64_t(n_base) * K;
-    \\const device half* sc_g = sc;
+    \\float4 scores = float4(-INFINITY);
+    \\if (n_base + int(NR) <= N) {
+    \\  const device int8_t* w_base = w + int64_t(n_base) * K;
+    \\  const device half* sc_g = sc;
 ++ "\n" ++ four_dot ++ "\n" ++
-    \\const float4 scores = float4(y0, y1, y2, y3);
-    \\const uint first = n_base;
+    \\  scores = float4(y0, y1, y2, y3);
+    \\} else if (n_base < N) {
+    \\  const device int8_t* w_base = w + int64_t(n_base) * K;
+    \\  for (int i = 0; i < int(NR); ++i) {
+    \\    if (n_base + i >= N) break;
+    \\    const device int8_t* wr = w_base + int64_t(i) * K;
+    \\    float acc = 0.0f;
+    \\    if ((K & 511) == 0) {
+    \\      for (int j = int(l) * 16; j < K; j += 512) {
+    \\        const uint4 xa = *(const device uint4*)(x_g + j);
+    \\        const uint4 xb = *(const device uint4*)(x_g + j + 8);
+    \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\        const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
+    \\        const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
+    \\        const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\        const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\        const float4 x2 = float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3]));
+    \\        const float4 x3 = float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3]));
+    \\        const uint4 z = *(const device uint4*)(wr + j);
+    \\        const float d = dot(x0, float4(as_type<char4>(z.x))) + dot(x1, float4(as_type<char4>(z.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z.z))) + dot(x3, float4(as_type<char4>(z.w)));
+    \\        acc = fma(d, float(sc[int64_t(j >> g_shift) * N + n_base + i]), acc);
+    \\      }
+    \\    } else {
+    \\      for (int j = int(l) * 8; j < K; j += 256) {
+    \\        const uint4 xa = *(const device uint4*)(x_g + j);
+    \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\        const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\        const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\        const uint2 z = *(const device uint2*)(wr + j);
+    \\        const float d = dot(x0, float4(as_type<char4>(z.x))) + dot(x1, float4(as_type<char4>(z.y)));
+    \\        acc = fma(d, float(sc[int64_t(j >> g_shift) * N + n_base + i]), acc);
+    \\      }
+    \\    }
+    \\    scores[i] = simd_sum(acc);
+    \\  }
+    \\}
+    \\const uint first = uint(n_base);
 ++ "\n" ++ greedy_tile;
 
 pub const greedy_rows_nr2 =
@@ -547,10 +588,11 @@ pub const greedy_rows_source =
     \\const int g_shift = sc_shape[0] * 64 == K ? 6 : 7;
     \\const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
     \\const int n_base = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
-    \\const device int8_t* w0 = w + int64_t(n_base) * K;
-    \\const device int8_t* w1 = w0 + int64_t(K);
     \\threadgroup uint2 local[BM_V][4];
-    \\if constexpr (BM_V <= 2) {
+    \\if (n_base + NR <= N) {
+    \\  const device int8_t* w0 = w + int64_t(n_base) * K;
+    \\  const device int8_t* w1 = w0 + int64_t(K);
+    \\  if constexpr (BM_V <= 2) {
     \\  if (NR == 4) {
     \\    const device int8_t* w2 = w0 + int64_t(K) * 2;
     \\    const device int8_t* w3 = w0 + int64_t(K) * 3;
@@ -630,6 +672,68 @@ pub const greedy_rows_source =
     \\  }
     \\} else {
 ++ "\n" ++ greedy_rows_nr2 ++ "\n" ++
+    \\  }
+    \\} else {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short r = 0; r < BM_V; r++) {
+    \\    if (l == 0u) local[r][sg] = uint2(0u, UINT_MAX);
+    \\  }
+    \\  if (n_base < N) {
+    \\    for (int i = 0; i < NR; ++i) {
+    \\      if (n_base + i >= N) break;
+    \\      const device int8_t* wr = w + int64_t(n_base + i) * K;
+    \\      float acc[BM_V] = {};
+    \\      if ((K & 511) == 0) {
+    \\        for (int j = int(l) * 16; j < K; j += 512) {
+    \\          const uint4 z = *(const device uint4*)(wr + j);
+    \\          const float s = float(sc[int64_t(j >> g_shift) * N + n_base + i]);
+    \\          #pragma clang loop unroll(full)
+    \\          for (short r = 0; r < BM_V; r++) {
+    \\            const device T* xr = x + int64_t(r) * K + j;
+    \\            const uint4 xa = *(const device uint4*)(xr);
+    \\            const uint4 xb = *(const device uint4*)(xr + 8);
+    \\            const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\            const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\            const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
+    \\            const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
+    \\            const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\            const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\            const float4 x2 = float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3]));
+    \\            const float4 x3 = float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3]));
+    \\            acc[r] = fma(dot(x0, float4(as_type<char4>(z.x))) + dot(x1, float4(as_type<char4>(z.y))) +
+    \\                         dot(x2, float4(as_type<char4>(z.z))) + dot(x3, float4(as_type<char4>(z.w))), s, acc[r]);
+    \\          }
+    \\        }
+    \\      } else {
+    \\        for (int j = int(l) * 8; j < K; j += 256) {
+    \\          const uint2 z = *(const device uint2*)(wr + j);
+    \\          const float s = float(sc[int64_t(j >> g_shift) * N + n_base + i]);
+    \\          #pragma clang loop unroll(full)
+    \\          for (short r = 0; r < BM_V; r++) {
+    \\            const device T* xr = x + int64_t(r) * K + j;
+    \\            const uint4 xa = *(const device uint4*)(xr);
+    \\            const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\            const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\            const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\            const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\            acc[r] = fma(dot(x0, float4(as_type<char4>(z.x))) + dot(x1, float4(as_type<char4>(z.y))), s, acc[r]);
+    \\          }
+    \\        }
+    \\      }
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const float score = simd_sum(acc[r]);
+    \\        if (l == 0u) {
+    \\          uint b = as_type<uint>(score);
+    \\          uint mag = b & 0x7fffffffu;
+    \\          if (mag > 0x7f800000u || (suppress_shape[0] > 1 && suppress[uint(n_base + i)])) b = 0xff800000u;
+    \\          else if (!mag) b = 0;
+    \\          uint key = b ^ ((b >> 31) ? UINT_MAX : 0x80000000u);
+    \\          if (key > local[r][sg].x) local[r][sg] = uint2(key, uint(n_base + i));
+    \\        }
+    \\      }
+    \\    }
+    \\  }
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\const uint tid = thread_index_in_threadgroup;
@@ -637,7 +741,7 @@ pub const greedy_rows_source =
     \\  uint2 winner = local[tid][0];
     \\  for (uint i = 1; i < 4; ++i)
     \\    if (local[tid][i].x > winner.x) winner = local[tid][i];
-    \\  ((device uint2*)pairs)[tid * uint(N / (4 * NR)) + threadgroup_position_in_grid.x] = winner;
+    \\  ((device uint2*)pairs)[tid * threadgroups_per_grid.x + threadgroup_position_in_grid.x] = winner;
     \\}
 ;
 

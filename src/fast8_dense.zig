@@ -623,8 +623,23 @@ pub fn greedyWidth(x: mlx.mlx_array) !c_int {
     return sh[1];
 }
 
+pub fn validateGreedyTiles(n: c_int, tiles: c_int, rows_per_tg: c_int) !void {
+    if (n <= 0 or tiles <= 0 or rows_per_tg <= 0) return error.InvalidShape;
+    const tiled = std.math.mul(i64, @as(i64, tiles), @as(i64, rows_per_tg)) catch return error.InvalidShape;
+    if (tiled != @as(i64, n)) return error.InvalidShape;
+}
+
 /// Each row follows the single-token A16 accumulation order, including on NAX.
 pub fn greedyRows(s: mlx.mlx_stream, mk: mlx.mlx_fast_metal_kernel, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, suppress: ?mlx.mlx_array, tiles: c_int) !mlx.mlx_array {
+    if (w.ctx == null) return error.InvalidShape;
+    const w_shape = mlx.getShape(w);
+    if (w_shape.len < 1) return error.InvalidShape;
+    const rows_per_tg: c_int = switch (mlx.mlx_array_dtype(w)) {
+        .int8 => 16,
+        .int32 => 8,
+        else => return error.UnsupportedDtype,
+    };
+    try validateGreedyTiles(w_shape[0], tiles, rows_per_tg);
     const rotated = try rotateA16Rows(s, x, .zero);
     defer _ = mlx.mlx_array_free(rotated);
     const rows = mlx.getShape(rotated)[0];
@@ -2628,6 +2643,22 @@ test "fast8_dense greedy head CPU bindings" {
         }, &out));
     }
     try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_dense_pick", &.{.{ .name = "pairs", .dtype = .uint32 }}, &.{.uint32}, &.{}, &out));
+}
+
+test "fast8_dense validateGreedyTiles rejects misaligned and overflowed tile counts" {
+    const expectError = @import("test_expect.zig").expectError;
+    try validateGreedyTiles(16, 1, 16);
+    try validateGreedyTiles(262144, 16384, 16);
+    try validateGreedyTiles(8, 1, 8);
+    try validateGreedyTiles(131072, 16384, 8);
+    try expectError(error.InvalidShape, validateGreedyTiles(20, 2, 16));
+    try expectError(error.InvalidShape, validateGreedyTiles(20, 1, 16));
+    try expectError(error.InvalidShape, validateGreedyTiles(10, 2, 8));
+    try expectError(error.InvalidShape, validateGreedyTiles(16, 0, 16));
+    try expectError(error.InvalidShape, validateGreedyTiles(0, 1, 16));
+    try expectError(error.InvalidShape, validateGreedyTiles(16, -1, 16));
+    try expectError(error.InvalidShape, validateGreedyTiles(16, 1, 0));
+    try expectError(error.InvalidShape, validateGreedyTiles(16, std.math.maxInt(c_int), 16));
 }
 
 // Model the per-thread scan and cross-lane merge separately. A tie can
