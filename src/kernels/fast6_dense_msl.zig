@@ -1030,13 +1030,14 @@ const g1_dot =
     \\auto book = fast6_g1_gemv_book<wide>();
     \\const int n = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
     \\const int row_base = int(threadgroup_position_in_grid.y) * BM_V;
-    \\if (n >= N) return;
-    \\const device uint* w_row = (const device uint*)(w + int64_t(n) * K_words);
+    \\const bool n_ok = n < N;
+    \\const int safe_n = n_ok ? n : 0;
+    \\const device uint* w_row = (const device uint*)(w + int64_t(safe_n) * K_words);
     \\const device ushort* meta_ptr = (const device ushort*)(w_row + int64_t(G) * 24);
     \\const int stride = n + 1 < N ? K_words : 0;
     \\float acc[NR][BM_V] = {};
     \\int g = int(lane >> 3u);
-    \\if (g < G) {
+    \\if (n_ok && g < G) {
     \\  Fast6G1Block16 next[NR];
     \\  #pragma clang loop unroll(full)
     \\  for (short i = 0; i < NR; i++) {
@@ -1110,8 +1111,10 @@ pub const greedy_source =
     \\using T = bfloat;
     \\constexpr int BM_V = 1;
 ++ "\n" ++ g1_dot ++ "\n" ++
-    \\const float2 scores = float2(simd_sum(acc[0][0]) * sc[n], simd_sum(acc[1][0]) * sc[n + 1]);
-    \\const uint first = n;
+    \\const float2 scores = float2(
+    \\    n < N ? simd_sum(acc[0][0]) * sc[n] : -INFINITY,
+    \\    n + 1 < N ? simd_sum(acc[1][0]) * sc[n + 1] : -INFINITY);
+    \\const uint first = uint(n);
 ++ "\n" ++ fast8_dense.greedy_tile;
 
 // Single-weight-pass multi-row greedy argmax for BM_V in 2..8.
@@ -1131,13 +1134,15 @@ pub const greedy_multi_source =
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\constexpr int NR = 2;
     \\const int n = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
-    \\const device uint* w_row = (const device uint*)(w + int64_t(n) * K_words);
+    \\const bool n_ok = n < N;
+    \\const int safe_n = n_ok ? n : 0;
+    \\const device uint* w_row = (const device uint*)(w + int64_t(safe_n) * K_words);
     \\const device ushort* meta_ptr = (const device ushort*)(w_row + int64_t(G) * 24);
     \\const int64_t stride = n + 1 < N ? int64_t(K_words) : 0;
     \\float acc0[BM_V] = {};
     \\float acc1[BM_V] = {};
     \\int g = int(lane >> 3u);
-    \\if (g < G) {
+    \\if (n_ok && g < G) {
     \\  #pragma clang loop unroll(disable)
     \\  for (; g < G; g += 4) {
     \\    const int k_off = g * 128 + int(lk) * 16;
@@ -1173,15 +1178,18 @@ pub const greedy_multi_source =
     \\    }
     \\  }
     \\}
-    \\const float ws0 = sc[n];
-    \\const float ws1 = sc[n + 1];
+    \\const float ws0 = n < N ? sc[n] : 0.0f;
+    \\const float ws1 = n + 1 < N ? sc[n + 1] : 0.0f;
     \\threadgroup uint2 local[4][BM_V];
     \\#pragma clang loop unroll(full)
     \\for (short r = 0; r < BM_V; r++) {
-    \\  const float2 scores = float2(simd_sum(acc0[r]) * ws0, simd_sum(acc1[r]) * ws1);
+    \\  const float2 scores = float2(
+    \\      n < N ? simd_sum(acc0[r]) * ws0 : -INFINITY,
+    \\      n + 1 < N ? simd_sum(acc1[r]) * ws1 : -INFINITY);
     \\  if (lane == 0u) {
     \\    uint2 best = uint2(0u, UINT_MAX);
     \\    for (uint i = 0u; i < 2u; ++i) {
+    \\      if (uint(n) + i >= uint(N)) break;
     \\      uint b = as_type<uint>(scores[i]);
     \\      uint mag = b & 0x7fffffffu;
     \\      if (mag > 0x7f800000u || (suppress_shape[0] > 1 && suppress[uint(n) + i])) b = 0xff800000u;
@@ -1197,7 +1205,7 @@ pub const greedy_multi_source =
     \\  uint2 winner = local[0][lane];
     \\  for (uint i = 1u; i < 4u; ++i)
     \\    if (local[i][lane].x > winner.x) winner = local[i][lane];
-    \\  ((device uint2*)pairs)[lane * uint(N / 8) + threadgroup_position_in_grid.x] = winner;
+    \\  ((device uint2*)pairs)[lane * threadgroups_per_grid.x + threadgroup_position_in_grid.x] = winner;
     \\}
 ;
 
