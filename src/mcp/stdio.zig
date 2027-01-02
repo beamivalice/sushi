@@ -132,6 +132,21 @@ const ActiveCall = struct {
     slot: *mcp_http.CancelSlot,
 };
 
+pub const ExtBoardDeliverHook = struct {
+    ctx: *anyopaque,
+    deliverFn: *const fn (
+        ctx: *anyopaque,
+        sender: []const u8,
+        seq: u64,
+        text: []const u8,
+        targets: []const []const u8,
+        mention_all: bool,
+        mention_only_actives: bool,
+        mention_only_idlers: bool,
+        mode: worker_pool.DeliveryMode,
+    ) worker_pool.DeliverySummary,
+};
+
 pub const ServerCtx = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -145,6 +160,8 @@ pub const ServerCtx = struct {
     allow_files: bool = true,
     board: mcp_board.Board,
     pool: worker_pool.WorkerPool,
+    /// Optional external-worker mention/broadcast delivery hook (set by `HttpMcpServer.start`).
+    ext_deliver_hook: ?ExtBoardDeliverHook = null,
 
     stdout_mu: std.Io.Mutex = .init,
     calls_mu: std.Io.Mutex = .init,
@@ -299,6 +316,11 @@ pub const ServerCtx = struct {
         });
     }
 
+    /// Attaches (or clears) the external-worker board delivery hook (called from `HttpMcpServer.start`).
+    pub fn setExtBoardDeliverHook(self: *ServerCtx, hook: ?ExtBoardDeliverHook) void {
+        self.ext_deliver_hook = hook;
+    }
+
     fn serverCtxBoardPostHook(
         raw_ctx: *anyopaque,
         allocator: std.mem.Allocator,
@@ -344,7 +366,14 @@ pub const ServerCtx = struct {
     ) ![]u8 {
         var res = try self.board.post(agent, text);
         defer res.deinit(self.allocator);
-        const delivery = self.pool.deliverBoardNotificationWithMode(agent, res.seq, res.clear_gen, text, res.targets, res.mention_all, res.mention_only_actives, res.mention_only_idlers, mode);
+        var delivery = self.pool.deliverBoardNotificationWithMode(agent, res.seq, res.clear_gen, text, res.targets, res.mention_all, res.mention_only_actives, res.mention_only_idlers, mode);
+        if (self.ext_deliver_hook) |hook| {
+            const ext_d = hook.deliverFn(hook.ctx, agent, res.seq, text, res.targets, res.mention_all, res.mention_only_actives, res.mention_only_idlers, mode);
+            delivery.steered += ext_d.steered;
+            delivery.woken += ext_d.woken;
+            delivery.queued += ext_d.queued;
+            delivery.failed += ext_d.failed;
+        }
         return std.fmt.allocPrint(
             allocator,
             "{{\"seq\":{d},\"head\":{d},\"ts_ms\":{d},\"steered\":{d},\"woken\":{d},\"queued\":{d},\"failed\":{d}}}",
@@ -546,7 +575,7 @@ pub const builtin_tools = [_]ToolDef{
     .{
         .name = "agent_spawn",
         .description = "Spawn a built-in Sushi 6-tool native coding worker (read_file, edit_file, bash, grep, board_post, board_read in-process) pointed at the connected Sushi server.",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all', 'only-actives', or 'only-idlers') used for @mentions and SUSHI_AGENT_NAME.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist (e.g. 'read_file,edit_file,bash,grep,board_post,board_read'; 'grep' may also be named 'search').\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking/reasoning effort level.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt.\"},\"temperature\":{\"type\":\"number\",\"minimum\":0,\"maximum\":2,\"description\":\"Optional sampling temperature (0.0..2.0). Omitted = model default.\"},\"top_p\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":1,\"description\":\"Optional nucleus sampling probability (0.0 < top_p <= 1.0). Omitted = model default.\"},\"top_k\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"Optional top-k sampling cutoff (0..10000). Omitted = model default.\"},\"min_p\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"Optional min-p sampling floor (0.0..1.0). Omitted = model default.\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000,\"description\":\"Optional per-turn generation cap (1..1000000). Omitted = model default.\"},\"max_turns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"default\":96,\"description\":\"Optional per-burst turn budget (1..256, default 96). A soft wrap-up nudge fires at ~80% of the budget.\"}}}",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all', 'only-actives', or 'only-idlers') used for @mentions and SUSHI_AGENT_NAME.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist (e.g. 'read_file,edit_file,bash,grep,board_post,board_read'; 'grep' may also be named 'search').\"},\"access\":{\"type\":\"string\",\"enum\":[\"read_only\",\"full_access\"],\"default\":\"read_only\",\"description\":\"Server-enforced access tier (defaults to read_only; read_only blocks edit_file/bash).\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking/reasoning effort level.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt.\"},\"temperature\":{\"type\":\"number\",\"minimum\":0,\"maximum\":2,\"description\":\"Optional sampling temperature (0.0..2.0). Omitted = model default.\"},\"top_p\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":1,\"description\":\"Optional nucleus sampling probability (0.0 < top_p <= 1.0). Omitted = model default.\"},\"top_k\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"Optional top-k sampling cutoff (0..10000). Omitted = model default.\"},\"min_p\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"Optional min-p sampling floor (0.0..1.0). Omitted = model default.\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000,\"description\":\"Optional per-turn generation cap (1..1000000). Omitted = model default.\"},\"max_turns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"default\":96,\"description\":\"Optional per-burst turn budget (1..256, default 96). A soft wrap-up nudge fires at ~80% of the budget.\"}}}",
         .handler = handleAgentSpawn,
     },
     .{
@@ -1660,7 +1689,7 @@ fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
         resp_out.sendToolText("Missing arguments object ('prompt' is required)", true);
         return;
     };
-    spawnWorkerFromArgs(ctx, resp_out, args, cancel_slot, .full_access, false, "agent_spawn");
+    spawnWorkerFromArgs(ctx, resp_out, args, cancel_slot, .read_only, false, "agent_spawn");
 }
 
 fn handleAgentSteer(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {

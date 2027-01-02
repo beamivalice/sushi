@@ -1186,7 +1186,7 @@ test "mcp_stdio: agent_log inspects worker logs by id/name, filters categories, 
 
     const sp = (try dispatchJsonRpcLineSync(
         &ctx,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"rev\",\"prompt\":\"review pr\",\"model\":\"mock\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"rev\",\"prompt\":\"review pr\",\"model\":\"mock\",\"access\":\"full_access\"}}}",
         &cs,
     )).?;
     defer a.free(sp);

@@ -82,7 +82,7 @@ pub const SpawnRequest = struct {
     model: ?[]const u8 = null,
     tools: ?[]const u8 = null,
     /// Server-enforced privilege tier (`read_only` strictly blocks `edit_file` & `bash`).
-    /// When `null`, defaults to `preset.defaultAccessMode()` if `preset` is set, else `.full_access`.
+    /// When `null`, defaults to `preset.defaultAccessMode()` if `preset` is set, else `.read_only`.
     access_mode: ?AccessMode = null,
     /// Optional project-agnostic role preset (`coder`, `reviewer`, `researcher`).
     preset: ?RolePreset = null,
@@ -111,11 +111,11 @@ pub const SpawnRequest = struct {
     brief_sender: []const u8 = "user",
 };
 
-pub const DeliverySummary = struct {
-    steered: usize = 0,
-    woken: usize = 0,
-    queued: usize = 0,
-    failed: usize = 0,
+pub const DeliverySummary = worker_types.DeliverySummary;
+
+pub const ExternalNameCheck = struct {
+    ctx: *anyopaque,
+    isTakenFn: *const fn (ctx: *anyopaque, name: []const u8) bool,
 };
 
 const Worker = struct {
@@ -125,7 +125,7 @@ const Worker = struct {
     name: []u8,
     cwd: []u8,
     model: []u8,
-    access_mode: AccessMode = .full_access,
+    access_mode: AccessMode = .read_only,
     worktree_path: ?[]u8 = null,
     worktree_rel: ?[]u8 = null,
     /// Intrusive refcount (`1` held by `WorkerPool.workers`, incremented under `WorkerPool.mu`
@@ -184,6 +184,8 @@ pub const WorkerPool = struct {
     board_hooks: ?BoardHooks = null,
     /// Optional fast-model resolver attached to spawned native workers for compaction (guarded by `mu`).
     fast_model_resolver: ?FastModelResolver = null,
+    /// Optional external-worker name/id collision check (leaf lock; guarded by `mu`).
+    external_name_check: ?ExternalNameCheck = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -214,6 +216,9 @@ pub const WorkerPool = struct {
         for (self.workers.items) |w| {
             if (std.mem.eql(u8, w.id, cand) or std.mem.eql(u8, w.name, cand)) return true;
         }
+        if (self.external_name_check) |chk| {
+            if (chk.isTakenFn(chk.ctx, cand)) return true;
+        }
         return false;
     }
 
@@ -233,6 +238,26 @@ pub const WorkerPool = struct {
         self.mu.lockUncancelable(self.io);
         self.fast_model_resolver = resolver;
         self.mu.unlock(self.io);
+    }
+
+    /// Attaches (or clears) the cross-namespace external name/id collision check.
+    pub fn setExternalNameCheck(self: *WorkerPool, check: ?ExternalNameCheck) void {
+        self.mu.lockUncancelable(self.io);
+        self.external_name_check = check;
+        self.mu.unlock(self.io);
+    }
+
+    /// Caller holds `self.mu`. True if `cand` collides with any native worker's id (even exited)
+    /// or any live native worker's name.
+    pub fn hasLiveNameOrIdLocked(self: *const WorkerPool, cand: []const u8) bool {
+        for (self.workers.items) |w| {
+            if (std.mem.eql(u8, w.id, cand)) return true;
+            w.tel.mu.lockUncancelable(self.io);
+            const live = w.tel.state != .exited;
+            w.tel.mu.unlock(self.io);
+            if (live and std.mem.eql(u8, w.name, cand)) return true;
+        }
+        return false;
     }
 
     /// Wakes all `status(wait_ms)` waiters and terminates/joins every worker in the pool.
@@ -358,7 +383,7 @@ pub const WorkerPool = struct {
         if (!worker_types.isValidCompactThresholdPct(req.compact_threshold_pct)) return error.InvalidCompactThreshold;
 
         const effective_access: AccessMode = req.access_mode orelse
-            if (req.preset) |p| p.defaultAccessMode() else .full_access;
+            if (req.preset) |p| p.defaultAccessMode() else .read_only;
         if (req.worktree and !effective_access.allowsWriteTools()) return error.WorktreeRequiresFullAccess;
 
         const req_name: ?[]const u8 = if (req.name) |n| (if (n.len > 0) n else null) else null;
@@ -375,12 +400,9 @@ pub const WorkerPool = struct {
 
             if (self.shutting_down.load(.acquire)) return error.ShuttingDown;
             if (req_name) |n| {
-                for (self.workers.items) |w| {
-                    if (std.mem.eql(u8, w.id, n)) return error.DuplicateWorkerName;
-                    w.tel.mu.lockUncancelable(self.io);
-                    const live = w.tel.state != .exited;
-                    w.tel.mu.unlock(self.io);
-                    if (live and std.mem.eql(u8, w.name, n)) return error.DuplicateWorkerName;
+                if (self.hasLiveNameOrIdLocked(n)) return error.DuplicateWorkerName;
+                if (self.external_name_check) |chk| {
+                    if (chk.isTakenFn(chk.ctx, n)) return error.DuplicateWorkerName;
                 }
             }
             if (self.workers.items.len >= self.max_workers and !self.hasExitedWorkerLocked()) {
@@ -565,6 +587,11 @@ pub const WorkerPool = struct {
             if (self.shutting_down.load(.acquire)) return error.ShuttingDown;
             if (self.hasIdentityCollisionLocked(worker.id, worker.name)) {
                 return error.DuplicateWorkerName;
+            }
+            if (self.external_name_check) |chk| {
+                if (chk.isTakenFn(chk.ctx, worker.name) or chk.isTakenFn(chk.ctx, worker.id)) {
+                    return error.DuplicateWorkerName;
+                }
             }
             if (self.workers.items.len >= self.max_workers) {
                 if (!self.hasExitedWorkerLocked()) return error.TooManyWorkers;

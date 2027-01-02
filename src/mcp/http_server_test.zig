@@ -3,6 +3,7 @@ const std = @import("std");
 const fast_model = @import("../fast_model.zig");
 const http_head = @import("../http_head.zig");
 const worker_log = @import("worker_log.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const posix = std.posix;
 const sut = @import("http_server.zig");
 const HttpMcpServer = sut.HttpMcpServer;
@@ -2320,8 +2321,8 @@ test "mcp/http_server: isExternalTarget routing precedence across native and ext
     });
     defer srv.stopAndDeinit();
 
-    // 1. Live native worker "ext-shared" wins over live external worker "ext-shared" by name,
-    //    while exact external id "ext-1" always routes externally.
+    // 1. Live native worker "ext-shared" blocks registering a colliding live external worker (409),
+    //    and exact native id "w1" still resolves natively.
     const nat_j = try srv.ctx.pool.spawn(.{
         .prompt = "quick check",
         .name = "ext-shared",
@@ -2330,26 +2331,37 @@ test "mcp/http_server: isExternalTarget routing precedence across native and ext
     defer a.free(nat_j);
     try std.testing.expect(std.mem.indexOf(u8, nat_j, "\"worker_id\":\"w1\"") != null);
 
-    const ext_r1 = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"ext-shared\",\"model\":\"m/ext\",\"max_turns\":30}");
-    defer ext_r1.deinit(a);
-    try std.testing.expectEqual(@as(u16, 200), ext_r1.status_code);
-    try std.testing.expect(std.mem.indexOf(u8, ext_r1.body, "\"worker_id\":\"ext-1\"") != null);
+    const ext_dup = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"ext-shared\",\"model\":\"m/ext\",\"max_turns\":30}");
+    defer ext_dup.deinit(a);
+    try std.testing.expectEqual(@as(u16, 409), ext_dup.status_code);
 
     const log_live_name = srv.handleBoardWorkerLog(a, "ext-shared", "since=0&limit=10");
     defer log_live_name.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), log_live_name.status_code);
     try std.testing.expect(std.mem.indexOf(u8, log_live_name.body, "\"worker_id\":\"w1\"") != null);
 
+    // 2. Once native "ext-shared" (w1) exits, registering external "ext-shared" (ext-1) succeeds,
+    //    and live external "ext-shared" (ext-1) wins by name across all 6 handlers instead of the
+    //    ended native row. Spawning a colliding live native "ext-shared" is rejected.
+    const term_nat = srv.handleBoardWorkerAbort(a, "{\"worker_id\":\"w1\",\"terminate\":true}");
+    defer term_nat.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), term_nat.status_code);
+
+    const ext_r1 = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"ext-shared\",\"model\":\"m/ext\",\"max_turns\":30}");
+    defer ext_r1.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), ext_r1.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, ext_r1.body, "\"worker_id\":\"ext-1\"") != null);
+
+    try expectError(error.DuplicateWorkerName, srv.ctx.pool.spawn(.{
+        .prompt = "collide",
+        .name = "ext-shared",
+        .model = "mock-model",
+    }, null));
+
     const log_ext_id = srv.handleBoardWorkerLog(a, "ext-1", "since=0&limit=10");
     defer log_ext_id.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), log_ext_id.status_code);
     try std.testing.expect(std.mem.indexOf(u8, log_ext_id.body, "\"worker_id\":\"ext-1\"") != null);
-
-    // 2. Once native "ext-shared" (w1) exits, live external "ext-shared" (ext-1) wins by name
-    //    across all 6 handlers instead of hitting the ended native row.
-    const term_nat = srv.handleBoardWorkerAbort(a, "{\"worker_id\":\"w1\",\"terminate\":true}");
-    defer term_nat.deinit(a);
-    try std.testing.expectEqual(@as(u16, 200), term_nat.status_code);
 
     const log_after = srv.handleBoardWorkerLog(a, "ext-shared", "since=0&limit=10");
     defer log_after.deinit(a);
@@ -2380,11 +2392,11 @@ test "mcp/http_server: isExternalTarget routing precedence across native and ext
     try std.testing.expectEqual(@as(u16, 200), abort_ext.status_code);
     try std.testing.expect(std.mem.indexOf(u8, abort_ext.body, "\"worker_id\":\"ext-1\"") != null);
 
-    // 3. Exact native id ("w1", even exited) beats a live external worker named "w1".
+    // 3. Exact native id ("w1", even exited) rejects registering external worker named "w1" (409)
+    //    and continues routing natively.
     const ext_w1 = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"w1\",\"model\":\"m/w1\"}");
     defer ext_w1.deinit(a);
-    try std.testing.expectEqual(@as(u16, 200), ext_w1.status_code);
-    try std.testing.expect(std.mem.indexOf(u8, ext_w1.body, "\"worker_id\":\"ext-2\"") != null);
+    try std.testing.expectEqual(@as(u16, 409), ext_w1.status_code);
 
     const log_w1 = srv.handleBoardWorkerLog(a, "w1", "since=0&limit=10");
     defer log_w1.deinit(a);
@@ -2392,18 +2404,18 @@ test "mcp/http_server: isExternalTarget routing precedence across native and ext
     try std.testing.expect(std.mem.indexOf(u8, log_w1.body, "\"worker_id\":\"w1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, log_w1.body, "\"flavor\":\"external\"") == null);
 
-    // 4. Exact external id ("ext-2") beats a live native worker named "ext-2".
-    const nat_ext2 = try srv.ctx.pool.spawn(.{
+    // 4. Exact external id ("ext-1", even exited) rejects spawning native worker named "ext-1"
+    //    and continues routing externally.
+    try expectError(error.DuplicateWorkerName, srv.ctx.pool.spawn(.{
         .prompt = "quick check",
-        .name = "ext-2",
+        .name = "ext-1",
         .model = "mock-model",
-    }, null);
-    defer a.free(nat_ext2);
+    }, null));
 
-    const log_ext2 = srv.handleBoardWorkerLog(a, "ext-2", "since=0&limit=10");
-    defer log_ext2.deinit(a);
-    try std.testing.expectEqual(@as(u16, 200), log_ext2.status_code);
-    try std.testing.expect(std.mem.indexOf(u8, log_ext2.body, "\"flavor\":\"external\"") != null);
+    const log_ext1 = srv.handleBoardWorkerLog(a, "ext-1", "since=0&limit=10");
+    defer log_ext1.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), log_ext1.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, log_ext1.body, "\"flavor\":\"external\"") != null);
 
     // 5. Once external "ext-shared" is also exited (including lazily via TTL), ended native "ext-shared" (w1) wins ties.
     const log_both_exited = srv.handleBoardWorkerLog(a, "ext-shared", "since=0&limit=10");
@@ -2414,6 +2426,7 @@ test "mcp/http_server: isExternalTarget routing precedence across native and ext
     const ext_stale = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"ext-shared\",\"ttl_ms\":1000}");
     defer ext_stale.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), ext_stale.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, ext_stale.body, "\"worker_id\":\"ext-2\"") != null);
     {
         const reg = srv.extRegistry();
         reg.mu.lockUncancelable(io);
@@ -2432,7 +2445,7 @@ test "mcp/http_server: isExternalTarget routing precedence across native and ext
 
     const hb_tb = srv.handleBoardWorkerExternalHeartbeat(
         a,
-        "ext-4",
+        "ext-3",
         "{\"state\":\"error\",\"last_error\":\"boom\",\"turn_budget\":20,\"max_turns\":96}",
     );
     defer hb_tb.deinit(a);
@@ -2446,4 +2459,58 @@ test "mcp/http_server: isExternalTarget routing precedence across native and ext
     try std.testing.expect(std.mem.indexOf(u8, board_ws.body, "\"last_error\":\"boom\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, board_ws.body, "\"turn_budget\":20") != null);
     try std.testing.expect(std.mem.indexOf(u8, board_ws.body, "\"max_turns\":96") != null);
+}
+
+test "http_server: external mention delivery, read_only default, compact_threshold_pct and max_turns validation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_real = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const srv = try sut.HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:9",
+        .mcp_root = root_real,
+        .auth_key = "test-secret",
+    });
+    defer srv.stopAndDeinit();
+
+    // Omitted access_mode defaults to read_only.
+    const r_ro = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"ext-ping\"}");
+    defer r_ro.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), r_ro.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, r_ro.body, "\"access_mode\":\"read_only\"") != null);
+
+    // Invalid compact_threshold_pct and max_turns > 256 are rejected with 400.
+    const r_bad_pct = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"ext-pct\",\"compact_threshold_pct\":200}");
+    defer r_bad_pct.deinit(a);
+    try std.testing.expectEqual(@as(u16, 400), r_bad_pct.status_code);
+
+    const hb_bad_pct = srv.handleBoardWorkerExternalHeartbeat(a, "ext-ping", "{\"compact_threshold_pct\":49}");
+    defer hb_bad_pct.deinit(a);
+    try std.testing.expectEqual(@as(u16, 400), hb_bad_pct.status_code);
+
+    const r_bad_mt = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"ext-mt\",\"max_turns\":257}");
+    defer r_bad_mt.deinit(a);
+    try std.testing.expectEqual(@as(u16, 400), r_bad_mt.status_code);
+
+    // Both handleBoardPost and board_hooks.postFn deliver @mentions to registered external workers.
+    const p1 = srv.handleBoardPost(a, "{\"agent\":\"coordinator\",\"text\":\"@ext-ping from-http\"}");
+    defer p1.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), p1.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, p1.body, "\"steered\":1") != null);
+
+    const hooks = srv.ctx.pool.board_hooks.?;
+    const p2 = try hooks.postFn(hooks.ctx, a, "alice", "@ext-ping from-hook", .auto);
+    defer a.free(p2);
+    try std.testing.expect(std.mem.indexOf(u8, p2, "\"steered\":1") != null);
+
+    const hb = srv.handleBoardWorkerExternalHeartbeat(a, "ext-ping", "{}");
+    defer hb.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), hb.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, hb.body, "from-http") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hb.body, "from-hook") != null);
 }

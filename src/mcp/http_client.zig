@@ -264,20 +264,42 @@ fn parseContentLength(head: []const u8) !?usize {
     return found;
 }
 
-/// Line-by-line `Transfer-Encoding` header inspection (handles arbitrary whitespace and comma-separated codings).
-fn hasChunkedTransferEncoding(head: []const u8) bool {
+/// Strict RFC 9112 §6.1 `Transfer-Encoding` check: accepts only a single `chunked` coding.
+fn hasChunkedTransferEncoding(head: []const u8) !bool {
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     _ = lines.next(); // status line
+    var seen_any = false;
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t");
         if (!std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
         var tokens = std.mem.splitScalar(u8, line[colon + 1 ..], ',');
-        while (tokens.next()) |tok| {
-            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, tok, " \t"), "chunked")) return true;
+        while (tokens.next()) |raw_tok| {
+            const tok = std.mem.trim(u8, raw_tok, " \t");
+            if (tok.len == 0 or seen_any) return error.BadHttpResponse;
+            if (!std.ascii.eqlIgnoreCase(tok, "chunked")) return error.BadHttpResponse;
+            seen_any = true;
         }
     }
-    return false;
+    return seen_any;
+}
+
+/// Rejects any non-`identity` `Content-Encoding` since this client does not negotiate compression.
+fn validateContentEncoding(head: []const u8) !void {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next(); // status line
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "content-encoding")) continue;
+        var tokens = std.mem.splitScalar(u8, line[colon + 1 ..], ',');
+        while (tokens.next()) |raw_tok| {
+            const tok = std.mem.trim(u8, raw_tok, " \t");
+            if (tok.len > 0 and !std.ascii.eqlIgnoreCase(tok, "identity")) {
+                return error.UnsupportedContentEncoding;
+            }
+        }
+    }
 }
 
 fn parseHttpStatus(head: []const u8) !u16 {
@@ -387,6 +409,51 @@ const ErrBodySink = struct {
         return self.buf.items.len < self.cap;
     }
 };
+
+const BoundedBodySink = struct {
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    cap: usize,
+
+    fn write(self: *BoundedBodySink, chunk: []const u8) !bool {
+        if (chunk.len > self.cap -| self.buf.items.len) return error.ResponseTooLarge;
+        try self.buf.appendSlice(self.allocator, chunk);
+        return true;
+    }
+};
+
+fn readHttpHead(
+    allocator: std.mem.Allocator,
+    sock: posix.socket_t,
+    io: std.Io,
+    cancel_slot: ?*CancelSlot,
+    raw_head: *std.ArrayList(u8),
+    max_header_bytes: usize,
+) !usize {
+    var rbuf: [4096]u8 = undefined;
+    while (true) {
+        if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
+        const n = std.c.read(sock, &rbuf, rbuf.len);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
+            return error.ConnectionClosed;
+        }
+        if (n == 0) {
+            if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
+            return error.BadHttpResponse;
+        }
+        const prev_len = raw_head.items.len;
+        const nu: usize = @intCast(n);
+        try raw_head.appendSlice(allocator, rbuf[0..nu]);
+        const scan_from = prev_len -| 3;
+        if (std.mem.indexOfPos(u8, raw_head.items, scan_from, "\r\n\r\n")) |sep| {
+            if (sep > max_header_bytes) return error.ResponseTooLarge;
+            return sep;
+        }
+        if (raw_head.items.len > max_header_bytes) return error.ResponseTooLarge;
+    }
+}
 
 const SseLineSink = struct {
     allocator: std.mem.Allocator,
@@ -573,39 +640,16 @@ pub fn postSseStream(
     // Incrementally read response headers only until `\r\n\r\n` arrives.
     var raw_head: std.ArrayList(u8) = .empty;
     defer raw_head.deinit(allocator);
-    var rbuf: [4096]u8 = undefined;
-    var sep_opt: ?usize = null;
-    while (sep_opt == null) {
-        if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
-        const n = std.c.read(sock, &rbuf, rbuf.len);
-        if (n < 0) {
-            if (posix.errno(n) == .INTR) continue;
-            if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
-            return error.ConnectionClosed;
-        }
-        if (n == 0) {
-            if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
-            return error.BadHttpResponse;
-        }
-        const prev_len = raw_head.items.len;
-        const nu: usize = @intCast(n);
-        try raw_head.appendSlice(allocator, rbuf[0..nu]);
-        const scan_from = prev_len -| 3;
-        if (std.mem.indexOfPos(u8, raw_head.items, scan_from, "\r\n\r\n")) |sep| {
-            if (sep > opts.max_header_bytes) return error.ResponseTooLarge;
-            sep_opt = sep;
-            break;
-        }
-        if (raw_head.items.len > opts.max_header_bytes) return error.ResponseTooLarge;
-    }
-
-    const sep = sep_opt.?;
+    const sep = try readHttpHead(allocator, sock, io, cancel_slot, &raw_head, opts.max_header_bytes);
     const head = raw_head.items[0..sep];
     const leftover = raw_head.items[sep + 4 ..];
 
     const status = try parseHttpStatus(head);
-    const is_chunked = hasChunkedTransferEncoding(head);
-    const content_length = if (!is_chunked) try parseContentLength(head) else null;
+    try validateContentEncoding(head);
+    const is_chunked = try hasChunkedTransferEncoding(head);
+    const parsed_cl = try parseContentLength(head);
+    if (is_chunked and parsed_cl != null) return error.BadHttpResponse;
+    const content_length = if (!is_chunked) parsed_cl else null;
 
     if (status < 200 or status >= 300) {
         var err_buf: std.ArrayList(u8) = .empty;
@@ -752,41 +796,30 @@ pub fn requestWithOptions(
         };
     }
 
-    var raw: std.ArrayList(u8) = .empty;
-    defer raw.deinit(allocator);
-    var buf: [16384]u8 = undefined;
-    while (true) {
-        const n = std.c.read(sock, &buf, buf.len);
-        if (n < 0) {
-            if (posix.errno(n) == .INTR) continue;
-            if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
-            return error.ConnectionClosed;
-        }
-        if (n == 0) break;
-        const nu: usize = @intCast(n);
-        if (nu > opts.max_response_bytes - raw.items.len) return error.ResponseTooLarge;
-        try raw.appendSlice(allocator, buf[0..nu]);
-    }
-    if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
+    var raw_head: std.ArrayList(u8) = .empty;
+    defer raw_head.deinit(allocator);
+    const sep = try readHttpHead(allocator, sock, io, cancel_slot, &raw_head, opts.max_response_bytes);
+    const head = raw_head.items[0..sep];
+    const leftover = raw_head.items[sep + 4 ..];
 
-    const sep = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return error.BadHttpResponse;
-    const head = raw.items[0..sep];
-    const resp_body_raw = raw.items[sep + 4 ..];
-
-    // Parse status code from `HTTP/1.1 200 OK`
     const status = try parseHttpStatus(head);
+    try validateContentEncoding(head);
+    const is_chunked = try hasChunkedTransferEncoding(head);
+    const parsed_cl = try parseContentLength(head);
+    if (is_chunked and parsed_cl != null) return error.BadHttpResponse;
+    const content_length = if (!is_chunked) parsed_cl else null;
 
-    if (hasChunkedTransferEncoding(head)) {
-        const body_out = try decodeChunked(allocator, resp_body_raw);
-        return .{ .status = status, .body = body_out };
-    }
-    if (try parseContentLength(head)) |cl| {
-        if (resp_body_raw.len < cl) return error.TruncatedResponse;
-        const body_out = try allocator.dupe(u8, resp_body_raw[0..cl]);
-        return .{ .status = status, .body = body_out };
-    }
-    const body_out = try allocator.dupe(u8, resp_body_raw);
-    return .{ .status = status, .body = body_out };
+    var body_buf: std.ArrayList(u8) = .empty;
+    errdefer body_buf.deinit(allocator);
+    var body_sink: BoundedBodySink = .{
+        .allocator = allocator,
+        .buf = &body_buf,
+        .cap = opts.max_response_bytes -| (sep + 4),
+    };
+    const finished = try pumpStreamBody(sock, io, cancel_slot, is_chunked, content_length, leftover, &body_sink);
+    if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
+    if (content_length != null and !finished) return error.TruncatedResponse;
+    return .{ .status = status, .body = try body_buf.toOwnedSlice(allocator) };
 }
 
 fn ensureParentDirsAbsolute(io: std.Io, abs_dir: []const u8) void {
@@ -851,8 +884,28 @@ test "mcp_http: parseHttpUrl, percent-encode, chunked header parsing, and header
     try expectError(error.UnsupportedUrlScheme, parseHttpUrl("https://127.0.0.1:8080"));
     try expectError(error.InvalidUrl, parseHttpUrl("http://:8080"));
 
-    try std.testing.expect(hasChunkedTransferEncoding("HTTP/1.1 200 OK\r\nTransfer-Encoding:  gzip, CHUNKED\r\nContent-Type: text/plain"));
-    try std.testing.expect(!hasChunkedTransferEncoding("HTTP/1.1 200 OK\r\nX-Note: transfer-encoding: chunked"));
+    try std.testing.expect(try hasChunkedTransferEncoding("HTTP/1.1 200 OK\r\nTransfer-Encoding:  CHUNKED \r\nContent-Type: text/plain"));
+    try std.testing.expect(!try hasChunkedTransferEncoding("HTTP/1.1 200 OK\r\nX-Note: transfer-encoding: chunked"));
+    for ([_][]const u8{
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: ",
+    }) |bad_te| {
+        try expectError(error.BadHttpResponse, hasChunkedTransferEncoding(bad_te));
+    }
+    try validateContentEncoding("HTTP/1.1 200 OK");
+    try validateContentEncoding("HTTP/1.1 200 OK\r\nContent-Encoding: identity");
+    try validateContentEncoding("HTTP/1.1 200 OK\r\nContent-Encoding: identity, IDENTITY");
+    for ([_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip",
+        "HTTP/1.1 200 OK\r\nContent-Encoding: br",
+        "HTTP/1.1 200 OK\r\nContent-Encoding: identity, gzip",
+    }) |bad_ce| {
+        try expectError(error.UnsupportedContentEncoding, validateContentEncoding(bad_ce));
+    }
 
     var enc: std.ArrayList(u8) = .empty;
     defer enc.deinit(a);
@@ -1293,4 +1346,74 @@ test "http_client: chunked decoders reject + and _ in hex chunk sizes" {
         var dec: ChunkStreamDecoder = .{};
         try expectError(error.BadHttpResponse, dec.feed(bad, &sink));
     }
+}
+
+test "http_client: requestWithOptions stops at Content-Length without EOF and rejects gzip Content-Encoding" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Server = struct {
+        listen_fd: posix.socket_t,
+        io: std.Io,
+
+        fn run(self: *@This()) void {
+            for (0..3) |i| {
+                const cfd_raw = std.c.accept(self.listen_fd, null, null);
+                if (cfd_raw < 0) return;
+                const cfd: posix.socket_t = @intCast(cfd_raw);
+                defer _ = std.c.close(cfd);
+                var req_buf: [2048]u8 = undefined;
+                _ = std.c.read(cfd, &req_buf, req_buf.len);
+                if (i == 0) {
+                    const resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                    writeAllFd(cfd, resp) catch {};
+                    std.Io.sleep(self.io, .fromMilliseconds(2000), .awake) catch {};
+                } else {
+                    const resp = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n\x1f\x8b";
+                    writeAllFd(cfd, resp) catch {};
+                }
+            }
+        }
+    };
+
+    const lfd_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(lfd_raw >= 0);
+    const lfd: posix.socket_t = @intCast(lfd_raw);
+    defer _ = std.c.close(lfd);
+    var addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(lfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(lfd, 4));
+    var alen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(lfd, @ptrCast(&addr), &alen));
+    const port = std.mem.bigToNative(u16, addr.port);
+
+    var srv: Server = .{ .listen_fd = lfd, .io = io };
+    const th = try std.Thread.spawn(.{}, Server.run, .{&srv});
+    defer th.join();
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    // 1. Content-Length returns immediately without waiting for server EOF sleep.
+    const start_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    const r = try requestWithOptions(a, io, url, "GET", "/ok", null, "*/*", null, "", null, .{ .recv_timeout_sec = 5 });
+    defer r.deinit(a);
+    const elapsed_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - start_ms;
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqualStrings("ok", r.body);
+    try std.testing.expect(elapsed_ms < 1000);
+
+    // 2. Non-identity Content-Encoding rejected in both requestWithOptions and postSseStream.
+    try expectError(error.UnsupportedContentEncoding, requestWithOptions(a, io, url, "GET", "/gz", null, "*/*", null, "", null, .{ .recv_timeout_sec = 5 }));
+    const Sink = struct {
+        fn onLine(_: *anyopaque, _: []const u8) anyerror!bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    try expectError(error.UnsupportedContentEncoding, postSseStream(a, io, url, "/sse", null, "{}", null, &dummy, Sink.onLine, .{ .recv_timeout_sec = 5 }));
 }
