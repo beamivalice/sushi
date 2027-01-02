@@ -177,6 +177,49 @@ pub fn loadExperts(w: *model_weights.Weights, l: usize, s: api.Stream, gpa: std.
     return loadExpertsRange(w, l, s, gpa, null);
 }
 
+/// Validates that loaded routed expert groups provide the exact expected expert count.
+pub fn validateExpertCount(l: usize, rb_experts: u32, expected_experts: u32) !void {
+    if (rb_experts != expected_experts) {
+        std.log.err("hy_v4_flash: layer {d}'s expert groups carry {d} experts, expected {d}", .{ l, rb_experts, expected_experts });
+        return error.Hy4ExpertLayout;
+    }
+}
+
+/// Scans `g0..g{max_groups-1}` in order, skipping absent groups so sparse rate groups (e.g. `g0` + `g2`) are kept.
+pub fn collectExpertGroups(
+    w: *const model_weights.Weights,
+    l: usize,
+    banks: *[trellis.group_layout.max_groups]trellis.Bank,
+    group_ids: *[trellis.group_layout.max_groups]usize,
+) !usize {
+    var n: usize = 0;
+    for (0..trellis.group_layout.max_groups) |g| {
+        var projs: [3]trellis.Proj = undefined;
+        var found: usize = 0;
+        for ([_][]const u8{ "gate", "up", "down" }, &projs) |proj, *p| {
+            var parts: [3]Arr = undefined;
+            for ([_][]const u8{ "trellis_pm", "suh", "svh" }, &parts) |leaf, *d| {
+                var buf: [128]u8 = undefined;
+                const name = try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{ l, proj, g, leaf });
+                if (w.get(name)) |a| {
+                    d.* = a;
+                    found += 1;
+                }
+            }
+            p.* = .{ .trellis = parts[0], .suh = parts[1], .svh = parts[2] };
+        }
+        if (found == 0) continue;
+        if (found != 9) {
+            std.log.err("hy_v4_flash: layer {d}'s expert group g{d} lacks a bank or a scale", .{ l, g });
+            return error.Hy4ExpertLayout;
+        }
+        banks[n] = .{ .gate = projs[0], .up = projs[1], .down = projs[2] };
+        group_ids[n] = g;
+        n += 1;
+    }
+    return n;
+}
+
 /// `loadExperts` restricted to global expert-ID range `range` (`[lo, hi)`) for TP expert-ID sharding.
 /// When `range != null`, unsharded source group tensors are dropped from `w` as each group is copied.
 pub fn loadExpertsRange(
@@ -188,38 +231,18 @@ pub fn loadExpertsRange(
 ) !?trellis.Ragged {
     const owned_w = @import("../owned_weights.zig");
     var banks: [trellis.group_layout.max_groups]trellis.Bank = undefined;
-    var n: usize = 0;
-    while (n < banks.len) : (n += 1) {
-        var projs: [3]trellis.Proj = undefined;
-        var found: usize = 0;
-        for ([_][]const u8{ "gate", "up", "down" }, &projs) |proj, *p| {
-            var parts: [3]Arr = undefined;
-            for ([_][]const u8{ "trellis_pm", "suh", "svh" }, &parts) |leaf, *d| {
-                var buf: [128]u8 = undefined;
-                const name = try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{ l, proj, n, leaf });
-                if (w.get(name)) |a| {
-                    d.* = a;
-                    found += 1;
-                }
-            }
-            p.* = .{ .trellis = parts[0], .suh = parts[1], .svh = parts[2] };
-        }
-        if (found == 0) break;
-        if (found != 9) {
-            std.log.err("hy_v4_flash: layer {d}'s expert group g{d} lacks a bank or a scale", .{ l, n });
-            return error.Hy4ExpertLayout;
-        }
-        banks[n] = .{ .gate = projs[0], .up = projs[1], .down = projs[2] };
-    }
+    var group_ids: [trellis.group_layout.max_groups]usize = undefined;
+    const n = try collectExpertGroups(w, l, &banks, &group_ids);
     if (n == 0) return null;
     if (range) |r| {
-        const DropCtx = struct { w: *model_weights.Weights, l: usize };
-        var dctx: DropCtx = .{ .w = w, .l = l };
+        const DropCtx = struct { w: *model_weights.Weights, l: usize, group_ids: []const usize };
+        var dctx: DropCtx = .{ .w = w, .l = l, .group_ids = group_ids[0..n] };
         const release: owned_w.Release = .{
             .ctx = @ptrCast(&dctx),
             .run = struct {
-                fn run(raw: ?*anyopaque, g: usize) void {
+                fn run(raw: ?*anyopaque, idx: usize) void {
                     const c: *DropCtx = @ptrCast(@alignCast(raw.?));
+                    const g = c.group_ids[idx];
                     for ([_][]const u8{ "gate", "up", "down" }) |proj| for ([_][]const u8{ "trellis_pm", "suh", "svh" }) |leaf| {
                         var buf: [128]u8 = undefined;
                         const name = std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{ c.l, proj, g, leaf }) catch continue;
@@ -233,23 +256,26 @@ pub fn loadExpertsRange(
     var rb = try owned_w.raggedOwned(s, banks[0..n], .pair_major, null);
     errdefer rb.deinit();
     if (rb.view_count != n) return rb;
-    for (0..n) |g| for ([_][]const u8{ "gate", "up", "down" }, 0..) |proj, pi| for ([_][]const u8{ "trellis_pm", "suh", "svh" }, 0..) |leaf, li| {
-        var buf: [128]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{ l, proj, g, leaf });
-        const entry = w.map.getPtr(name) orelse continue;
-        const p = switch (pi) {
-            0 => rb.views[g].gate,
-            1 => rb.views[g].up,
-            else => rb.views[g].down,
+    for (0..n) |idx| {
+        const g = group_ids[idx];
+        for ([_][]const u8{ "gate", "up", "down" }, 0..) |proj, pi| for ([_][]const u8{ "trellis_pm", "suh", "svh" }, 0..) |leaf, li| {
+            var buf: [128]u8 = undefined;
+            const name = try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{ l, proj, g, leaf });
+            const entry = w.map.getPtr(name) orelse continue;
+            const p = switch (pi) {
+                0 => rb.views[idx].gate,
+                1 => rb.views[idx].up,
+                else => rb.views[idx].down,
+            };
+            const view = try api.retain(switch (li) {
+                0 => p.trellis,
+                1 => p.suh,
+                else => p.svh,
+            });
+            api.free(entry.*);
+            entry.* = view;
         };
-        const view = try api.retain(switch (li) {
-            0 => p.trellis,
-            1 => p.suh,
-            else => p.svh,
-        });
-        api.free(entry.*);
-        entry.* = view;
-    };
+    }
     _ = gpa;
     return rb;
 }
