@@ -1002,6 +1002,25 @@ fn verifySignature(arena: Allocator, io: std.Io, inst: Install, incoming_dir: []
         std.Io.Dir.cwd().access(io, path, .{}) catch continue;
         try verifyOneSignature(arena, io, inst, running, path, extra, false);
     }
+    const lib_dir_path = try std.fmt.allocPrint(arena, "{s}/lib", .{incoming_dir});
+    if (std.Io.Dir.cwd().openDir(io, lib_dir_path, .{ .iterate = true, .follow_symlinks = false })) |d_val| {
+        var d = d_val;
+        defer d.close(io);
+        var it = d.iterate();
+        while (try it.next(io)) |e| {
+            if (!std.mem.endsWith(u8, e.name, ".dylib")) continue;
+            const st = d.statFile(io, e.name, .{ .follow_symlinks = false }) catch |err|
+                return fail("cannot stat lib/{s}: {t}", .{ e.name, err });
+            if (st.kind == .directory) continue;
+            if (st.kind != .file) return fail("lib/{s}: not a regular file", .{e.name});
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ lib_dir_path, e.name });
+            const label = try std.fmt.allocPrint(arena, "lib/{s}", .{e.name});
+            try verifyOneSignature(arena, io, inst, running, path, label, false);
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return fail("cannot list {s}: {t}", .{ lib_dir_path, err }),
+    }
 }
 
 /// Null when `<dir>/sushi` (and `<dir>/bento` when present) report `want` from `--version`, else what went wrong.
@@ -1773,4 +1792,84 @@ test "update: due, remainingWait, looksNow, and nextCheckSleepSecs do not overfl
     try testing.expectEqual(@as(?i64, 0), nextCheckSleepSecs(true, min_i64, max_i64));
     try testing.expectEqual(@as(?i64, 0), nextCheckSleepSecs(true, max_i64, min_i64));
     try testing.expectEqual(@as(?i64, 100), nextCheckSleepSecs(true, max_i64 - 100, max_i64));
+}
+
+test "update: verifySignature verifies lib/libsushi_engine.dylib and any *.dylib under incoming/lib/" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "inst");
+    try tmp.dir.createDirPath(io, "incoming/lib");
+    try tmp.dir.createDirPath(io, "work");
+
+    const dir = try tmpPath(&tmp, "inst");
+    defer testing.allocator.free(dir);
+    const incoming = try tmpPath(&tmp, "incoming");
+    defer testing.allocator.free(incoming);
+    const work = try tmpPath(&tmp, "work");
+    defer testing.allocator.free(work);
+
+    const running_exe = try std.fmt.allocPrint(arena, "{s}/sushi", .{dir});
+    const new_sushi = try std.fmt.allocPrint(arena, "{s}/sushi", .{incoming});
+    const engine_dylib = try std.fmt.allocPrint(arena, "{s}/lib/libsushi_engine.dylib", .{incoming});
+    const extra_dylib = try std.fmt.allocPrint(arena, "{s}/lib/libextra.dylib", .{incoming});
+
+    // Stage validly ad-hoc signed Mach-O copies (no team ID, matching running_exe).
+    const src_bin = "/usr/bin/true";
+    try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/cp", src_bin, running_exe }, null));
+    try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/usr/bin/codesign", "-s", "-", "-f", running_exe }, null));
+    try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/cp", running_exe, new_sushi }, null));
+    try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/cp", running_exe, engine_dylib }, null));
+
+    const inst: Install = .{ .exe = running_exe, .dir = dir, .work = work };
+
+    // 1) All signed (sushi + lib/libsushi_engine.dylib) passes.
+    try verifySignature(arena, io, inst, incoming);
+
+    // 2) Unsigned/tampered lib/libsushi_engine.dylib must be rejected.
+    try tmp.dir.writeFile(io, .{ .sub_path = "incoming/lib/libsushi_engine.dylib", .data = "tampered-unsigned-dylib" });
+    fail_msg = "";
+    try expectError(error.UpdateFailed, verifySignature(arena, io, inst, incoming));
+    try testing.expect(std.mem.indexOf(u8, fail_msg, "lib/libsushi_engine.dylib") != null);
+
+    // 3) Valid engine dylib + unsigned/tampered extra *.dylib under incoming/lib/ must be rejected.
+    try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/cp", running_exe, engine_dylib }, null));
+    try tmp.dir.writeFile(io, .{ .sub_path = "incoming/lib/libextra.dylib", .data = "tampered-extra-dylib" });
+    fail_msg = "";
+    try expectError(error.UpdateFailed, verifySignature(arena, io, inst, incoming));
+    try testing.expect(std.mem.indexOf(u8, fail_msg, "lib/libextra.dylib") != null);
+
+    // 4) Re-signing lib/libextra.dylib passes again.
+    try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/cp", running_exe, extra_dylib }, null));
+    try verifySignature(arena, io, inst, incoming);
+
+    // 5) Directory ending in .dylib is skipped cleanly.
+    try tmp.dir.createDirPath(io, "incoming/lib/subdir.dylib");
+    try verifySignature(arena, io, inst, incoming);
+
+    // 6) Symlink ending in .dylib (even pointing to a validly signed file) is rejected.
+    const link_dylib = try std.fmt.allocPrint(arena, "{s}/lib/liblink.dylib", .{incoming});
+    try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/ln", "-s", running_exe, link_dylib }, null));
+    fail_msg = "";
+    try expectError(error.UpdateFailed, verifySignature(arena, io, inst, incoming));
+    try testing.expect(std.mem.indexOf(u8, fail_msg, "lib/liblink.dylib: not a regular file") != null);
+    try std.Io.Dir.cwd().deleteFile(io, link_dylib);
+
+    // 7) Symlinked incoming/lib directory fails closed (cannot list).
+    const lib_dir = try std.fmt.allocPrint(arena, "{s}/lib", .{incoming});
+    const real_lib = try std.fmt.allocPrint(arena, "{s}/real_lib", .{work});
+    try tmp.dir.createDirPath(io, "work/real_lib");
+    try std.Io.Dir.cwd().deleteTree(io, lib_dir);
+    try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/ln", "-s", real_lib, lib_dir }, null));
+    fail_msg = "";
+    try expectError(error.UpdateFailed, verifySignature(arena, io, inst, incoming));
+    try testing.expect(std.mem.indexOf(u8, fail_msg, "cannot list") != null);
+
+    // 8) Missing incoming/lib directory passes.
+    try std.Io.Dir.cwd().deleteFile(io, lib_dir);
+    try verifySignature(arena, io, inst, incoming);
 }
