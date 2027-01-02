@@ -2377,3 +2377,31 @@ test "streamShouldBufferForTools: bare JSON with JSON-escaped keys holds across 
     var scan: think_tags.ToolHoldScan = .{ .reading = .text };
     try testing.expectEqual(false, think_tags.streamShouldBufferForToolsScan(prose, &scan));
 }
+
+test "parseToolCalls: unquoted arguments key inside <tool_call> repairs call without breaking a following call" {
+    const a = testing.allocator;
+    const raw =
+        \\<tool_call>
+        \\{"name": "shell", arguments": {"command": "mkdir -p src/app"}}
+        \\</tool_call>
+        \\<tool_call>
+        \\{"name": "read_file", "arguments": {"path": "src/app/main.zig"}}
+        \\</tool_call>
+    ;
+    const maybe_calls = try parseToolCalls(a, raw);
+    defer if (maybe_calls) |cs| tool_syntax.freeParsedCalls(cs);
+    const calls = maybe_calls orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), calls.len);
+    try testing.expectEqualStrings("shell", calls[0].name);
+    {
+        const p0 = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer p0.deinit();
+        try testing.expectEqualStrings("mkdir -p src/app", p0.value.object.get("command").?.string);
+    }
+    try testing.expectEqualStrings("read_file", calls[1].name);
+    {
+        const p1 = try std.json.parseFromSlice(std.json.Value, a, calls[1].arguments, .{});
+        defer p1.deinit();
+        try testing.expectEqualStrings("src/app/main.zig", p1.value.object.get("path").?.string);
+    }
+}

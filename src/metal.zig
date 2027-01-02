@@ -4649,7 +4649,7 @@ pub const Committed = struct {
         var chunk_ptrs: [m4_heap_count * @bitSizeOf(u64)][*]const u64 = undefined;
         for (slot.counter_chunks.items, 0..) |chunk, ci| {
             const remaining = count - ci * m4_counter_heap_chunk;
-            const chunk_len = @min(remaining, m4_counter_heap_chunk);
+            const chunk_len: usize = @min(remaining, m4_counter_heap_chunk);
             const data = send(id, chunk.heap.raw, "resolveCounterRange:", .{Range{ .location = chunk.offset(), .length = chunk_len }}) orelse return;
             const byte_len = send(usize, data, "length", .{});
             if (byte_len < chunk_len * @sizeOf(u64)) return;
@@ -6850,6 +6850,19 @@ test "UBUG-132: recordWaitEvent deduplicates same SharedEvent keeping max value 
 
 test "UBUG-131 + ZIG-A04-S2: Queue installReplacement swaps state atomically under q.mu without stale sets_attached" {
     const t = std.testing;
+    const dev = try device();
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const real_q = send(id, dev.raw, "newCommandQueueWithMaxCommandBufferCount:", .{@as(usize, 16)}) orelse return error.MetalInitFailed;
+    defer send(void, real_q, "release", .{});
+
+    const cur_n_sets: u8 = blk: {
+        _ = std.c.pthread_mutex_lock(&sets_mu);
+        defer _ = std.c.pthread_mutex_unlock(&sets_mu);
+        break :blk n_sets;
+    };
+    const stale_sets: u8 = cur_n_sets +| 3;
+
     var m4_a: M4State = .{
         .dev_raw = null,
         .queue = null,
@@ -6869,25 +6882,23 @@ test "UBUG-131 + ZIG-A04-S2: Queue installReplacement swaps state atomically und
         .m4 = &m4_a,
         .queue = null,
         .has_unretained = false,
-        .sets_attached = .init(3),
+        .sets_attached = .init(stale_sets),
     };
 
     // Stale expected_old is rejected without disturbing current state.
     try t.expect(!q.installReplacement(&m4_b, null, null, true));
     try t.expectEqual(@as(?*M4State, &m4_a), q.m4);
     try t.expectEqual(@as(bool, false), q.has_unretained);
-    try t.expectEqual(@as(u8, 3), q.sets_attached.load(.acquire));
+    try t.expectEqual(stale_sets, q.sets_attached.load(.acquire));
 
-    // Matching expected_old swaps all fields atomically and resets sets_attached.
-    var dummy_q: u8 = 0;
-    try t.expect(q.installReplacement(&m4_a, null, @ptrCast(&dummy_q), true));
+    // Matching expected_old swaps all fields atomically, resets stale sets_attached, and re-attaches live sets.
+    try t.expect(q.installReplacement(&m4_a, null, real_q, true));
     try t.expectEqual(@as(?*M4State, null), q.m4);
-    try t.expectEqual(@as(id, @ptrCast(&dummy_q)), q.queue);
+    try t.expectEqual(real_q, q.queue);
     try t.expect(q.has_unretained);
     try t.expect(!q.metal4Active());
     try t.expect(!q.isStalled());
-    // When n_sets == 0 on CPU host tests, syncSetsWithSetsMuHeld leaves sets_attached at 0.
-    try t.expectEqual(@as(u8, 0), q.sets_attached.load(.acquire));
+    try t.expectEqual(cur_n_sets, q.sets_attached.load(.acquire));
 
     // Swap concurrently with readers calling syncSets/metal4Active/isStalled.
     const Shared = struct {
@@ -6917,7 +6928,7 @@ test "UBUG-131 + ZIG-A04-S2: Queue installReplacement swaps state atomically und
             try t.expect(q.installReplacement(cur_m4, &m4_b, null, false));
             cur_m4 = &m4_b;
         } else {
-            try t.expect(q.installReplacement(cur_m4, null, @ptrCast(&dummy_q), true));
+            try t.expect(q.installReplacement(cur_m4, null, real_q, true));
             cur_m4 = null;
         }
     }

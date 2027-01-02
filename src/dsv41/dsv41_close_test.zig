@@ -1466,6 +1466,7 @@ test "dsv41 cleanupSlot drops exclusive state with caching disabled before billi
     lm.config = &cfg;
     lm.handle = arch_handle.handleOf(&xfm);
     lm.prefix_cache = null;
+    lm.vision_encoder = null;
     lm.reserved_tokens = std.atomic.Value(u64).init(0);
 
     var sch = scheduler.submitTestScheduler(testing.allocator, 4);
@@ -1545,6 +1546,7 @@ test "dsv41 single-row active donor: cedeFromDonor never wipes live state or dou
     lm.config = &cfg;
     lm.handle = arch_handle.fixtureHandle(&xfm);
     lm.prefix_cache = null;
+    lm.vision_encoder = null;
 
     const live_bytes = thought_point.dsv41ModelStateBytes(arch_sched.loadedView(&lm));
     try testing.expect(live_bytes > 0);

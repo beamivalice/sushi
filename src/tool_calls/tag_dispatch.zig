@@ -407,6 +407,23 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                     search_pos = advance_to;
                     continue;
                 }
+            } else if (!truncated_fn_tag and attr_name == null and std.mem.startsWith(u8, truncated_json_tail, "{")) {
+                // Missing opening quote on `arguments"`/`parameters"` flips quote parity so both
+                // closer scanning and `balancedJsonObject` think `</tool_call>` sits inside an
+                // unclosed string. Inject the missing quote and snap the balanced object without
+                // loosening `JsonCloserCursor` on embedded `}}` inside real JSON strings.
+                if (json_repair.repairUnquotedArgsKey(allocator, truncated_json_tail)) |repaired| {
+                    defer allocator.free(repaired);
+                    if (balancedJsonObject(repaired)) |json_body| {
+                        if (tryParseJsonToolCall(allocator, json_body, sink)) |tc| {
+                            const tail_off = @intFromPtr(truncated_json_tail.ptr) - @intFromPtr(effective_text[content_start..].ptr);
+                            const orig_len = @min(truncated_json_tail.len, json_body.len -| 1);
+                            try appendOwnedCall(allocator, &calls, tc);
+                            search_pos = content_start + tail_off + orig_len;
+                            continue;
+                        }
+                    }
+                }
             }
             // Truncated Hermes/XML tool call: the model emitted
             // `<tool_call><function=NAME><parameter=KEY>…` (Hermes function-tag)
