@@ -588,7 +588,7 @@ const key_slots = blk: {
     break :blk slots;
 };
 
-const SHORT_KEYS: [:0]const u8 =
+pub const SHORT_KEYS: [:0]const u8 =
     \\const uint x = thread_position_in_grid.x, row0 = threadgroup_position_in_grid.y * 4u, b = thread_position_in_grid.z;
     \\const uint t = uint(meta[0]), width = uint(meta[1]), prefix = uint(meta[4 + b]);
     \\const uint offset = uint(meta[12 + b]);
@@ -612,7 +612,8 @@ const SHORT_KEYS: [:0]const u8 =
     \\  if (row < prefix) {
     \\    const uint src = offset ? picks[offset - 1 + row] : row;
     \\    const char4 q = reinterpret_cast<const device char4*>(codes)[src * 128 + x];
-    \\    v = float4(q) * float(scales[src * 32 + x / 4]);
+    \\    const float _s = float(scales[src * 32 + x / 4]);
+    \\    v = float4(q) * (metal::isfinite(_s) ? _s : 0.0f);
     \\    if (x < 16u) r4 = float4(reinterpret_cast<const device metal::vec<bfloat16_t, 4>*>(ropes)[src * 16u + x]);
     \\  } else if (row < prefix + t) {
     \\    const uint src = b * t + row - prefix;

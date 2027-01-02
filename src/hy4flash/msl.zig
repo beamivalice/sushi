@@ -3364,7 +3364,8 @@ pub const chain = struct {
         \\  return (x < 0) ? y : 1 - y;
         \\}
         \\inline metal::vec<float, 4> hy4_kv8_unpack4(uint32_t word, half scale) {
-        \\  const float s = float(scale);
+        \\  const float _s = float(scale);
+        \\  const float s = metal::isfinite(_s) ? _s : 0.0f;
         \\  return metal::vec<float, 4>(
         \\    float(as_type<char>(uchar(word & 0xffu))) * s,
         \\    float(as_type<char>(uchar((word >> 8) & 0xffu))) * s,
@@ -5571,7 +5572,8 @@ pub const latent = struct {
         \\uint src_row = GATHER ? uint(idx[size_t(out_row) * size_t(idx_strides[0])]) : out_row;
         \\const device uchar* row_c = codes + size_t(src_row) * size_t(codes_strides[0]) + size_t(col_w) * 4u;
         \\uint g = (col_w * 4u) / uint(GS);
-        \\float s = float(scales[size_t(src_row) * size_t(scales_strides[0]) + size_t(g) * size_t(scales_strides[1])]);
+        \\float _s = float(scales[size_t(src_row) * size_t(scales_strides[0]) + size_t(g) * size_t(scales_strides[1])]);
+        \\float s = metal::isfinite(_s) ? _s : 0.0f;
         \\device float4* dst = reinterpret_cast<device float4*>(out + (size_t(out_row) * size_t(WORDS) + size_t(col_w)) * 4u);
         \\*dst = float4(
         \\  float(as_type<char>(row_c[0])) * s,
@@ -5587,7 +5589,8 @@ pub const latent = struct {
         \\uint out_row = thread_position_in_grid.y;
         \\const device uchar* row_c = codes + size_t(out_row) * size_t(codes_strides[0]) + size_t(col_w) * 4u;
         \\uint g = (col_w * 4u) / uint(GS);
-        \\float s = float(scales[size_t(out_row) * size_t(scales_strides[0]) + size_t(g) * size_t(scales_strides[1])]);
+        \\float _s = float(scales[size_t(out_row) * size_t(scales_strides[0]) + size_t(g) * size_t(scales_strides[1])]);
+        \\float s = metal::isfinite(_s) ? _s : 0.0f;
         \\device bfloat16_t* dst = out + (size_t(out_row) * size_t(WORDS) + size_t(col_w)) * 4u;
         \\dst[0] = static_cast<bfloat16_t>(float(as_type<char>(row_c[0])) * s);
         \\dst[1] = static_cast<bfloat16_t>(float(as_type<char>(row_c[1])) * s);
@@ -5676,7 +5679,8 @@ pub const latent = struct {
         \\} else {
         \\  const device uchar* row_c = codes + size_t(s) * size_t(codes_strides[0]) + size_t(col_w) * 4u;
         \\  uint g = (col_w * 4u) / uint(GS);
-        \\  float sc = float(scales[size_t(s) * size_t(scales_strides[0]) + size_t(g) * size_t(scales_strides[1])]);
+        \\  float _s = float(scales[size_t(s) * size_t(scales_strides[0]) + size_t(g) * size_t(scales_strides[1])]);
+        \\  float sc = metal::isfinite(_s) ? _s : 0.0f;
         \\  cv = float4(
         \\    float(as_type<char>(row_c[0])) * sc,
         \\    float(as_type<char>(row_c[1])) * sc,

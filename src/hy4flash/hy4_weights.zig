@@ -338,10 +338,14 @@ pub fn resolveLayer(ctx: LoadCtx, w: *model_weights.Weights, l: usize) !Layer {
     };
     if (l >= c.dense_layers and ctx.quant.expert != null and !ctx.streamed) {
         const exp_range: ?owned_weights.ExpertRange = if (ctx.tp_shard) |sh| .{ .lo = sh.expert_lo, .hi = sh.expert_hi } else null;
-        ctx.stq_experts[l] = try hy4_stq.loadExpertsRange(w, l, ctx.s, ctx.gpa, exp_range) orelse {
+        const expected_experts: u32 = if (ctx.tp_shard) |sh| sh.localExperts() else c.experts;
+        var rb = try hy4_stq.loadExpertsRange(w, l, ctx.s, ctx.gpa, exp_range) orelse {
             std.log.err("hy_v4_flash: the pack stamps expert_quant and layer {d} has no expert group", .{l});
             return error.Hy4ExpertLayout;
         };
+        errdefer rb.deinit();
+        try hy4_stq.validateExpertCount(l, rb.experts, expected_experts);
+        ctx.stq_experts[l] = rb;
     }
     return layer;
 }

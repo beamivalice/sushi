@@ -103,7 +103,8 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
     const step1 = if (kv8)
         \\#define HY4J_STEP(J, CV, PV, SV) do { \
         \\  const int _j = (J); \
-        \\  const float _s = float((SV)[_j*32+lane]); \
+        \\  const float _s_raw = float((SV)[_j*32+lane]); \
+        \\  const float _s = metal::isfinite(_s_raw) ? _s_raw : 0.0f; \
         \\  const uint4 _w = ((const device uint4*)(CV))[_j*32+lane]; \
         \\  const B2 _rp = ((const device B2*)(PV))[_j*32+lane]; \
         \\  const uint _sw = (uint(lane) >> 1) & 3u; \

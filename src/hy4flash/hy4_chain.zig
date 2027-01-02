@@ -384,14 +384,21 @@ pub fn sinkSoftmaxMaskSingle(s: api.Stream, a: Arr, mask: Arr, sinks: Arr, scale
     return sinkSoftmaxMaskImpl(s, a, a, mask, sinks, scale, heads_first, true);
 }
 
+fn validateMask(mask: Arr, t: c_int, n: c_int) !bool {
+    const mdt = api.dtype(mask);
+    if (mdt != .bool_ and mdt != .float32) return error.UnsupportedDtype;
+    if (!maskFits(mask, t, n)) return error.InvalidShape;
+    return mdt == .bool_;
+}
+
 fn sinkSoftmaxMaskImpl(s: api.Stream, a: Arr, b: Arr, mask: Arr, sinks: Arr, scale: f32, heads_first: bool, single: bool) !Arr {
     const sa = api.getShape(a);
     const h = if (heads_first) sa[0] else sa[1];
     const t = if (heads_first) sa[1] else sa[0];
     const n = sa[2];
     if (h <= 0 or t <= 0 or n <= 0 or n >= 4096) return error.InvalidShape;
+    const mask_bool = try validateMask(mask, t, n);
     const k = try getKernel(&sink_sm_mask_kernel, "sushi_hy4_sink_softmax_mask", &.{ "a", "b", "mask", "sinks", "meta" }, sink_softmax_mask_source);
-    const mask_bool = api.dtype(mask) == .bool_;
     const mv = [_]i32{ h, t, n, kcfg.bits(scale) };
     const meta = try intsArr(&mv);
     defer api.free(meta);
@@ -1929,4 +1936,94 @@ test "hy4 joined metadata preserves the first verify window and offsets sparse s
     try t.expectEqual(@as(i32, -1), Row.sparse(1, 2046, 1, 2, 2048, 4096).pick);
     try t.expectEqual(@as(i32, 4096), Row.sparse(1, 2046, 2, 2, 2048, 4096).pick);
     try t.expectEqual(@as(i32, 6144), Row.sparse(1, 2046, 3, 2, 2048, 4096).pick);
+}
+
+test "hy4 chain: sinkSoftmaxMask rejects non-bool/non-f32 mask dtypes and mismatched shapes" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const a = try o.zeros(&.{ 2, 3, 8 }, .float32);
+    const sinks = try o.zeros(&.{2}, .float32);
+    for ([_]api.Dtype{ .uint8, .bfloat16, .float16, .int32 }) |dt| {
+        const bad_mask = try o.zeros(&.{ 3, 8 }, dt);
+        try testing.expect(!sinkSoftmaxMaskApplies(es, a, a, bad_mask, sinks, true));
+        try expectError(error.UnsupportedDtype, sinkSoftmaxMask(es, a, a, bad_mask, sinks, 1.0, true));
+        try expectError(error.UnsupportedDtype, sinkSoftmaxMaskSingle(es, a, bad_mask, sinks, 1.0, true));
+    }
+    const bad_shape = try o.zeros(&.{ 2, 8 }, .bool_);
+    try testing.expect(!sinkSoftmaxMaskApplies(es, a, a, bad_shape, sinks, true));
+    try expectError(error.InvalidShape, sinkSoftmaxMask(es, a, a, bad_shape, sinks, 1.0, true));
+    try expectError(error.InvalidShape, sinkSoftmaxMaskSingle(es, a, bad_shape, sinks, 1.0, true));
+    try testing.expect(try validateMask(try o.zeros(&.{ 3, 8 }, .bool_), 3, 8));
+    try testing.expect(!(try validateMask(try o.zeros(&.{ 3, 8 }, .float32), 3, 8)));
+}
+
+test "hy4 chain: kv8 MSL sources guard non-finite scales before mul/fma" {
+    const joined = @import("hy4_joined_msl.zig");
+    const latent = @import("msl.zig").latent;
+    const dfly_msl = @import("hy4_dfly_msl.zig");
+    const joined_ring = comptime joined.source(true, true);
+    const joined_sparse = comptime joined.source(false, true);
+    const guard = "metal::isfinite(_s) ? _s : 0.0f";
+    try testing.expect(std.mem.indexOf(u8, joined_ring, "metal::isfinite(_s_raw) ? _s_raw : 0.0f") != null);
+    try testing.expect(std.mem.indexOf(u8, joined_sparse, "metal::isfinite(_s_raw) ? _s_raw : 0.0f") != null);
+    try testing.expect(std.mem.indexOf(u8, latent.source, guard) != null);
+    try testing.expect(std.mem.indexOf(u8, latent.source_bf16, guard) != null);
+    try testing.expect(std.mem.indexOf(u8, latent.ring_windows_source, guard) != null);
+    try testing.expect(std.mem.indexOf(u8, dfly_msl.SHORT_KEYS, guard) != null);
+}
+
+test "hy4 stq: collectExpertGroups preserves sparse g0+g2 groups and rejects partial groups" {
+    const hy4_stq = @import("hy4_stq.zig");
+    const model_weights = @import("../model_weights.zig");
+    const trellis = @import("sushi_trellis");
+    const gpa = testing.allocator;
+    var w = model_weights.Weights.init(gpa);
+    defer {
+        var it = w.map.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        w.map.deinit();
+    }
+
+    var empty_banks: [trellis.group_layout.max_groups]trellis.Bank = undefined;
+    var empty_ids: [trellis.group_layout.max_groups]usize = undefined;
+    try testing.expectEqual(@as(usize, 0), try hy4_stq.collectExpertGroups(&w, 3, &empty_banks, &empty_ids));
+
+    var tag: usize = 1;
+    for ([_]usize{ 0, 2 }) |g| {
+        for ([_][]const u8{ "gate", "up", "down" }) |proj| {
+            for ([_][]const u8{ "trellis_pm", "suh", "svh" }) |leaf| {
+                const key = try std.fmt.allocPrint(gpa, "model.layers.3.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{ proj, g, leaf });
+                try w.map.put(key, .{ .ctx = @ptrFromInt(tag * 8) });
+                tag += 1;
+            }
+        }
+    }
+
+    var banks: [trellis.group_layout.max_groups]trellis.Bank = undefined;
+    var group_ids: [trellis.group_layout.max_groups]usize = undefined;
+    const n = try hy4_stq.collectExpertGroups(&w, 3, &banks, &group_ids);
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(@as(usize, 0), group_ids[0]);
+    try testing.expectEqual(@as(usize, 2), group_ids[1]);
+    try testing.expectEqual(@as(usize, 8), @intFromPtr(banks[0].gate.trellis.ctx));
+    try testing.expectEqual(@as(usize, 80), @intFromPtr(banks[1].gate.trellis.ctx));
+
+    const partial_key = try gpa.dupe(u8, "model.layers.3.mlp.switch_mlp.gate_proj.g3.trellis_pm");
+    try w.map.put(partial_key, .{ .ctx = @ptrFromInt(0x1000) });
+    try expectError(error.Hy4ExpertLayout, hy4_stq.collectExpertGroups(&w, 3, &banks, &group_ids));
+}
+
+test "hy4 stq: validateExpertCount rejects mismatched expert totals" {
+    const hy4_stq = @import("hy4_stq.zig");
+    try hy4_stq.validateExpertCount(1, 256, 256);
+    try hy4_stq.validateExpertCount(1, 64, 64);
+    try expectError(error.Hy4ExpertLayout, hy4_stq.validateExpertCount(1, 128, 256));
+    try expectError(error.Hy4ExpertLayout, hy4_stq.validateExpertCount(1, 0, 64));
 }
