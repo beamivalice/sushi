@@ -282,6 +282,25 @@ pub const Stq = struct {
     }
 };
 
+pub fn validateTokenId(t: u32, vocab: usize) error{Dsv41TokenOutOfRange}!i32 {
+    if (t >= vocab or t > std.math.maxInt(i32)) return error.Dsv41TokenOutOfRange;
+    return @intCast(t);
+}
+
+pub fn validateTokenIds(ids: []const u32, vocab: usize) error{Dsv41TokenOutOfRange}!void {
+    for (ids) |t| _ = try validateTokenId(t, vocab);
+}
+
+pub fn validateTokenIdsToI32(ids: []const u32, out: []i32, vocab: usize) error{Dsv41TokenOutOfRange}!void {
+    for (ids, out) |t, *o| o.* = try validateTokenId(t, vocab);
+}
+
+pub fn validateTokenIdsI32(ids: []const i32, vocab: usize) error{Dsv41TokenOutOfRange}!void {
+    for (ids) |t| {
+        if (t < 0 or @as(usize, @intCast(t)) >= vocab) return error.Dsv41TokenOutOfRange;
+    }
+}
+
 pub const Embed = struct {
     w: A,
     scales: A = none,
@@ -290,8 +309,31 @@ pub const Embed = struct {
     group: c_int = 0,
 
     pub fn rows(self: *const Embed, sc: *Scope, ids_a: A, dt: mlx.mlx_dtype) !A {
+        try self.validateRowsIds(ids_a);
         if (self.scales.ctx == null) return sc.take(self.w, ids_a, 0);
         return self.dequantRows(sc, try sc.take(self.w, ids_a, 0), try sc.take(self.scales, ids_a, 0), try sc.take(self.biases, ids_a, 0), dt);
+    }
+
+    /// Rejects out-of-range host-available token IDs before dense/affine embedding gather.
+    /// Lazy GPU arrays and dry-mode tensors skip the host read and rely on `.take`'s GPU bounds guard.
+    pub fn validateRowsIds(self: *const Embed, ids_a: A) error{Dsv41TokenOutOfRange}!void {
+        if (plan_api.current().mode == .dry) return;
+        const n = mlx.mlx_array_size(ids_a);
+        if (n == 0) return;
+        var avail = false;
+        if (mlx._mlx_array_is_available(&avail, ids_a) != 0 or !avail) return;
+        const v = self.vocab();
+        switch (mlx.mlx_array_dtype(ids_a)) {
+            .int32 => {
+                const p = mlx.mlx_array_data_int32(ids_a) orelse return;
+                try validateTokenIdsI32(p[0..n], v);
+            },
+            .uint32 => {
+                const p = mlx.mlx_array_data_uint32(ids_a) orelse return;
+                try validateTokenIds(p[0..n], v);
+            },
+            else => {},
+        }
     }
 
     pub fn dequantRows(self: *const Embed, sc: *Scope, wt: A, scales: A, biases: A, dt: mlx.mlx_dtype) !A {

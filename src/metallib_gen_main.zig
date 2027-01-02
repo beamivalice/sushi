@@ -537,48 +537,8 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
             }
             try out.appendSlice(a, "}\n");
         },
-        .take => |bw| {
-            const t = bw.metalType();
-            try out.print(a,
-                \\[[kernel]] void {s}(
-                \\  const device {s}* table [[buffer(0)]],
-                \\  const constant long* st [[buffer(1)]],
-                \\  const device uchar* index [[buffer(2)]],
-                \\  const constant long* si [[buffer(3)]],
-                \\  device {s}* out [[buffer(4)]],
-                \\  const constant int* shape [[buffer(5)]],
-                \\  const constant int& ndim [[buffer(6)]],
-                \\  const constant long& axis_stride [[buffer(7)]],
-                \\  const constant int& axis_len [[buffer(8)]],
-                \\  uint3 at [[thread_position_in_grid]],
-                \\  uint3 grid [[threads_per_grid]]) {{
-                \\  long pick = sushi_read_index(index, sushi_loc(at, shape, si, ndim), FC_OP, axis_len);
-                \\  out[sushi_flat(at, grid)] = table[sushi_loc(at, shape, st, ndim) + pick * axis_stride];
-                \\}}
-                \\
-            , .{ fn_name, t, t });
-        },
-        .put_along => |bw| {
-            const t = bw.metalType();
-            try out.print(a,
-                \\[[kernel]] void {s}(
-                \\  const device {s}* upd [[buffer(0)]],
-                \\  const constant long* su [[buffer(1)]],
-                \\  const device uchar* index [[buffer(2)]],
-                \\  const constant long* si [[buffer(3)]],
-                \\  device {s}* out [[buffer(4)]],
-                \\  const constant long* so [[buffer(5)]],
-                \\  const constant int* shape [[buffer(6)]],
-                \\  const constant int& ndim [[buffer(7)]],
-                \\  const constant long& axis_stride [[buffer(8)]],
-                \\  const constant int& axis_len [[buffer(9)]],
-                \\  uint3 at [[thread_position_in_grid]]) {{
-                \\  long pick = sushi_read_index(index, sushi_loc(at, shape, si, ndim), FC_OP, axis_len);
-                \\  out[sushi_loc(at, shape, so, ndim) + pick * axis_stride] = upd[sushi_loc(at, shape, su, ndim)];
-                \\}}
-                \\
-            , .{ fn_name, t, t });
-        },
+        .take => |bw| try spec.formatTakeKernel(out, a, fn_name, bw),
+        .put_along => |bw| try spec.formatPutAlongKernel(out, a, fn_name, bw),
         .pad => |bw| {
             const t = bw.metalType();
             try out.print(a,

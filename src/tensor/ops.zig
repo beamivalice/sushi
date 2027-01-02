@@ -1607,3 +1607,29 @@ test "arange fills: the 8-lane writers are bit-exact against the scalar expressi
         }
     }
 }
+
+test "ops gather: take and put_along guard pick against [0, axis_len) and sushi_read_index fails closed" {
+    const a = std.testing.allocator;
+    try std.testing.expect(std.mem.indexOf(u8, spec.ops_metal_helpers, "if (axis_len <= 0) return -1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec.ops_metal_helpers, "u < uint64_t(axis_len) ? long(u) : -1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec.ops_metal_helpers, "default: return -1;") != null);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    for (spec.ByteWidth.all) |bw| {
+        buf.clearRetainingCapacity();
+        var name_buf: [64]u8 = undefined;
+        const take_name = try (spec.OpKernel{ .take = bw }).fnName(&name_buf);
+        try spec.formatTakeKernel(&buf, a, take_name, bw);
+        try std.testing.expect(std.mem.indexOf(u8, buf.items, "(pick >= 0 && pick < long(axis_len))") != null);
+        var zero_buf: [32]u8 = undefined;
+        const zero_expr = try std.fmt.bufPrint(&zero_buf, ": {s}(0);", .{bw.metalType()});
+        try std.testing.expect(std.mem.indexOf(u8, buf.items, zero_expr) != null);
+
+        buf.clearRetainingCapacity();
+        const put_name = try (spec.OpKernel{ .put_along = bw }).fnName(&name_buf);
+        try spec.formatPutAlongKernel(&buf, a, put_name, bw);
+        try std.testing.expect(std.mem.indexOf(u8, buf.items, "if (pick >= 0 && pick < long(axis_len)) {") != null);
+        try std.testing.expect(std.mem.indexOf(u8, buf.items, "out[sushi_loc(at, shape, so, ndim) + pick * axis_stride] = upd[sushi_loc(at, shape, su, ndim)];") != null);
+    }
+}

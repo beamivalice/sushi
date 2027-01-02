@@ -1430,7 +1430,7 @@ fn draftPass(
     defer sc.deinit();
     const hc = c.hc_mult;
     var in: [cfg_mod.max_block]i32 = undefined;
-    for (in[0..B], 0..) |*v, k| v.* = @intCast(if (k == 0) t1 else c.dspark.noise_id);
+    for (in[0..B], 0..) |*v, k| v.* = try types.validateTokenId(if (k == 0) t1 else c.dspark.noise_id, c.vocab);
     const emb = try m.embed.rows(&sc, try sc.ints(in[0..B], &.{ci(B)}), m.act);
     var x = try draftStart(&sc, m, emb, B, st.ablation);
     var pre = try draftPreMatrix(&sc, B, hc);
@@ -1736,7 +1736,7 @@ pub fn draftBatch(
     for (reqs, t1s, widths) |req, t1, b| {
         const p0 = req.state.?.n;
         for (0..b) |k| {
-            in_ids[off] = @intCast(if (k == 0) t1 else c.dspark.noise_id);
+            in_ids[off] = try types.validateTokenId(if (k == 0) t1 else c.dspark.noise_id, c.vocab);
             pos_host[off] = @intCast(p0 + k);
             off += 1;
         }
