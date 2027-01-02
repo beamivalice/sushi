@@ -2722,7 +2722,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const drain = is_shutdown or is_unload or is_evict;
             _ = d.harvestWriteFailures();
             const errs_before = d.writeErrors();
-            var order_stack: [64]usize = undefined;
+            var order_stack: [128]usize = undefined;
             var order_heap: ?[]usize = null;
             defer if (order_heap) |buf| self.allocator.free(buf);
             const order_buf: []usize = if (self.entries.items.len <= order_stack.len)
@@ -2733,7 +2733,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 break :blk buf;
             };
             const StagedFlush = struct { idx: usize, disk_id: ?u64, stored_id: ?u64 };
-            var staged_stack: [64]StagedFlush = undefined;
+            var staged_stack: [128]StagedFlush = undefined;
             var staged_heap: ?[]StagedFlush = null;
             defer if (staged_heap) |buf| self.allocator.free(buf);
             const staged_buf: []StagedFlush = if (order_buf.len <= staged_stack.len)

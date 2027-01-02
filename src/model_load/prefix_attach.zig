@@ -519,25 +519,25 @@ test "attachPrefixCache: a RAM byte budget decouples the count cap from max_conc
     attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     const hc = &f.entry.prefix_cache.?;
     try testing.expectEqual(@as(u64, 1 << 30), hc.max_kv_bytes);
-    try testing.expectEqual(@as(u32, 32), hc.max_entries);
+    try testing.expectEqual(@as(u32, 128), hc.max_entries);
     try testing.expectEqual(@as(u32, 1), f.config.max_concurrent);
 
     f.config.max_concurrent = 8;
     attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
-    try testing.expectEqual(@as(u32, 32), hc.max_entries);
+    try testing.expectEqual(@as(u32, 128), hc.max_entries);
 
-    f.config.max_concurrent = 16;
+    f.config.max_concurrent = 64;
     attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
-    try testing.expectEqual(@as(u32, 64), hc.max_entries);
+    try testing.expectEqual(@as(u32, 256), hc.max_entries);
 }
 
 test "attachPrefixCache: hotCacheMaxEntries keeps a byte-budgeted cache above max_concurrent and a bare one at it" {
     var config = ModelConfig{ .max_concurrent = 8 };
     try testing.expectEqual(@as(u32, 8), hotCacheMaxEntries(&config, 0));
-    try testing.expectEqual(@as(u32, 32), hotCacheMaxEntries(&config, 4 << 30));
+    try testing.expectEqual(@as(u32, 128), hotCacheMaxEntries(&config, 4 << 30));
     config.max_concurrent = 1;
     try testing.expectEqual(@as(u32, 1), hotCacheMaxEntries(&config, 0));
-    try testing.expectEqual(@as(u32, 32), hotCacheMaxEntries(&config, 4 << 30));
+    try testing.expectEqual(@as(u32, 128), hotCacheMaxEntries(&config, 4 << 30));
 }
 
 fn retainAttachConversation(cache: *prefix_cache_mod.HotPrefixCache, id: u32) !bool {
