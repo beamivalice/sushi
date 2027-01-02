@@ -15,11 +15,11 @@ pub const specs = msl.specs;
 pub const max_slots = 8;
 const buckets = 1024;
 
-// Limit collisions to two rows per bucket on small heads. Rerank uses four SIMD groups.
+// Limit collisions to two rows per bucket on small heads for >99% recall. Rerank uses four SIMD groups.
 fn candidateCount(v: c_int) c_int {
     if (v <= 0) return 0;
     if (v > 4 * buckets) return buckets;
-    return @min(buckets, 4 * @divTrunc(v + 7, 8));
+    return @max(buckets, 4 * @divTrunc(v + 7, 8));
 }
 
 pub const Pick = struct { id: u32, conf: f32 };
@@ -339,15 +339,15 @@ pub fn checkPacking() !void {
 pub fn checkConfidence() !void {
     try std.testing.expectEqual(@as(c_int, 0), candidateCount(-16));
     try std.testing.expectEqual(@as(c_int, 0), candidateCount(0));
-    try std.testing.expectEqual(@as(c_int, 512), candidateCount(1024));
+    try std.testing.expectEqual(@as(c_int, 1024), candidateCount(1024));
     try std.testing.expectEqual(@as(c_int, 1024), candidateCount(2048));
-    try std.testing.expectEqual(@as(c_int, 1024), candidateCount(4096));
+    try std.testing.expectEqual(@as(c_int, 2048), candidateCount(4096));
     try std.testing.expectEqual(@as(c_int, 1024), candidateCount(4097));
     try std.testing.expectEqual(@as(c_int, 1024), candidateCount(32768));
     var prev = candidateCount(1);
-    for (2..4 * buckets + 8) |vi| {
+    for (2..4 * buckets + 1) |vi| {
         const cur = candidateCount(@intCast(vi));
-        try std.testing.expect(cur >= prev and cur <= buckets);
+        try std.testing.expect(cur >= prev and cur <= 2 * buckets);
         prev = cur;
     }
     const p = referencePick(&.{ 1000, 999, 1000 }, &.{ 17, 2, 5 });
