@@ -4018,3 +4018,142 @@ test "jaccl: sumFixedChunked tracker mid-collective reap, 2-slot K=8 WR bound, R
         try expectError(error.JacclPeerFailed, mesh_fixed.sumFixedChunked(.bf16, &fp, 0, wire_bytes, depth, &tx, 0, 1, &tracker, null, std.mem.sliceAsBytes(&input), @ptrCast(&out)));
     }
 }
+
+test "side_channel: isValidRing rejects off-ring chords and diagonal self-loops" {
+    const t = std.testing;
+    const valid_ring4 =
+        \\[[null, "rdma_en2", null, "rdma_en5"],
+        \\ ["rdma_en2", null, "rdma_en3", null],
+        \\ [null, "rdma_en3", null, "rdma_en4"],
+        \\ ["rdma_en5", null, "rdma_en4", null]]
+    ;
+    var ok = try parseDevicesJson(t.allocator, valid_ring4);
+    defer ok.deinit();
+    for (0..4) |r| try t.expect(ok.isValidRing(r));
+
+    const chord_ring4 =
+        \\[[null, "rdma_en2", "rdma_en4", "rdma_en5"],
+        \\ ["rdma_en2", null, "rdma_en3", null],
+        \\ ["rdma_en4", "rdma_en3", null, "rdma_en4"],
+        \\ ["rdma_en5", null, "rdma_en4", null]]
+    ;
+    var chord = try parseDevicesJson(t.allocator, chord_ring4);
+    defer chord.deinit();
+    try t.expect(!chord.isValidRing(0));
+
+    // Inject a direct diagonal self-loop bypassing JSON validation.
+    const self_name = try ok.allocator.dupe(u8, "loop");
+    const self_cell = try ok.allocator.alloc([]const u8, 1);
+    self_cell[0] = self_name;
+    ok.allocator.free(ok.cells[0]);
+    ok.cells[0] = self_cell;
+    try t.expect(!ok.isValidRing(0));
+}
+
+test "side_channel: coordinator drops silent, invalid, and duplicate peers and honors cancel" {
+    const t = std.testing;
+    const pickPort = struct {
+        fn run() !u16 {
+            const s = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+            if (s < 0) return error.SocketFailed;
+            defer _ = c.close(s);
+            var a: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
+            a.sin_len = @sizeOf(c.struct_sockaddr_in);
+            a.sin_family = c.AF_INET;
+            a.sin_port = 0;
+            a.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
+            if (c.bind(s, @ptrCast(&a), @sizeOf(c.struct_sockaddr_in)) != 0) return error.BindFailed;
+            var len: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+            if (c.getsockname(s, @ptrCast(&a), &len) != 0) return error.GetsocknameFailed;
+            return std.mem.bigToNative(u16, a.sin_port);
+        }
+    };
+    const connectLocal = struct {
+        fn run(port: u16) !c_int {
+            const s = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+            if (s < 0) return error.SocketFailed;
+            errdefer _ = c.close(s);
+            var a: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
+            a.sin_len = @sizeOf(c.struct_sockaddr_in);
+            a.sin_family = c.AF_INET;
+            a.sin_port = std.mem.nativeToBig(u16, port);
+            a.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
+            if (c.connect(s, @ptrCast(&a), @sizeOf(c.struct_sockaddr_in)) != 0) return error.ConnectFailed;
+            return s;
+        }
+    };
+    const Ready = struct {
+        ready: std.atomic.Value(bool) = .init(false),
+        fn onReady(ctx: *anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ready.store(true, .release);
+        }
+    };
+    const Coord = struct {
+        addr: []const u8,
+        timeout_ms: i64,
+        cancel: ?*const std.atomic.Value(bool),
+        ready: *Ready,
+        result: ?anyerror = null,
+        sc: ?TcpSideChannel = null,
+        fn run(self: *@This()) void {
+            self.sc = TcpSideChannel.initWithOptions(t.allocator, 0, 3, self.addr, self.timeout_ms, .{
+                .cancel = self.cancel,
+                .listening = .{ .ctx = self.ready, .ready = Ready.onReady },
+            }) catch |err| {
+                self.result = err;
+                return;
+            };
+        }
+    };
+
+    // Stray silent, invalid-rank, and duplicate-rank clients must not abort formation.
+    const port = try pickPort.run();
+    var addr_buf: [32]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{port});
+    var ready: Ready = .{};
+    var coord: Coord = .{ .addr = addr, .timeout_ms = 6000, .cancel = null, .ready = &ready };
+    const th = try std.Thread.spawn(.{}, Coord.run, .{&coord});
+    while (!ready.ready.load(.acquire)) sut.sleepMs(5);
+
+    const silent = try connectLocal.run(port);
+    defer _ = c.close(silent);
+    const bad = try connectLocal.run(port);
+    defer _ = c.close(bad);
+    var bad_rank: i32 = 99;
+    _ = c.send(bad, std.mem.asBytes(&bad_rank).ptr, @sizeOf(i32), 0);
+
+    const p1 = try connectLocal.run(port);
+    defer _ = c.close(p1);
+    var r1: i32 = 1;
+    _ = c.send(p1, std.mem.asBytes(&r1).ptr, @sizeOf(i32), 0);
+
+    const dup = try connectLocal.run(port);
+    defer _ = c.close(dup);
+    _ = c.send(dup, std.mem.asBytes(&r1).ptr, @sizeOf(i32), 0);
+
+    const p2 = try connectLocal.run(port);
+    defer _ = c.close(p2);
+    var r2: i32 = 2;
+    _ = c.send(p2, std.mem.asBytes(&r2).ptr, @sizeOf(i32), 0);
+
+    th.join();
+    try t.expectEqual(@as(?anyerror, null), coord.result);
+    var sc = coord.sc.?;
+    defer sc.deinit();
+
+    // Cancel aborts waiting on a silent peer well before timeout.
+    const port2 = try pickPort.run();
+    const addr2 = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{port2});
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var ready2: Ready = .{};
+    var coord2: Coord = .{ .addr = addr2, .timeout_ms = 10_000, .cancel = &cancel, .ready = &ready2 };
+    const th2 = try std.Thread.spawn(.{}, Coord.run, .{&coord2});
+    while (!ready2.ready.load(.acquire)) sut.sleepMs(5);
+    const silent2 = try connectLocal.run(port2);
+    defer _ = c.close(silent2);
+    sut.sleepMs(30);
+    cancel.store(true, .release);
+    th2.join();
+    try t.expectEqual(@as(?anyerror, error.JacclCancelled), coord2.result);
+}

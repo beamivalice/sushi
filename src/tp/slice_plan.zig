@@ -141,6 +141,13 @@ fn countDevicesJsonWithTopology(allocator: std.mem.Allocator, raw_or_path: []con
                 is_ring = false;
                 break;
             }
+            for (0..n) |j| {
+                if (j != left and j != right and counts[r][j] != 0) {
+                    is_ring = false;
+                    break;
+                }
+            }
+            if (!is_ring) break;
         }
     }
 
@@ -369,10 +376,25 @@ test "slice_plan: countDevicesJson and resolveRankSize fail loudly on malformed 
         \\ ["rdma_en2", "rdma_en3", null, "rdma_en5"],
         \\ ["rdma_en2", "rdma_en3", "rdma_en4", null]]
     ;
+    const uniform_mesh4 =
+        \\[[null, "rdma_en2", "rdma_en3", "rdma_en4"],
+        \\ ["rdma_en2", null, "rdma_en3", "rdma_en4"],
+        \\ ["rdma_en2", "rdma_en3", null, "rdma_en4"],
+        \\ ["rdma_en2", "rdma_en3", "rdma_en4", null]]
+    ;
+    const chord_ring4 =
+        \\[[null, "rdma_en2", "rdma_en4", "rdma_en5"],
+        \\ ["rdma_en2", null, "rdma_en3", null],
+        \\ ["rdma_en4", "rdma_en3", null, "rdma_en4"],
+        \\ ["rdma_en5", null, "rdma_en4", null]]
+    ;
     try t.expectEqual(@as(u32, 2), try countDevicesJson(t.allocator, valid_mesh2));
     try t.expectEqual(@as(u32, 4), try countDevicesJson(t.allocator, valid_ring4));
     try t.expectEqual(@as(u32, 4), try countDevicesJsonWithTopology(t.allocator, asym_mesh4, false));
     try expectError(error.SushiTpGeometry, countDevicesJsonWithTopology(t.allocator, asym_mesh4, true));
+    try t.expectEqual(@as(u32, 4), try countDevicesJsonWithTopology(t.allocator, uniform_mesh4, false));
+    try expectError(error.SushiTpGeometry, countDevicesJsonWithTopology(t.allocator, uniform_mesh4, true));
+    try expectError(error.SushiTpGeometry, countDevicesJsonWithTopology(t.allocator, chord_ring4, true));
 
     // Malformed file on disk must also fail loudly through resolveRankSize.
     const io = std.testing.io;

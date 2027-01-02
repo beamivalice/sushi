@@ -72,6 +72,9 @@ pub const DeviceMatrix = struct {
             const l = (r + self.size - 1) % self.size;
             const rt = (r + 1) % self.size;
             if (self.at(r, l).len != nl or self.at(r, rt).len != nl) return false;
+            for (0..self.size) |j| {
+                if (j != l and j != rt and self.at(r, j).len != 0) return false;
+            }
         }
         return true;
     }
@@ -467,17 +470,40 @@ pub const TcpSideChannel = struct {
             }
             try reportListening(opts, deadline_ms);
 
-            for (0..size - 1) |_| {
+            // Unauthenticated coordinator: bound each peer's 4-byte rank read and drop
+            // silent/invalid/duplicate connections without aborting formation.
+            const peer_rank_timeout_ms: i64 = 2000;
+            var accepted: usize = 0;
+            while (accepted < size - 1) {
+                try formationLive(deadline_ms, opts.cancel);
                 const peer_sock = try acceptPeer(listen_sock, deadline_ms, opts.cancel);
-                errdefer _ = c.close(peer_sock);
                 _ = c.setsockopt(peer_sock, c.SOL_SOCKET, c.SO_KEEPALIVE, &one, @sizeOf(c_int));
                 setNoSigpipe(peer_sock);
                 var peer_rank_i32: i32 = -1;
-                try tcpRecvAll(peer_sock, std.mem.asBytes(&peer_rank_i32), deadline_ms, opts.cancel, null);
-                if (peer_rank_i32 <= 0 or peer_rank_i32 >= @as(i32, @intCast(size))) return error.JacclInvalidRank;
+                const peer_deadline_ms = if (deadline_ms > 0)
+                    @min(deadline_ms, monotonicMs() +| peer_rank_timeout_ms)
+                else
+                    monotonicMs() +| peer_rank_timeout_ms;
+                tcpRecvAll(peer_sock, std.mem.asBytes(&peer_rank_i32), peer_deadline_ms, opts.cancel, null) catch |err| {
+                    _ = c.close(peer_sock);
+                    if (err == error.JacclCancelled) return err;
+                    if (err == error.JacclCoordinatorTimeout or err == error.JacclTcpClosed or err == error.JacclTcpError) {
+                        try formationLive(deadline_ms, opts.cancel);
+                        continue;
+                    }
+                    return err;
+                };
+                if (peer_rank_i32 <= 0 or peer_rank_i32 >= @as(i32, @intCast(size))) {
+                    _ = c.close(peer_sock);
+                    continue;
+                }
                 const idx: usize = @intCast(peer_rank_i32 - 1);
-                if (sockets[idx] >= 0) return error.JacclDuplicateRank;
+                if (sockets[idx] >= 0) {
+                    _ = c.close(peer_sock);
+                    continue;
+                }
                 sockets[idx] = peer_sock;
+                accepted += 1;
             }
         } else {
             var dst: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);

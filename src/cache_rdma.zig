@@ -236,6 +236,7 @@ fn nowMs(io: *const std.Io) callconv(.c) i64 {
 }
 
 const Link = struct {
+    id: u64,
     peer: []const u8,
     device: []const u8,
     role: Role,
@@ -255,6 +256,7 @@ const Offer = struct {
     envelope: Response,
     expires: i64,
     worker: ?std.Thread = null,
+    joining: bool = false,
     stop: Stop = .init(0),
     result: ?ServeStatus = null,
 
@@ -269,16 +271,6 @@ const Offer = struct {
         o.stop.store(0, .release);
         o.result = null;
         o.worker = try std.Thread.spawn(.{}, serve, .{ o, m.transport, o.link.?.qp, @as(u64, @intCast(left)) });
-    }
-
-    // The worker never takes the registry lock. Joining is the ownership fence
-    // before recycling the registered ring or freeing the snapshot.
-    fn join(o: *Offer) void {
-        if (o.worker) |t| {
-            o.stop.store(1, .release);
-            t.join();
-            o.worker = null;
-        }
     }
 };
 
@@ -299,6 +291,7 @@ pub const Manager = struct {
     exporting: usize = 0,
     pulling: usize = 0,
     receiving_peak: u64 = 0,
+    next_link_id: u64 = 1,
 
     pub fn init(a: Allocator, transport: Transport) Manager {
         return .{ .allocator = a, .transport = transport };
@@ -345,25 +338,70 @@ pub const Manager = struct {
         errdefer m.allocator.free(name);
         const peer_copy = try m.allocator.dupe(u8, peer);
         errdefer m.allocator.free(peer_copy);
-        l.* = .{ .peer = peer_copy, .ring_lease = lease, .device = name, .role = role, .dev = dev, .qp = qp, .local = local };
+        const id = m.next_link_id;
+        m.next_link_id +%= 1;
+        l.* = .{ .id = id, .peer = peer_copy, .ring_lease = lease, .device = name, .role = role, .dev = dev, .qp = qp, .local = local };
         try m.links.append(m.allocator, l);
         return l;
     }
 
-    fn close(m: *Manager, l: *Link) void {
-        std.debug.assert(l.pulling_id == null);
-        for (m.offers.items) |o| if (o.link == l) {
-            o.join();
-            o.link = null;
+    fn offerById(m: *Manager, id: [16]u8) ?*Offer {
+        for (m.offers.items) |o| if (std.mem.eql(u8, &o.id, &id)) return o;
+        return null;
+    }
+
+    fn linkById(m: *Manager, id: u64) ?*Link {
+        for (m.links.items) |l| if (l.id == id) return l;
+        return null;
+    }
+
+    // Worker never takes `m.mu`; release it across the blocking thread join while keeping `o`
+    // pinned in `m.offers` with `joining = true` so neither `o` nor its link's QP can be freed.
+    fn joinOfferLocked(m: *Manager, io: std.Io, id: [16]u8) ?*Offer {
+        const o = while (true) {
+            const cur = m.offerById(id) orelse return null;
+            if (!cur.joining) break cur;
+            m.changed.waitUncancelable(io, &m.mu);
         };
-        const idx = std.mem.findScalar(*Link, m.links.items, l).?;
-        _ = m.links.swapRemove(idx);
-        m.transport.qp_destroy(m.transport.ctx, l.qp);
-        m.transport.dev_close(m.transport.ctx, l.dev);
-        l.ring_lease.release();
-        m.allocator.free(l.device);
-        m.allocator.free(l.peer);
-        m.allocator.destroy(l);
+        const t = o.worker orelse return o;
+        o.stop.store(1, .release);
+        o.worker = null;
+        o.joining = true;
+        m.mu.unlock(io);
+        t.join();
+        m.mu.lockUncancelable(io);
+        o.joining = false;
+        m.changed.broadcast(io);
+        return o;
+    }
+
+    fn close(m: *Manager, io: std.Io, target: *Link) void {
+        const link_id = target.id;
+        while (true) {
+            const l = m.linkById(link_id) orelse return;
+            std.debug.assert(l.pulling_id == null);
+            var joined_any = false;
+            for (m.offers.items) |o| {
+                if (o.link == l and (o.worker != null or o.joining)) {
+                    _ = m.joinOfferLocked(io, o.id);
+                    joined_any = true;
+                    break;
+                }
+            }
+            if (joined_any) continue;
+            for (m.offers.items) |o| if (o.link == l) {
+                o.link = null;
+            };
+            const idx = std.mem.findScalar(*Link, m.links.items, l).?;
+            _ = m.links.swapRemove(idx);
+            m.transport.qp_destroy(m.transport.ctx, l.qp);
+            m.transport.dev_close(m.transport.ctx, l.dev);
+            l.ring_lease.release();
+            m.allocator.free(l.device);
+            m.allocator.free(l.peer);
+            m.allocator.destroy(l);
+            return;
+        }
     }
 
     fn pinned(m: *Manager, l: *Link) ?*Offer {
@@ -371,27 +409,40 @@ pub const Manager = struct {
         return null;
     }
 
-    fn release(m: *Manager, o: *Offer, quarantine: bool) void {
-        o.join();
-        if (o.link) |l| {
-            o.link = null;
-            if (quarantine or l.remote == null or (o.result != null and o.result.? != .ok)) m.close(l);
+    fn releaseById(m: *Manager, io: std.Io, id: [16]u8, quarantine: bool) bool {
+        const o = m.joinOfferLocked(io, id) orelse return false;
+        const maybe_link = o.link;
+        const close_link = if (maybe_link) |l|
+            quarantine or l.remote == null or (o.result != null and o.result.? != .ok)
+        else
+            false;
+        o.link = null;
+        if (quarantine) {
+            if (close_link) m.close(io, maybe_link.?);
+            return false;
         }
-        if (quarantine) return;
-        _ = m.offers.swapRemove(std.mem.findScalar(*Offer, m.offers.items, o).?);
+        const idx = std.mem.findScalar(*Offer, m.offers.items, o).?;
+        _ = m.offers.swapRemove(idx);
         o.envelope.deinit(m.allocator);
         m.allocator.destroy(o);
+        if (close_link) m.close(io, maybe_link.?);
+        return true;
     }
 
     fn sweep(m: *Manager, io: std.Io) usize {
-        const initial = m.offers.items.len;
         const now = m.clock_fn(&io);
+        var removed: usize = 0;
         var i: usize = 0;
         while (i < m.offers.items.len) {
             const o = m.offers.items[i];
-            if (o.expires <= now) m.release(o, false) else i += 1;
+            if (o.expires <= now and !o.joining) {
+                if (m.releaseById(io, o.id, false)) removed += 1;
+                i = 0;
+            } else {
+                i += 1;
+            }
         }
-        return initial - m.offers.items.len;
+        return removed;
     }
 
     pub fn sweepExpired(m: *Manager, io: std.Io) usize {
@@ -410,8 +461,8 @@ pub const Manager = struct {
         for (m.links.items) |l| l.stop.store(1, .release);
         for (m.offers.items) |o| o.stop.store(1, .release);
         while (m.exporting > 0 or m.pulling > 0 or m.receiving_peak > 0) m.changed.waitUncancelable(io, &m.mu);
-        while (m.offers.items.len > 0) m.release(m.offers.items[0], false);
-        while (m.links.items.len > 0) m.close(m.links.items[0]);
+        while (m.offers.items.len > 0) _ = m.releaseById(io, m.offers.items[0].id, false);
+        while (m.links.items.len > 0) m.close(io, m.links.items[0]);
         m.consumed = @splat(null);
         m.consumed_next = 0;
         return result;
@@ -514,7 +565,7 @@ fn handleOffer(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: 
     const existing = m.linkFor(p.peer_id, p.rdma_dev, .sender);
     const opened_new = existing == null;
     const l = existing orelse try m.open(svc, io, p.peer_id, p.rdma_dev, .sender);
-    errdefer if (opened_new) m.close(l);
+    errdefer if (opened_new) m.close(io, l);
     if (m.pinned(l) != null) return error.Busy;
     try m.offers.ensureUnusedCapacity(m.allocator, 1);
     const o = try m.allocator.create(Offer);
@@ -566,16 +617,19 @@ fn handleAccept(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req:
     if (m.draining != 0) return error.Unavailable;
     if (p.reset and p.peer_gid == null and p.peer_qpn == null) {
         try svc.readyForExport();
-        var offer: ?*Offer = null;
+        var offer_id: ?[16]u8 = null;
         if (m.linkFor(p.peer_id, p.rdma_dev, .sender)) |old| {
-            offer = m.pinned(old);
-            m.close(old);
+            if (m.pinned(old)) |o| offer_id = o.id;
+            m.close(io, old);
         }
-        const l = m.open(svc, io, p.peer_id, p.rdma_dev, .sender) catch |err| {
-            if (offer) |o| m.release(o, false);
+        if (m.draining != 0) return error.Unavailable;
+        const l = m.linkFor(p.peer_id, p.rdma_dev, .sender) orelse m.open(svc, io, p.peer_id, p.rdma_dev, .sender) catch |err| {
+            if (offer_id) |id| _ = m.releaseById(io, id, false);
             return err;
         };
-        if (offer) |o| o.link = l;
+        if (offer_id) |id| if (m.offerById(id)) |o| {
+            if (o.link == null and m.pinned(l) == null) o.link = l;
+        };
         return endpointReply(a, l);
     }
     const ep: CEndpoint = .{ .gid = try parseGid(p.peer_gid orelse return error.Malformed), .qpn = p.peer_qpn orelse return error.Malformed, .psn = (p.peer_psn orelse 7) & 0xffffff, .lid = p.peer_lid orelse 0 };
@@ -592,21 +646,21 @@ fn handleAccept(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req:
         if (m.linkFor(p.peer_id, p.rdma_dev, .receiver)) |old| {
             if (old.pulling_id != null) return error.Busy;
             if (!p.reset and old.remote != null and std.meta.eql(old.remote.?, ep)) return endpointReply(a, old);
-            m.close(old);
+            m.close(io, old);
         }
         break :blk try m.open(svc, io, p.peer_id, p.rdma_dev, .receiver);
     };
-    const pinned_offer = if (sender) m.pinned(l) else null;
+    const pinned_id: ?[16]u8 = if (sender) m.pinned(l).?.id else null;
     var detail: [256]u8 = @splat(0);
     if (!m.transport.qp_connect(m.transport.ctx, l.qp, &ep.gid, ep.qpn, ep.psn, ep.lid, &detail, detail.len)) {
-        m.close(l);
-        if (pinned_offer) |o| m.release(o, false);
+        m.close(io, l);
+        if (pinned_id) |id| _ = m.releaseById(io, id, false);
         return error.Unavailable;
     }
     l.remote = ep;
-    if (pinned_offer) |o| o.start(m, io) catch |err| {
-        m.close(l);
-        m.release(o, false);
+    if (pinned_id) |id| if (m.offerById(id)) |o| o.start(m, io) catch |err| {
+        m.close(io, l);
+        _ = m.releaseById(io, id, false);
         return err;
     };
     return endpointReply(a, l);
@@ -705,7 +759,7 @@ fn handlePull(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: R
             m.consumed_next +%= 1;
         }
         m.receiving_peak -= held_peak;
-        if (broken) m.close(l);
+        if (broken) m.close(io, l);
         m.changed.broadcast(io);
         m.mu.unlock(io);
     }
@@ -797,7 +851,7 @@ fn dispatch(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: Req
             _ = m.sweep(io);
             for (m.offers.items) |o| if (std.mem.eql(u8, tid, &o.text)) {
                 const left = @max(0, o.expires - m.clock_fn(&io));
-                m.release(o, !clean);
+                _ = m.releaseById(io, o.id, !clean);
                 if (clean) return transfer.json(a, 200, .{ .status = "released" });
                 return transfer.json(a, 200, .{ .status = "quarantined", .remaining_ms = left });
             };

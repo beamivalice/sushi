@@ -1270,3 +1270,81 @@ test "cache_rdma: offer allocation failure closes a newly opened sender" {
     try t.expectEqual(0, sender.activeQpCount(t.io));
     try t.expectEqual(0, cache.reserved);
 }
+
+test "cache_rdma: observers do not stall while quiesce or sweepExpired joins a blocked offer worker" {
+    const Hook = struct {
+        var entered: std.Io.Event = .unset;
+        var resume_ev: std.Io.Event = .unset;
+
+        fn serve(_: *anyopaque, _: *anyopaque, _: [*]const u8, _: usize, _: *const [16]u8, _: *std.atomic.Value(c_int), _: u64, _: [*]u8, _: usize) callconv(.c) rdma.ServeStatus {
+            entered.set(t.io);
+            resume_ev.waitUncancelable(t.io);
+            return .cancelled;
+        }
+    };
+    const Run = struct {
+        fn check(use_sweep: bool) !void {
+            var fabric = rdma.LoopbackFabric.init(a);
+            defer fabric.deinit();
+            var tr = fabric.transport();
+            tr.serve_offer = Hook.serve;
+            var src: Cache = .{};
+            var dst: Cache = .{};
+            const source = src.service();
+            const dest = dst.service();
+            var sender = rdma.Manager.init(a, tr);
+            defer sender.deinit(t.io);
+            var receiver = rdma.Manager.init(a, fabric.transport());
+            defer receiver.deinit(t.io);
+            clock_ms = 0;
+            sender.clock_fn = clock;
+            Hook.entered = .unset;
+            Hook.resume_ev = .unset;
+
+            const reply = try api(&sender, &source, "POST", "/v1/cache/rdma/offer", offer_request);
+            defer reply.deinit(a);
+            const parsed = try readReply(Offer, reply);
+            defer parsed.deinit();
+            try connectOffer(&sender, &source, &receiver, &dest, parsed.value);
+            try Hook.entered.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+            if (use_sweep) clock_ms = @intCast(offer_request.expires_ms + 1);
+
+            const Op = struct {
+                removed: usize = 0,
+                sweep: bool,
+                fn run(self: *@This(), mgr: *rdma.Manager) void {
+                    if (self.sweep) {
+                        self.removed = mgr.sweepExpired(t.io);
+                    } else {
+                        _ = mgr.quiesce(t.io);
+                    }
+                }
+            };
+            var op: Op = .{ .sweep = use_sweep };
+            const th = try std.Thread.spawn(.{}, Op.run, .{ &op, &sender });
+            var joined = false;
+            defer if (!joined) th.join();
+            defer Hook.resume_ev.set(t.io);
+
+            const limit = std.Io.Clock.awake.now(t.io).toMilliseconds() + 3000;
+            while (true) {
+                sender.mu.lockUncancelable(t.io);
+                const joining = sender.offers.items.len > 0 and sender.offers.items[0].joining;
+                sender.mu.unlock(t.io);
+                if (joining) break;
+                if (std.Io.Clock.awake.now(t.io).toMilliseconds() >= limit) return error.JoinDidNotStart;
+                try std.Thread.yield();
+            }
+            try t.expectEqual(@as(usize, 1), sender.activeOfferCount(t.io));
+            try t.expectEqual(@as(usize, 1), sender.activeQpCount(t.io));
+            Hook.resume_ev.set(t.io);
+            th.join();
+            joined = true;
+            if (use_sweep) try t.expectEqual(@as(usize, 1), op.removed);
+            try t.expectEqual(@as(usize, 0), sender.activeOfferCount(t.io));
+            try t.expectEqual(@as(usize, 0), sender.activeQpCount(t.io));
+        }
+    };
+    try Run.check(true);
+    try Run.check(false);
+}
