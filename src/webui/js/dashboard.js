@@ -1756,7 +1756,7 @@ function chart(id, lines, opts = {}) {
 
 let genView = store.get('gen-view', 'aggregate') === 'batch' ? 'batch' : 'aggregate', maxConcurrent = 1;
 const hexRGB = (s, fb = [147, 197, 253]) => { const v = resolveCol(s); if (/^#[0-9a-f]{6}$/i.test(v)) return [1, 3, 5].map(i => parseInt(v.slice(i, i + 2), 16)); const m = v.match(/(\d+)\D+(\d+)\D+(\d+)/); return m ? [+m[1], +m[2], +m[3]] : fb; };
-const isDark = () => { const t = typeof document !== 'undefined' ? document.documentElement?.dataset?.theme : ''; return t === 'dark' || (t !== 'light' && typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-color-scheme: dark)')?.matches); };
+const isDark = () => { const t = typeof document !== 'undefined' ? document.documentElement?.dataset?.theme : ''; return t === 'dark' || t === 'night' || (t !== 'light' && t !== 'day' && typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-color-scheme: dark)')?.matches); };
 const resolveCol = s => { const v = (s || '').trim(), m = v.match(/^light-dark\(\s*([^,]+),\s*([^)]+)\)$/); return m ? (isDark() ? m[2] : m[1]).trim() : v; };
 const batchHue = (b, maxC, lo, hi) => { const m = Number.isFinite(maxC) && maxC >= 1 ? maxC : 1, cl = Number.isFinite(b) ? Math.min(m, Math.max(1, b)) : 1, t = m <= 1 ? .5 : (cl - 1) / (m - 1), a = hexRGB(lo, [147, 197, 253]), c = hexRGB(hi, [29, 78, 216]); return `rgb(${a.map((v, i) => Math.round(v + (c[i] - v) * t)).join(', ')})`; };
 const batchColor = (b, m) => batchHue(b, m, css('--batch-lo'), css('--batch-hi')), BATCH_PREFILL = '#f97316';
