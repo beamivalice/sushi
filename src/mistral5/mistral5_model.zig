@@ -248,14 +248,14 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize, has_fast6_output: bool) !voi
     defer scope.end();
     const fast6 = @import("../fast6_dense.zig");
     const tables = @import("../fast6_g1_tables.zig");
-    // 1. Small N <= 4096, M=1..3 -> sushi_fast6_g1_gemv_w6a16_splitk (T=bf16/f32, BM_V=1/2/3).
+    // 1. Narrow (N <= 1024), M=1..8 -> sushi_fast6_g1_gemv_w6a16_splitk (NSG=8, BM_V=1..8).
     {
         const k_words: c_int = @intCast(tables.wordsForK(128));
         const dw = try api.zeros(&.{ 1024, k_words }, .int32);
         defer api.free(dw);
         const dsc = try api.zeros(&.{ 1, 1024 }, .float32);
         defer api.free(dsc);
-        for ([_]c_int{ 1, 2, 3 }) |t| {
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |t| {
             const x = try api.zeros(&.{ t, 128 }, .bfloat16);
             defer api.free(x);
             const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
@@ -269,36 +269,15 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize, has_fast6_output: bool) !voi
             }
         }
     }
-    // 2. Medium N > 1024, M=4..8 -> sushi_fast6_g1_gemv_w6a16 (T=bf16/f32, BM_V=4..8).
+    // 2. Wider non-sg8x8 (K < 512 or both K > 4096 and N > 4096), M=1..8 -> sushi_fast6_g1_gemv_w6a16 (8-SG TG-LUT, BM_V=1..8).
     {
         const k_words: c_int = @intCast(tables.wordsForK(128));
-        const dw = try api.zeros(&.{ 1032, k_words }, .int32);
-        defer api.free(dw);
-        const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
-        defer api.free(dsc);
-        for ([_]c_int{ 4, 5, 6, 7, 8 }) |t| {
-            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
-            defer api.free(x);
-            const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
-            defer api.free(y_bf);
-            if (has_fast6_output) {
-                const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
-                defer api.free(y_f32);
-                try api.evalAll(&.{ y_bf, y_f32 });
-            } else {
-                try api.evalAll(&.{y_bf});
-            }
-        }
-    }
-    // 3. Large N > 4096, K >= 12*64 (768), M=1..2 -> gemv_bm1_w6a16 (BM_V=1) + sushi_fast6_g1_sg8x8_w6a16.
-    {
-        const k_words: c_int = @intCast(tables.wordsForK(768));
         const dw = try api.zeros(&.{ 4104, k_words }, .int32);
         defer api.free(dw);
         const dsc = try api.zeros(&.{ 1, 4104 }, .float32);
         defer api.free(dsc);
-        for ([_]c_int{ 1, 2 }) |t| {
-            const x = try api.zeros(&.{ t, 768 }, .bfloat16);
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |t| {
+            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
             defer api.free(x);
             const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
             defer api.free(y_bf);
@@ -309,6 +288,25 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize, has_fast6_output: bool) !voi
             } else {
                 try api.evalAll(&.{y_bf});
             }
+        }
+    }
+    // 3. NAX BF16 N > 1024, N % 8 == 0, K >= 512 and (K <= 4096 or N <= 4096) -> sushi_fast6_g1_sg8x8_w6a16 (covers M=1..8).
+    {
+        const k_words: c_int = @intCast(tables.wordsForK(512));
+        const dw = try api.zeros(&.{ 1032, k_words }, .int32);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
+        defer api.free(dsc);
+        const x = try api.zeros(&.{ 1, 512 }, .bfloat16);
+        defer api.free(x);
+        const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
+        defer api.free(y_bf);
+        if (has_fast6_output) {
+            const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+            defer api.free(y_f32);
+            try api.evalAll(&.{ y_bf, y_f32 });
+        } else {
+            try api.evalAll(&.{y_bf});
         }
     }
     // 4. Quantized NAX tiers on G17: regnax16 (M=9), regnax32 (M=17 SPLITS=8 & M=33 SPLITS=4),
@@ -1040,26 +1038,28 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
     defer scope.end();
 
     const fast6 = @import("../fast6_dense.zig");
-    const k_words: c_int = 26; // fast6_g1_tables.wordsForK(128)
+    const tables = @import("../fast6_g1_tables.zig");
+    const k_words: c_int = @intCast(tables.wordsForK(128));
     if (fast6_head) {
         const mlp = @import("mistral5_mlp.zig");
-        // Dummy FAST6-G1 weight with N > 1024 so gemvG1W6A16 warms sushi_fast6_g1_gemv_bm1_w6a16 (t=1)
-        // and sushi_fast6_g1_gemv_w6a16 (t=2..rows_max) for smaller projections, plus t=9 to warm smat Y=f32.
-        const dw = try api.zeros(&.{ 1032, k_words }, .int32);
-        defer api.free(dw);
-        const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
-        defer api.free(dsc);
-        var t: c_int = 1;
-        while (t <= mlp.rows_max + 1) : (t += 1) {
-            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
-            defer api.free(x);
-            const y = try fast6.linearF32Out(s, x, dw, dsc);
-            defer api.free(y);
-            try api.evalAll(&.{y});
+        // Warm .splitk (N=1024, t=1..8), .gemv (N=1032, t=1..8), and .smat (t=9) for Y=f32.
+        for ([_]c_int{ 1024, 1032 }) |n_warm| {
+            const dw = try api.zeros(&.{ n_warm, k_words }, .int32);
+            defer api.free(dw);
+            const dsc = try api.zeros(&.{ 1, n_warm }, .float32);
+            defer api.free(dsc);
+            const max_t: c_int = if (n_warm == 1032) mlp.rows_max + 1 else mlp.rows_max;
+            var t: c_int = 1;
+            while (t <= max_t) : (t += 1) {
+                const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+                defer api.free(x);
+                const y = try fast6.linearF32Out(s, x, dw, dsc);
+                defer api.free(y);
+                try api.evalAll(&.{y});
+            }
         }
     }
-    // Non-NAX t=1 with N >= 12288 routes to sushi_fast6_g1_gemv_bm1_nr2_w6a16; precompile
-    // Y=f32 (LM head) and/or Y=bf16 (large trunk projections such as Nano 12288/18528, Flash 22528/30880).
+    // Non-NAX t=1 with N >= 12288 routes to sushi_fast6_g1_gemv_bm1_nr2_w6a16 (bit-exact with .gemv at t=2..8).
     const warm_large_head = fast6_head and c.vocab_size >= 12288;
     if (warm_large_head or fast6_large_trunk) {
         const dw = try api.zeros(&.{ 12288, k_words }, .int32);
@@ -1616,8 +1616,8 @@ pub const Model = struct {
     }
 
     /// Whether this loaded model supports the fused greedy argmax LM head.
-    /// `fast6_g1` (W6A16 `g1_dot`) matches `fast6_g1_sg8x8_w6a16__f32` for both 131072 and 262144 vocabs
-    /// (verified bit-exact greedy SHA across Flash & Nano STQ `c=1/4/8`);
+    /// `fast6_g1` uses `sushi_fast6_g1_greedy` (n=1) and `sushi_fast6_g1_greedy_multi` (n=2..8)
+    /// for both 131072 and 262144 vocabs with identical FP32 dot order across widths;
     /// `fast8` stays restricted to 262144 so 131072-vocab MXFP4 remains bit-exact on its W8A8 head.
     pub fn greedyHeadSupported(self: *const Model) bool {
         if (self.weights.output.hasLora()) return false;
@@ -1639,8 +1639,7 @@ pub const Model = struct {
     pub fn greedyVerifyEligible(self: *const Model, ctx: *const trunk.ForwardCtx, masked: bool, n: usize) bool {
         if (n == 0 or n > 8) return false;
         if (!ctx.argmax_only or ctx.want_logprobs or (masked and !ctx.allow_suppress)) return false;
-        if (!self.greedyHeadSupported()) return false;
-        return self.weights.output.mode == .fast8 or n == 1;
+        return self.greedyHeadSupported();
     }
 
     fn reserveForward(self: *Model, r: *Request, n: usize) !void {
@@ -1675,7 +1674,7 @@ pub const Model = struct {
         defer api.free(selected);
         if (mode == .hidden) return api.copyOwned(selected);
         const o = self.weights.output;
-        if (mode == .greedy_rows and self.greedyHeadSupported() and take <= 8 and (o.mode == .fast8 or take == 1)) {
+        if (mode == .greedy_rows and self.greedyHeadSupported() and take <= 8) {
             return if (o.mode == .fast6_g1)
                 try @import("../fast6_dense.zig").greedyArgmax(self.s, selected, o.weight, o.scales, suppress)
             else
@@ -2280,7 +2279,7 @@ test "mistral5 greedy head CPU gate" {
         try std.testing.expect(!m.greedyEnabled());
     }
 
-    // Verify greedyVerifyEligible gates (fast8 supports 1..8, fast6_g1 supports 1 only; respects argmax_only/logprobs/suppress).
+    // Verify greedyVerifyEligible gates (both fast8 and fast6_g1 support 1..8; respects argmax_only/logprobs/suppress).
     var ctx: trunk.ForwardCtx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     m.config.vocab_size = 262144;
     m.weights.output = .{ .weight = api.none, .mode = .fast8 };
@@ -2299,7 +2298,20 @@ test "mistral5 greedy head CPU gate" {
     ctx.want_logprobs = false;
     m.weights.output = .{ .weight = api.none, .mode = .fast6_g1 };
     try std.testing.expect(m.greedyVerifyEligible(&ctx, false, 1));
-    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 2));
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, false, 2));
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, false, 4));
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, false, 8));
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 0));
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 9));
+    ctx.want_logprobs = true;
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 4));
+    ctx.want_logprobs = false;
+    ctx.allow_suppress = false;
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, true, 4));
+    ctx.allow_suppress = true;
+    ctx.argmax_only = false;
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 4));
+    ctx.argmax_only = true;
 
     ctx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     try std.testing.expectEqual(Mode.last, headMode(&ctx, true, false));

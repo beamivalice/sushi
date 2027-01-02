@@ -1306,3 +1306,70 @@ test "mistral5 wide gate handles independent BF16 offsets and strided rows on fa
     defer api.free(y);
     for (try api.data(f32, y)) |v| try std.testing.expectEqual(@as(f32, 64), v);
 }
+
+test "mistral5 gateLogits and gateLogitsRouter row 0 is bit-exact across t=1..8" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x1743_6a7e);
+    const rng = prng.random();
+    const e: usize = 512;
+    const shapes = [_]usize{ 3072, 5632 };
+
+    for (shapes) |k| {
+        const w_buf = try a.alloc(u16, e * k);
+        defer a.free(w_buf);
+        const x_buf = try a.alloc(u16, 8 * k);
+        defer a.free(x_buf);
+        const b_buf = try a.alloc(f32, e);
+        defer a.free(b_buf);
+        for (w_buf) |*v| {
+            const bits: u32 = @bitCast((rng.float(f32) - 0.5) * 0.25);
+            v.* = @truncate(bits >> 16);
+        }
+        for (x_buf) |*v| {
+            const bits: u32 = @bitCast((rng.float(f32) - 0.5) * 2.0);
+            v.* = @truncate(bits >> 16);
+        }
+        for (b_buf) |*v| v.* = (rng.float(f32) - 0.5) * 0.01;
+        const w = try api.newData(w_buf.ptr, &.{ @intCast(e), @intCast(k) }, .bfloat16);
+        defer api.free(w);
+        const b = try api.newData(b_buf.ptr, &.{@intCast(e)}, .float32);
+        defer api.free(b);
+        const opts: RouteOpts = .{ .bias_on_score = true, .routed_scale = 3.16, .top_k = 10 };
+
+        var ref_logits: []u8 = &.{};
+        defer if (ref_logits.len > 0) a.free(ref_logits);
+        var ref_ids: []u32 = &.{};
+        defer if (ref_ids.len > 0) a.free(ref_ids);
+        var ref_weights: []u8 = &.{};
+        defer if (ref_weights.len > 0) a.free(ref_weights);
+
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 8 }) |t| {
+            const tu: usize = @intCast(t);
+            const x = try api.newData(x_buf[0 .. tu * k].ptr, &.{ t, @intCast(k) }, .bfloat16);
+            defer api.free(x);
+            const logits = try gateLogits(x, w);
+            defer api.free(logits);
+            const l0 = std.mem.sliceAsBytes((try api.data(f32, logits))[0..e]);
+            const routes = try gateLogitsRouter(x, w, b, opts);
+            defer for (routes) |arr| api.free(arr);
+            const r_ids = (try api.data(u32, routes[0]))[0..opts.top_k];
+            const r_w = std.mem.sliceAsBytes((try api.data(f32, routes[1]))[0..opts.top_k]);
+            if (t == 1) {
+                ref_logits = try a.dupe(u8, l0);
+                ref_ids = try a.dupe(u32, r_ids);
+                ref_weights = try a.dupe(u8, r_w);
+            } else {
+                try std.testing.expectEqualSlices(u8, ref_logits, l0);
+                try std.testing.expectEqualSlices(u32, ref_ids, r_ids);
+                try std.testing.expectEqualSlices(u8, ref_weights, r_w);
+            }
+        }
+    }
+}

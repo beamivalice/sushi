@@ -643,55 +643,39 @@ const GemvG1Plan = struct {
 };
 
 fn planGemvG1(nax: bool, input_dtype: mlx.mlx_dtype, rows: c_int, n: c_int, k: c_int) GemvG1Plan {
-    // Eight SIMD groups each need a first K=64 slice. The tile has no N tail.
-    // On NAX, small/medium N (<= 4096) for M=1..3 and deep-K M=1 shapes (N <= 5632, K >= N, K >= 4096)
-    // use 8-SG split-K (4 rows/TG, 256 threads, TG-staged FP16 LUT). Remaining M=1 shapes use 8-SG
-    // 1-row/SG `bm1_w6a16` (8 rows/TG, 256 threads, 2x SGs/core, contiguous 384B streams, TG-staged LUT).
-    const sg8x8_min_m = 2;
-    const splitk_n_limit: c_int = if (nax and rows <= 3) 4096 else 1024;
-    const use_splitk = n <= splitk_n_limit or
-        (nax and rows == 1 and n <= 5632 and k >= n and k >= 4096);
-    const use_sg8x8 = input_dtype == .bfloat16 and rows >= sg8x8_min_m and rows <= 8 and
-        k >= 8 * 64 and !use_splitk and @mod(n, 8) == 0 and nax;
-    const use_sg8x8_f16 = !nax and input_dtype != .float32 and rows >= 2 and rows <= 8 and k >= 4 * 64;
-    const sg8x8_f16_bn_tiles: c_int = if (n >= 4096) 2 else 1;
-    const sg8x8_f16_splits: c_int = if (n <= 2048 and k >= 8 * 64) 8 else 4;
-    const bm_v: c_int = @min(rows, 8);
-    const use_bm1_w6a16 = rows == 1 and !use_splitk;
-    const use_bm1_nr2 = !nax and use_bm1_w6a16 and n >= 12288;
-
-    const kind: GemvG1Kind = if (use_sg8x8)
-        .sg8x8
-    else if (use_sg8x8_f16)
-        .sg8x8_f16
-    else if (use_bm1_nr2)
-        .bm1_nr2
-    else if (use_bm1_w6a16)
-        .bm1
-    else if (use_splitk)
-        .splitk
-    else
-        .gemv;
-
-    const threads: c_int = switch (kind) {
-        .sg8x8, .bm1, .bm1_nr2 => 256,
-        .sg8x8_f16 => sg8x8_f16_splits * 32,
-        .splitk => if (bm_v <= 3) 256 else 128,
-        .gemv => 128,
-    };
-    const rows_per_tg: i64 = switch (kind) {
-        .sg8x8, .bm1, .gemv => 8,
-        .sg8x8_f16 => @as(i64, sg8x8_f16_bn_tiles) * 8,
-        .bm1_nr2 => 16,
-        .splitk => 4,
-    };
+    // Keep GEMV FP32 reduction order strictly invariant across rows=1..8 so greedy verify matches serial decode.
+    // On both NAX and non-NAX, narrow shapes (N <= 1024) share 8-SG `splitk` (uniform NSG=8 across BM_V=1..8).
+    // On NAX BF16 with N > 1024, N % 8 == 0, and K >= 512 and (K <= 4096 or N <= 4096) (Nano trunk incl. down_proj),
+    // share native `sg8x8` MMA. For remaining N > 1024 shapes (Flash trunk/head), non-NAX uses `bm1_nr2` at M=1,
+    // N >= 12288 (bit-exact with `gemv` at M=2..8, zero BF16->FP16 narrowing); all others share 8-SG `gemv`.
+    if (n <= 1024) {
+        return .{
+            .kind = .splitk,
+            .bm_v = @min(rows, 8),
+            .threads = 256,
+            .rows_per_tg = 4,
+            .sg8x8_f16_splits = 4,
+            .sg8x8_f16_bn_tiles = 1,
+        };
+    }
+    if (nax and input_dtype == .bfloat16 and @mod(n, 8) == 0 and k >= 512 and (k <= 4096 or n <= 4096)) {
+        return .{
+            .kind = .sg8x8,
+            .bm_v = 8,
+            .threads = 256,
+            .rows_per_tg = 8,
+            .sg8x8_f16_splits = 4,
+            .sg8x8_f16_bn_tiles = 1,
+        };
+    }
+    const use_bm1_nr2 = !nax and rows == 1 and n >= 12288;
     return .{
-        .kind = kind,
-        .bm_v = bm_v,
-        .threads = threads,
-        .rows_per_tg = rows_per_tg,
-        .sg8x8_f16_splits = sg8x8_f16_splits,
-        .sg8x8_f16_bn_tiles = sg8x8_f16_bn_tiles,
+        .kind = if (use_bm1_nr2) .bm1_nr2 else .gemv,
+        .bm_v = @min(rows, 8),
+        .threads = 256,
+        .rows_per_tg = if (use_bm1_nr2) 16 else 8,
+        .sg8x8_f16_splits = 4,
+        .sg8x8_f16_bn_tiles = 1,
     };
 }
 
@@ -2938,46 +2922,182 @@ test "fast6_dense: non-NAX BM_V=1 NR2 parity across bf16/f16/f32, bf16->f32, and
     }
 }
 
-test "fast6_dense: planGemvG1 NAX and non-NAX routing across narrow, deep-K, warmup, and wide shapes" {
-    // NAX M=1 narrow & deep-K shapes -> 8-SG split-K (256 threads, 4 rows/TG).
-    for ([_][2]c_int{ .{ 1536, 5632 }, .{ 3584, 5632 }, .{ 4608, 5632 }, .{ 5632, 11264 }, .{ 576, 7168 }, .{ 1536, 7168 } }) |nk| {
-        const p = planGemvG1(true, .bfloat16, 1, nk[0], nk[1]);
-        try testing.expectEqual(GemvG1Kind.splitk, p.kind);
-        try testing.expectEqual(@as(c_int, 256), p.threads);
-        try testing.expectEqual(@as(i64, 4), p.rows_per_tg);
+test "fast6_dense: planGemvG1 NAX and non-NAX routing is width-invariant across rows=1..8" {
+    // NAX narrow (N <= 1024) shapes share 8-SG splitk across rows=1..8.
+    for ([_][2]c_int{ .{ 24, 3072 }, .{ 72, 3072 }, .{ 768, 3072 }, .{ 1024, 3072 } }) |nk| {
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |r| {
+            const p = planGemvG1(true, .bfloat16, r, nk[0], nk[1]);
+            try testing.expectEqual(GemvG1Kind.splitk, p.kind);
+            try testing.expectEqual(@as(c_int, 256), p.threads);
+            try testing.expectEqual(@as(i64, 4), p.rows_per_tg);
+        }
     }
-    // NAX M=1 short-K medium-N & large-N shapes + warmFast6NaxPipelines (4104, 768) -> 8-SG bm1 (256 threads, 8 rows/TG).
-    for ([_][2]c_int{ .{ 4104, 768 }, .{ 5632, 1280 }, .{ 5632, 1536 }, .{ 5632, 3584 }, .{ 5632, 4096 }, .{ 7168, 5632 }, .{ 11264, 5632 }, .{ 15440, 5632 }, .{ 262144, 5632 } }) |nk| {
-        const p = planGemvG1(true, .bfloat16, 1, nk[0], nk[1]);
-        try testing.expectEqual(GemvG1Kind.bm1, p.kind);
-        try testing.expectEqual(@as(c_int, 256), p.threads);
-        try testing.expectEqual(@as(i64, 8), p.rows_per_tg);
+    // NAX BF16 N > 1024, N % 8 == 0, K >= 512 and (K <= 4096 or N <= 4096) shapes share native sg8x8 across rows=1..8.
+    for ([_][2]c_int{ .{ 1536, 5632 }, .{ 3072, 3072 }, .{ 3072, 4096 }, .{ 3072, 12288 }, .{ 4096, 3072 }, .{ 4608, 3072 }, .{ 5632, 768 }, .{ 12288, 3072 }, .{ 18528, 3072 } }) |nk| {
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |r| {
+            const p = planGemvG1(true, .bfloat16, r, nk[0], nk[1]);
+            try testing.expectEqual(GemvG1Kind.sg8x8, p.kind);
+            try testing.expectEqual(@as(c_int, 8), p.bm_v);
+            try testing.expectEqual(@as(c_int, 256), p.threads);
+            try testing.expectEqual(@as(i64, 8), p.rows_per_tg);
+        }
     }
-    // NAX M=2..3 N <= 4096 -> 8-SG split-K (256 threads); M=2..8 N > 4096 (incl. warmup 4104x768) -> sg8x8 unchanged.
-    for ([_]c_int{ 2, 3 }) |r| {
-        const p_sk = planGemvG1(true, .bfloat16, r, 3584, 5632);
-        try testing.expectEqual(GemvG1Kind.splitk, p_sk.kind);
-        try testing.expectEqual(@as(c_int, 256), p_sk.threads);
-        const p_sg = planGemvG1(true, .bfloat16, r, 4104, 768);
-        try testing.expectEqual(GemvG1Kind.sg8x8, p_sg.kind);
-        try testing.expectEqual(@as(c_int, 256), p_sg.threads);
+    // NAX (K > 4096 and N > 4096), K < 512, N % 8 != 0, or non-BF16 shapes share 8-SG 1-row/SG gemv across rows=1..8.
+    for ([_][2]c_int{ .{ 4104, 128 }, .{ 4105, 768 }, .{ 5632, 5632 }, .{ 5632, 11264 }, .{ 15440, 5632 }, .{ 262144, 5632 } }) |nk| {
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |r| {
+            const p = planGemvG1(true, .bfloat16, r, nk[0], nk[1]);
+            try testing.expectEqual(GemvG1Kind.gemv, p.kind);
+            try testing.expectEqual(@as(c_int, 256), p.threads);
+            try testing.expectEqual(@as(i64, 8), p.rows_per_tg);
+        }
     }
-    // NAX M=4 N <= 1024 -> 4-SG split-K (128 threads); M=4 N > 1024 -> sg8x8 (or gemv when K < 512).
-    const p_m4_sk = planGemvG1(true, .bfloat16, 4, 1024, 5632);
-    try testing.expectEqual(GemvG1Kind.splitk, p_m4_sk.kind);
-    try testing.expectEqual(@as(c_int, 128), p_m4_sk.threads);
-    const p_m4_warm = planGemvG1(true, .bfloat16, 4, 1032, 128);
-    try testing.expectEqual(GemvG1Kind.gemv, p_m4_warm.kind);
-    try testing.expectEqual(@as(c_int, 128), p_m4_warm.threads);
-    // Non-NAX M=1 preserves splitk (N <= 1024), bm1 (1024 < N < 12288), and bm1_nr2 (N >= 12288).
-    try testing.expectEqual(GemvG1Kind.splitk, planGemvG1(false, .bfloat16, 1, 1024, 5632).kind);
-    try testing.expectEqual(GemvG1Kind.bm1, planGemvG1(false, .bfloat16, 1, 5632, 5632).kind);
-    try testing.expectEqual(GemvG1Kind.bm1_nr2, planGemvG1(false, .bfloat16, 1, 15440, 5632).kind);
-    // Non-NAX M=2..8 keeps bf16/f16 on sg8x8_f16, while f32 avoids FP16 narrowing via splitk/gemv.
-    try testing.expectEqual(GemvG1Kind.splitk, planGemvG1(false, .float32, 3, 512, 2048).kind);
-    try testing.expectEqual(GemvG1Kind.gemv, planGemvG1(false, .float32, 3, 2048, 512).kind);
-    try testing.expectEqual(GemvG1Kind.sg8x8_f16, planGemvG1(false, .bfloat16, 3, 512, 2048).kind);
-    try testing.expectEqual(GemvG1Kind.sg8x8_f16, planGemvG1(false, .float16, 3, 2048, 512).kind);
+    for ([_]mlx.mlx_dtype{ .float16, .float32 }) |dt| {
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |r| {
+            const p = planGemvG1(true, dt, r, 3072, 3072);
+            try testing.expectEqual(GemvG1Kind.gemv, p.kind);
+            try testing.expectEqual(@as(c_int, 256), p.threads);
+            try testing.expectEqual(@as(i64, 8), p.rows_per_tg);
+        }
+    }
+    // Non-NAX N <= 1024 shares 8-SG splitk across rows=1..8 regardless of dtype.
+    for ([_][2]c_int{ .{ 512, 2048 }, .{ 1024, 5632 } }) |nk| {
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+            for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |r| {
+                const p = planGemvG1(false, dt, r, nk[0], nk[1]);
+                try testing.expectEqual(GemvG1Kind.splitk, p.kind);
+                try testing.expectEqual(@as(c_int, 256), p.threads);
+                try testing.expectEqual(@as(i64, 4), p.rows_per_tg);
+            }
+        }
+    }
+    // Non-NAX 1024 < N < 12288 shares gemv across rows=1..8 (zero BF16->FP16 narrowing).
+    for ([_][2]c_int{ .{ 2048, 512 }, .{ 5632, 5632 } }) |nk| {
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+            for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |r| {
+                const p = planGemvG1(false, dt, r, nk[0], nk[1]);
+                try testing.expectEqual(GemvG1Kind.gemv, p.kind);
+                try testing.expectEqual(@as(c_int, 256), p.threads);
+                try testing.expectEqual(@as(i64, 8), p.rows_per_tg);
+            }
+        }
+    }
+    // Non-NAX N >= 12288 uses bm1_nr2 at M=1 (bit-exact with gemv at M=2..8).
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+        const p1 = planGemvG1(false, dt, 1, 12288, 512);
+        try testing.expectEqual(GemvG1Kind.bm1_nr2, p1.kind);
+        try testing.expectEqual(@as(c_int, 256), p1.threads);
+        try testing.expectEqual(@as(i64, 16), p1.rows_per_tg);
+        for ([_]c_int{ 2, 3, 4, 5, 6, 7, 8 }) |r| {
+            const p = planGemvG1(false, dt, r, 12288, 512);
+            try testing.expectEqual(GemvG1Kind.gemv, p.kind);
+            try testing.expectEqual(@as(c_int, 256), p.threads);
+            try testing.expectEqual(@as(i64, 8), p.rows_per_tg);
+        }
+    }
+}
+
+test "fast6_dense: FAST6-G1 linear/linearF32Out/greedyArgmax row 0 is bit-exact across rows=1..8" {
+    try @import("tensor/api.zig").requireGpu();
+    const device = @import("sushi_device");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const al = testing.allocator;
+
+    const shapes = [_]struct { n: usize, k: usize }{
+        // .splitk on NAX & non-NAX (N <= 1024)
+        .{ .n = 24, .k = 3072 },
+        .{ .n = 768, .k = 3072 },
+        // .sg8x8 on NAX BF16 (N > 1024, N % 8 == 0, 512 <= K <= 4096); .gemv on non-NAX
+        .{ .n = 3072, .k = 3072 },
+        .{ .n = 5632, .k = 768 },
+        // .gemv (8-SG TG-LUT 1-row/SG) on NAX & non-NAX (K > 4096 or K < 512)
+        .{ .n = 5632, .k = 5632 },
+        .{ .n = 4104, .k = 128 },
+        // Non-NAX .bm1_nr2 (M=1) vs .gemv (M=2..8)
+        .{ .n = 12288, .k = 512 },
+    };
+    const profiles = [_]struct { nax: bool }{
+        .{ .nax = true },
+        .{ .nax = false },
+    };
+    for (profiles) |prof| {
+        if (prof.nax and !nax_gate.verifyQmmNaxAvailable()) continue;
+        const dev_scope = if (prof.nax) null else device.withProfile(.from("applegpu_g13s", device.Os.parse("26.4"), false));
+        defer if (dev_scope) |ds| ds.end();
+        for (shapes, 0..) |sh, si| {
+            const wt = try makeSyntheticFast6G1Weight(al, sh.n, sh.k, 0x1743 + si);
+            defer wt.deinit(al);
+            const inp8 = try makeSyntheticInput(al, s, &.{ 8, @intCast(sh.k) }, .bfloat16, 0x2743 + si);
+            defer {
+                _ = mlx.mlx_array_free(inp8.arr);
+                al.free(inp8.f32_host);
+            }
+            var ref_bf_bytes: []u8 = &.{};
+            defer if (ref_bf_bytes.len > 0) al.free(ref_bf_bytes);
+            var ref_f32_bytes: []u8 = &.{};
+            defer if (ref_f32_bytes.len > 0) al.free(ref_f32_bytes);
+            for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |r| {
+                const ru: usize = @intCast(r);
+                const x_r = try mlx.newData(inp8.f32_host[0 .. ru * sh.k].ptr, &.{ r, @intCast(sh.k) }, .float32);
+                defer _ = mlx.mlx_array_free(x_r);
+                var x_bf = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x_bf);
+                try mlx.check(mlx.mlx_astype(&x_bf, x_r, .bfloat16, s));
+
+                const y_bf = try linear(s, x_bf, wt.w_arr, wt.sc_arr, .zero);
+                defer _ = mlx.mlx_array_free(y_bf);
+                const y_f32 = try linearF32Out(s, x_bf, wt.w_arr, wt.sc_arr);
+                defer _ = mlx.mlx_array_free(y_f32);
+                try mlx.check(mlx.mlx_array_eval(y_bf));
+                try mlx.check(mlx.mlx_array_eval(y_f32));
+
+                const bf_data = mlx.mlx_array_data_bfloat16(y_bf).?;
+                const f32_data = mlx.mlx_array_data_float32(y_f32).?;
+                const row_bf = std.mem.sliceAsBytes(bf_data[0..sh.n]);
+                const row_f32 = std.mem.sliceAsBytes(f32_data[0..sh.n]);
+                if (r == 1) {
+                    ref_bf_bytes = try al.dupe(u8, row_bf);
+                    ref_f32_bytes = try al.dupe(u8, row_f32);
+                } else {
+                    try testing.expectEqualSlices(u8, ref_bf_bytes, row_bf);
+                    try testing.expectEqualSlices(u8, ref_f32_bytes, row_f32);
+                }
+            }
+        }
+    }
+
+    // greedyArgmax (sushi_fast6_g1_greedy vs sushi_fast6_g1_greedy_multi): row-0 ID exact across rows=1..8.
+    const vocab: usize = 131072;
+    const k_head: usize = 128;
+    const wt_head = try makeSyntheticFast6G1Weight(al, vocab, k_head, 0x3743);
+    defer wt_head.deinit(al);
+    const inp_h = try makeSyntheticInput(al, s, &.{ 8, @intCast(k_head) }, .bfloat16, 0x4743);
+    defer {
+        _ = mlx.mlx_array_free(inp_h.arr);
+        al.free(inp_h.f32_host);
+    }
+    var ref_id: u32 = 0;
+    for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |r| {
+        const ru: usize = @intCast(r);
+        const x_r = try mlx.newData(inp_h.f32_host[0 .. ru * k_head].ptr, &.{ r, @intCast(k_head) }, .float32);
+        defer _ = mlx.mlx_array_free(x_r);
+        var x_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_bf);
+        try mlx.check(mlx.mlx_astype(&x_bf, x_r, .bfloat16, s));
+        const ids = try greedyArgmax(s, x_bf, wt_head.w_arr, wt_head.sc_arr, null);
+        defer _ = mlx.mlx_array_free(ids);
+        try mlx.check(mlx.mlx_array_eval(ids));
+        const got_id = mlx.mlx_array_data_uint32(ids).?[0];
+        if (r == 1) {
+            ref_id = got_id;
+        } else {
+            try testing.expectEqual(ref_id, got_id);
+        }
+    }
 }
 
 test "fast6_dense: K_OFFSET metallib bindings resolve omitted and explicit grain offsets" {

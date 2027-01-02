@@ -253,8 +253,8 @@ fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding:
 /// Minimum already-warmed FAST6-G1 output width covering the trailing 512 KV rows of `qkv_proj`.
 /// Keeps `mtp.prime` off the wasted Q rows (8,192/8,704 on Flash) without introducing unwarmed PSOs:
 /// - NAX `t <= 3`: `512` hits pre-warmed `splitk` (`BM_V = 1..3`); `t >= 9`: `512` hits pre-warmed `regnax`/`tgnax`.
-/// - NAX `4 <= t <= 8`: `1088` (`> 1024`, multiple of 64) hits pre-warmed `sg8x8` / `gemv_w6a16`.
-/// - Non-NAX `t <= 8`: `1088` hits pre-warmed `gemv_bm1` / `sg8x8_f16`; `t >= 9`: `512` hits pre-warmed `smat`/dequant.
+/// - NAX `4 <= t <= 8`: `1088` (`> 1024`, multiple of 64) hits pre-warmed `sg8x8` (`K >= 512 and (K <= 4096 or N <= 4096)`) / `gemv_w6a16`.
+/// - Non-NAX `t <= 8`: `1088` hits pre-warmed `gemv_w6a16`; `t >= 9`: `512` hits pre-warmed `smat`/dequant.
 fn primeKvTailWidth(n_total: c_int, t: c_int, nax: bool) c_int {
     const want: c_int = if (t >= 9 or (nax and t <= 3)) 512 else 1088;
     return @min(n_total, want);
