@@ -1838,6 +1838,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const first = self.last_store_id orelse return out;
             var pieces: usize = 1;
             while (out == .partial and pieces < disk_placement.MAX_FLUSH_PIECES) : (pieces += 1) {
+                if (index.entryPoisoned(self, first)) break;
                 const before = storeProgress(self, first) orelse break;
                 out = try appendCommitWithSpecBounded(self, p, s, self.max_flush_bytes);
                 // A piece that landed nothing, or an entry the budget evicted, ends the flush.
@@ -2770,6 +2771,16 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 for (pairs.items) |pr| {
                     if (pr.pos > safe_top and pointSafeForPrune(self, id, dir_rel, pr.pos)) safe_top = pr.pos;
                 }
+                // Preserve existing RAM-held points on `id` that `ssmTargetPositions` dropped while no safe
+                // replacement has landed above them yet, so `deleteSupersededSsmFiles` cannot drop them early.
+                for (old_positions, old_bytes) |op, ob| {
+                    if (op >= safe_top and index.heldIndex(self, id, op) != null) {
+                        const in_pairs = for (pairs.items) |pr| {
+                            if (pr.pos == op) break true;
+                        } else false;
+                        if (!in_pairs) try pairs.append(self.allocator, .{ .pos = op, .bytes = ob });
+                    }
+                }
                 pruneExtendedHeld(self, id, safe_top, &pairs, tokens, has_tools, config, media);
             }
 
@@ -3093,6 +3104,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             try self.held.ensureUnusedCapacity(self.allocator, 1);
             try pairs.ensureUnusedCapacity(self.allocator, 1);
             if (pos < top) {
+                var forked_parents: prefix_policy.ForkedHeldParents = .{};
+                for (self.held.items) |h| {
+                    if ((h.id == id and h.pos == pos) or index.restoringPos(self, h.id) == h.pos) continue;
+                    if (h.id != id and h.pos < pos and heldMatchFor(self, h, id, tokens, has_tools, config, media) == .extended) {
+                        forked_parents.record(h.id, h.pos);
+                    }
+                }
                 var i: usize = 0;
                 while (i < self.held.items.len) {
                     const h = self.held.items[i];
@@ -3100,7 +3118,11 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                         i += 1;
                         continue;
                     }
-                    if (!(h.id == id and h.pos == pos) and h.pos < pos and heldMatchFor(self, h, id, tokens, has_tools, config, media) == .extended) {
+                    const match = heldMatchFor(self, h, id, tokens, has_tools, config, media);
+                    const superseded = !(h.id == id and h.pos == pos) and h.pos < pos and match == .extended;
+                    const superseded_fork_tip = match == .none and forked_parents.isSupersededTip(h.id, h.pos) and
+                        heldDivergedFor(self, h, id, tokens, has_tools, config, media);
+                    if (superseded or superseded_fork_tip) {
                         if (h.id == id) {
                             for (pairs.items, 0..) |pr, j| if (pr.pos == h.pos) {
                                 _ = pairs.orderedRemove(j);

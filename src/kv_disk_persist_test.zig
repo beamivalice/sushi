@@ -3721,7 +3721,10 @@ test "kv_disk_persist: donor RAM-held checkpoint survives failed extending commi
     const donor_id = tier.entries.items[0].id;
     try testing.expect(tier.heldIndex(donor_id, 700) != null);
 
-    // Extending fork writes on-grid checkpoint 1024; inject a write failure on s0001024.safetensors.
+    // Extending fork writes on-grid checkpoint 1024; hold the writer so s0001024.safetensors stays
+    // pending throughout the commit and fails strictly on drainWriter().
+    tier.writer.?.setPaused(true);
+    defer if (tier.writer) |w| w.setPaused(false);
     tier.writer.?.injectFailure("s0001024.safetensors", .write);
     defer tier.writer.?.injectFailure(null, .write);
     var cp_grid = try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 1024, s);
@@ -3734,6 +3737,7 @@ test "kv_disk_persist: donor RAM-held checkpoint survives failed extending commi
         .has_tools = false,
         .ssm_checkpoints = &.{cp_grid},
     }, s, .{});
+    tier.writer.?.setPaused(false);
     tier.drainWriter();
 
     try testing.expect(tier.heldIndex(donor_id, 700) != null);

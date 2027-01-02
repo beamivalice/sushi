@@ -211,13 +211,20 @@ test "hy4 M-RoPE follows the slot across a restored seat and cold reset, never t
     const a = std.testing.allocator;
     const m = try a.create(hy4_model.Model);
     defer a.destroy(m);
+    const null_arr: api.Arr = .{ .ctx = null };
+    m.* = .{
+        .gpa = a,
+        .config = .{ .indexer = .{ .group = 1 } },
+        .s = api.stream(),
+        .embed = null_arr,
+        .lm_head = null_arr,
+        .final_norm = null_arr,
+        .head_mix = .{ .fn_ = null_arr, .base = null_arr, .scale = null_arr },
+    };
     m.seats = try a.alloc(hy4_model.Model.Seat, 1);
     defer a.free(m.seats);
     const seat = &m.seats[0];
     seat.* = .{ .req = .{ .pos = 2 } };
-    m.seat_clock = 0;
-    m.bound = null;
-    m.engram_ahead = null;
     const r = try a.create(hy4_model.Request);
     defer a.destroy(r);
     r.* = try hy4_model.Request.init(a, 0);
