@@ -95,6 +95,16 @@ pub fn spawnDetached(argv: []const [*:0]const u8, keep_stderr: bool) SpawnError!
     return spawnDetachedWithStderr(argv, keep_stderr, null);
 }
 
+extern "c" fn posix_spawnattr_setsigdefault(attr: *std.c.posix_spawnattr_t, sigdefault: *const std.c.sigset_t) c_int;
+
+// sushibar ignores SIGTERM/SIGINT for GCD signal delivery; reset children so they stay interruptible.
+fn defaultTermSignals(attr: *std.c.posix_spawnattr_t) bool {
+    var sigs = std.posix.sigemptyset();
+    std.posix.sigaddset(&sigs, .TERM);
+    std.posix.sigaddset(&sigs, .INT);
+    return posix_spawnattr_setsigdefault(attr, &sigs) == 0;
+}
+
 /// Starts `argv` in a new session; when `stderr_path` is set, fd 2 writes to that file (truncated) so
 /// startup CLI-parse refusals can be surfaced to the user instead of disappearing into `/dev/null`.
 pub fn spawnDetachedWithStderr(argv: []const [*:0]const u8, keep_stderr: bool, stderr_path: ?[*:0]const u8) SpawnError!i32 {
@@ -108,7 +118,8 @@ pub fn spawnDetachedWithStderr(argv: []const [*:0]const u8, keep_stderr: bool, s
     defer _ = std.c.posix_spawnattr_destroy(&attr);
     if (std.c.posix_spawn_file_actions_init(&actions) != 0) return error.SpawnFailed;
     defer _ = std.c.posix_spawn_file_actions_destroy(&actions);
-    if (std.c.posix_spawnattr_setflags(&attr, .{ .SETSID = true, .CLOEXEC_DEFAULT = true }) != 0) return error.SpawnFailed;
+    if (!defaultTermSignals(&attr)) return error.SpawnFailed;
+    if (std.c.posix_spawnattr_setflags(&attr, .{ .SETSID = true, .CLOEXEC_DEFAULT = true, .SETSIGDEF = true }) != 0) return error.SpawnFailed;
 
     const o_rdwr: std.c.O = .{ .ACCMODE = .RDWR };
     const o_wr: std.c.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
@@ -215,13 +226,13 @@ fn scanPidListeners(pid: i32, out: []logic.Listener, n: *usize, stack: []FdInfo,
     const max_fds: usize = 1 << 20;
     var cur: []FdInfo = heap.* orelse stack;
     var fds: []const FdInfo = &.{};
-    for (0..6) |_| {
+    for (0..6) |attempt| {
         const cap_bytes: c_int = @intCast(cur.len * @sizeOf(FdInfo));
         const got = proc_pidinfo(pid, proc_pidlistfds, 0, cur.ptr, cap_bytes);
         if (got <= 0) return;
         const got_usize: usize = @intCast(got);
         fds = cur[0 .. got_usize / @sizeOf(FdInfo)];
-        if (got_usize < @as(usize, @intCast(cap_bytes)) or cur.len >= max_fds) break;
+        if (got_usize < @as(usize, @intCast(cap_bytes)) or cur.len >= max_fds or attempt == 5) break;
         const est = proc_pidinfo(pid, proc_pidlistfds, 0, null, 0);
         const est_fds: usize = if (est > 0) (@as(usize, @intCast(est)) + @sizeOf(FdInfo) - 1) / @sizeOf(FdInfo) else 0;
         const next_len = @min(@max(cur.len * 2, est_fds + est_fds / 4 + 64), max_fds);
@@ -360,7 +371,8 @@ pub fn runCapture(argv: []const [*:0]const u8, out_path: [*:0]const u8) ?u8 {
     var attr: std.c.posix_spawnattr_t = undefined;
     if (std.c.posix_spawnattr_init(&attr) != 0) return null;
     defer _ = std.c.posix_spawnattr_destroy(&attr);
-    _ = std.c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true });
+    if (!defaultTermSignals(&attr)) return null;
+    if (std.c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true, .SETSIGDEF = true }) != 0) return null;
     var pid: std.c.pid_t = 0;
     if (std.c.posix_spawn(&pid, argv[0], &actions, &attr, &args, std.c.environ) != 0) return null;
     var status: c_int = 0;
@@ -392,7 +404,8 @@ pub fn execReplace(argv: []const [*:0]const u8) void {
     var attr: std.c.posix_spawnattr_t = undefined;
     if (std.c.posix_spawnattr_init(&attr) != 0) return;
     defer _ = std.c.posix_spawnattr_destroy(&attr);
-    _ = std.c.posix_spawnattr_setflags(&attr, .{ .SETEXEC = true, .CLOEXEC_DEFAULT = true });
+    if (!defaultTermSignals(&attr)) return;
+    if (std.c.posix_spawnattr_setflags(&attr, .{ .SETEXEC = true, .CLOEXEC_DEFAULT = true, .SETSIGDEF = true }) != 0) return;
     var pid: std.c.pid_t = 0;
     _ = std.c.posix_spawn(&pid, argv[0], &actions, &attr, &args, std.c.environ);
 }
@@ -583,6 +596,44 @@ test "spawnDetached: the program leads a session of its own, with the arguments 
     var args: [args_cap]u8 = undefined;
     const got = argsOfPid(pid, &args).?;
     try std.testing.expect(std.mem.indexOf(u8, got, "/bin/sleep\x0030\x00") != null);
+}
+
+test "spawnDetached and runCapture: reset ignored SIGTERM and SIGINT to default" {
+    const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var old_term: std.posix.Sigaction = undefined;
+    var old_int: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.TERM, &ign, &old_term);
+    std.posix.sigaction(.INT, &ign, &old_int);
+    defer {
+        std.posix.sigaction(.TERM, &old_term, null);
+        std.posix.sigaction(.INT, &old_int, null);
+    }
+
+    try std.testing.expectEqual(@as(?u8, 0), runCapture(&.{
+        "/usr/bin/perl",
+        "-e",
+        "exit(($SIG{TERM} // '') eq 'IGNORE' || ($SIG{INT} // '') eq 'IGNORE' ? 1 : 0)",
+    }, "/dev/null"));
+
+    const pid = try spawnDetached(&.{ "/bin/sleep", "30" }, false);
+    var reaped = false;
+    defer if (!reaped) {
+        kill(pid);
+        _ = std.c.waitpid(pid, null, 0);
+    };
+    terminate(pid);
+    var status: c_int = 0;
+    for (0..200) |_| {
+        const got = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (got == pid) {
+            reaped = true;
+            break;
+        }
+        std.Io.sleep(std.testing.io, .fromMilliseconds(10), .real) catch {};
+    }
+    try std.testing.expect(reaped);
+    const bits: u32 = @bitCast(status);
+    try std.testing.expectEqual(@as(u32, @intCast(@backingInt(std.posix.SIG.TERM))), bits & 0x7f);
 }
 
 test "realPath: a Homebrew bin symlink resolves into the keg, where the sibling sushi and the Cellar check live" {

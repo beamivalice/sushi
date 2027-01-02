@@ -2141,6 +2141,8 @@ test "applicationWillTerminate flushes pending preset save and removes sushibar.
     try std.testing.expect(presets_view.savePendingForTest());
 
     cleanupOnExit(std.fs.path.basename(self_exe));
+    // Re-running cleanup matches quit() followed by applicationWillTerminate:.
+    cleanupOnExit(std.fs.path.basename(self_exe));
     try std.testing.expect(!presets_view.savePendingForTest());
     try std.testing.expectEqual(@as(usize, 1), Rec.changes);
     if (std.Io.Dir.cwd().openFile(io, pid_path, .{})) |f| {

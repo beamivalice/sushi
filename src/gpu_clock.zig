@@ -333,6 +333,12 @@ test "gpu_clock: a sampler releases its notify token on stop" {
     const notify_test = struct {
         extern "c" fn notify_is_valid_token(token: c_int) c_int;
     };
+    // Warm IOReport/XPC once so its first-use notify tokens do not land between `before` and `after`.
+    const warm = Sampler.startEvery(testing.allocator, testing.io, 10) catch return;
+    const warm_ok = warm.waitFirst(5000);
+    warm.stop();
+    try testing.expect(warm_ok);
+
     var before: c_int = 0;
     try testing.expectEqual(@as(u32, 0), notify_register_check("com.apple.system.thermalpressurelevel", &before));
     defer _ = notify_cancel(before);
