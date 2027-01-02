@@ -1746,6 +1746,22 @@ async function main() {
       await context.close();
     }
     {
+      // `isDark()` must honor `day` and `night` theme values in addition to `light` and `dark`.
+      const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'src', 'webui', 'js', 'dashboard.js'), 'utf8');
+      const line = src.split('\n').find((l) => l.startsWith('const isDark = '));
+      assert.ok(line, 'isDark helper present in dashboard.js');
+      const evalIsDark = (theme, prefersDark) => new Function('document', 'window', `${line}; return isDark();`)(
+        { documentElement: { dataset: { theme } } },
+        { matchMedia: () => ({ matches: prefersDark }) },
+      );
+      assert.equal(evalIsDark('night', false), true);
+      assert.equal(evalIsDark('dark', false), true);
+      assert.equal(evalIsDark('day', true), false);
+      assert.equal(evalIsDark('light', true), false);
+      assert.equal(evalIsDark('system', true), true);
+      assert.equal(evalIsDark('system', false), false);
+    }
+    {
       // Compact is the default: the essentials are visible, the detailed cards are not, and the header toggle flips it.
       const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'compact' });
       await page.waitForFunction(() => /Live/.test(document.getElementById('dashStatus').textContent));
