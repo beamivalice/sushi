@@ -1238,6 +1238,20 @@ pub const Pool = struct {
 
     // ---------------------------------------------------------------- tail frames
 
+    /// Removes any existing table entry for `key` other than `except` before inserting a new key.
+    fn detachKeyLocked(self: *Pool, key: PageKey, except: u32) void {
+        while (self.tableFind(key)) |pos| {
+            const existing = self.table[pos];
+            if (existing == except) break;
+            if (self.slabs[existing].state == .pinned_tail) {
+                // Keep tail state/owner intact so its holder can still retag, seal, or release it.
+                self.unhash(existing);
+            } else {
+                self.dropLocked(existing);
+            }
+        }
+    }
+
     /// A permanently pinned in-pool frame for the active page of `(req_slot, layer)`: never evicted, not in the
     /// LRU, written in place by the append path. It leaves via `sealTail`, `retagTail` or `releaseTail`.
     pub fn allocTail(self: *Pool, key: PageKey) Error!SlabId {
@@ -1245,6 +1259,7 @@ pub const Pool = struct {
         defer self.unlock();
         var evicted: ?PageKey = null;
         const id = try self.takeSlab(&evicted, .prefill, key.layer);
+        self.detachKeyLocked(key, id);
         self.arm(id, key, .pinned_tail);
         return SlabId.fromInt(id);
     }
@@ -1257,7 +1272,18 @@ pub const Pool = struct {
         const raw = id.raw();
         const s = &self.slabs[raw];
         std.debug.assert(s.state == .pinned_tail);
+        const prev = s.pin_count.fetchSub(1, .acq_rel);
+        std.debug.assert(prev > 0);
         s.state = .resident;
+        if (!s.in_hash) {
+            // Detached by a superseding tail key: drop instead of flushing stale bytes over the newer key.
+            if (prev == 1) {
+                self.freeSlab(raw);
+            } else {
+                self.dropLocked(raw);
+            }
+            return;
+        }
         s.dirty = true;
         s.hit_count = 0;
         s.prefetched = false;
@@ -1267,8 +1293,6 @@ pub const Pool = struct {
         }
         self.probPushHead(raw);
         self.dirtyPushTail(raw);
-        const prev = s.pin_count.fetchSub(1, .acq_rel);
-        std.debug.assert(prev > 0);
     }
 
     /// Re-keys a tail frame after a rollback moved the active page (the frame's bytes are rewritten by the caller).
@@ -1280,6 +1304,7 @@ pub const Pool = struct {
         std.debug.assert(s.state == .pinned_tail);
         self.unhash(raw);
         self.ownerUnlink(raw);
+        self.detachKeyLocked(new_key, raw);
         s.key = new_key;
         self.tableInsert(raw);
         self.ownerLink(raw);
@@ -2565,5 +2590,66 @@ test "pool: invalidatePage drops only target page and preserves dirty neighbors 
     // Pinned tail is never dropped by invalidatePage.
     try testing.expectEqual(@as(u32, 0), p.invalidatePage(0, 1, 0, 3));
     try testing.expect(p.isResident(pk(0, 0, 1, 3)));
+    try p.verify();
+}
+
+test "pool: allocTail and retagTail never leave duplicate keys in the hash table" {
+    var p = try Pool.init(testing.allocator, .{ .n_slabs = 8, .page_bytes = 4096 });
+    defer p.deinit();
+
+    const k0 = pk(0, 0, 1, 7);
+    const k1 = pk(0, 0, 1, 8);
+    const countKey = struct {
+        fn run(pool: *Pool, key: PageKey) usize {
+            var n: usize = 0;
+            for (pool.table) |e| {
+                if (e != nil and pool.slabs[e].key.eql(key)) n += 1;
+            }
+            return n;
+        }
+    }.run;
+
+    const a = try p.allocTail(k0);
+    const b = try p.allocTail(k0);
+    try testing.expectEqual(@as(usize, 1), countKey(&p, k0));
+    try testing.expectEqual(b, p.lookupPin(k0).?);
+    p.unpinSlab(b);
+    p.releaseTail(b);
+    p.releaseTail(a);
+    try testing.expectEqual(@as(usize, 0), countKey(&p, k0));
+    try p.verify();
+
+    const c = try p.allocTail(k0);
+    const d = try p.allocTail(k1);
+    p.retagTail(d, k0);
+    try testing.expectEqual(@as(usize, 1), countKey(&p, k0));
+    try testing.expectEqual(@as(usize, 0), countKey(&p, k1));
+    try testing.expectEqual(d, p.lookupPin(k0).?);
+    // Sealing a tail detached by retagTail must drop it rather than enqueue stale dirty bytes.
+    p.sealTail(c);
+    var dirty: [4]SlabId = undefined;
+    try testing.expectEqual(@as(usize, 0), p.takeDirty(&dirty));
+    p.unpinSlab(d);
+    p.releaseTail(d);
+    try p.verify();
+
+    // Same when the detached tail still carries an extra window pin: turn stale, not dirty.
+    const e = try p.allocTail(k0);
+    const ep = p.lookupPin(k0).?;
+    const f = try p.allocTail(k0);
+    p.sealTail(e);
+    try testing.expectEqual(@as(usize, 0), p.takeDirty(&dirty));
+    try testing.expect(p.isStale(ep));
+    p.unpinSlab(ep);
+    p.releaseTail(f);
+    try p.verify();
+
+    // Retagging a tail to its own current key stays uniquely hashed and linked.
+    const g = try p.allocTail(k1);
+    p.retagTail(g, k1);
+    try testing.expectEqual(@as(usize, 1), countKey(&p, k1));
+    try testing.expectEqual(g, p.lookupPin(k1).?);
+    p.unpinSlab(g);
+    p.releaseTail(g);
     try p.verify();
 }

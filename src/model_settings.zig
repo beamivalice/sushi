@@ -1087,7 +1087,9 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
         // `max_tokens` is bounded by the window the save leaves (its `yarn_factor` applied), as `ctx_size` is.
         const max = if (std.mem.eql(u8, e.key, "max_tokens")) windowUnder(fit, yarnOf(stateOf(existing, edits, "yarn_factor"))) else lim.max;
         if (max > 0 and v == .integer and v.integer > max and !std.mem.eql(u8, e.key, "ctx_size") and !isChunkBound(e.key)) return .{ .key = e.key, .why = if (lim.why.len > 0) lim.why else if (std.mem.eql(u8, e.key, "max_concurrent")) "This model's decode joins at most this many requests at once." else maxWhy(buf, max) };
-        for (lim.unset) |other| if (stateOf(existing, edits, other) != null) return .{ .key = e.key, .why = lim.why };
+        if (!(std.mem.eql(u8, e.key, "mtp") and v == .bool and !v.bool)) {
+            for (lim.unset) |other| if (stateOf(existing, edits, other) != null) return .{ .key = e.key, .why = lim.why };
+        }
     }
     if (bothBudgetsSet(existing, edits)) |r| return r;
     if (weightExceedsMemory(fit, existing, edits, buf)) |r| return r;
@@ -3222,4 +3224,29 @@ test "model_settings: removeModelSectionIfPresent prunes only matching model pat
     try t.expectEqual(@as(?u16, 12345), server(&after).port);
     try t.expect(after.lookup("/models/org/PackA").isEmpty());
     try t.expectEqual(@as(?u32, 16384), after.lookup("/models/org/PackB").ctx_size);
+}
+
+test "model_settings: refuseEdits allows mtp=false alongside streaming budget keys" {
+    const t = std.testing;
+    const fit: Fit = .{ .arch = "plain", .has_vision = false, .streams_experts = true, .streaming_required = false, .head_streams = false };
+    var buf: [256]u8 = undefined;
+
+    try t.expect(refuseEdits(fit, null, &.{
+        .{ .key = "memory_budget_gb", .value = .{ .integer = 32 } },
+        .{ .key = "mtp", .value = .{ .bool = false } },
+    }, &buf) == null);
+    try t.expectEqualStrings("mtp", refuseEdits(fit, null, &.{
+        .{ .key = "memory_budget_gb", .value = .{ .integer = 32 } },
+        .{ .key = "mtp", .value = .{ .bool = true } },
+    }, &buf).?.key);
+
+    var existing: std.json.ObjectMap = .empty;
+    defer existing.deinit(t.allocator);
+    try existing.put(t.allocator, "ssd_budget_gb", .{ .integer = 24 });
+    try t.expect(refuseEdits(fit, existing, &.{
+        .{ .key = "mtp", .value = .{ .bool = false } },
+    }, &buf) == null);
+    try t.expectEqualStrings("mtp", refuseEdits(fit, existing, &.{
+        .{ .key = "mtp", .value = .{ .bool = true } },
+    }, &buf).?.key);
 }

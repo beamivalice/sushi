@@ -2742,9 +2742,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 }
             }
             const pre_top: u32 = if (target.len > 0) target[target.len - 1] else 0;
-            if (self.held.items.len > 0 and (self.ssd_first or self.writer != null)) {
-                pruneExtendedHeld(self, id, pre_top, &pairs, tokens, has_tools, config, media);
-            }
             var ti = target.len;
             while (ti > 0) : (ti -= 1) {
                 const p = target[ti - 1];
@@ -2768,9 +2765,12 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }
             for (grown.items[old_grown.len..]) |b| written_bytes.* += b;
             if (self.held.items.len > 0) {
-                var top: u32 = 0;
-                for (pairs.items) |pr| top = @max(top, pr.pos);
-                pruneExtendedHeld(self, id, top, &pairs, tokens, has_tools, config, media);
+                // Only prune held donor points below a checkpoint that is already in RAM or landed on disk.
+                var safe_top: u32 = 0;
+                for (pairs.items) |pr| {
+                    if (pr.pos > safe_top and pointSafeForPrune(self, id, dir_rel, pr.pos)) safe_top = pr.pos;
+                }
+                pruneExtendedHeld(self, id, safe_top, &pairs, tokens, has_tools, config, media);
             }
 
             std.mem.sortUnstable(SsmPair, pairs.items, {}, struct {
@@ -2964,6 +2964,14 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
 
         pub fn holdsPosition(self: *const DiskTier, pos: u32) bool {
             return self.hold_stride != 0 and pos % self.hold_stride != 0 and heldCap(self) > 0;
+        }
+
+        fn pointSafeForPrune(self: *DiskTier, id: u64, dir_rel: []const u8, pos: u32) bool {
+            if (index.heldIndex(self, id, pos) != null) return true;
+            const w = self.writer orelse return true;
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = std.fmt.bufPrint(&buf, "{s}/s{d:0>7}.safetensors", .{ dir_rel, pos }) catch return false;
+            return !w.isPending(path) and self.fs.size(path) != null;
         }
 
         fn pruneExtendedHeld(

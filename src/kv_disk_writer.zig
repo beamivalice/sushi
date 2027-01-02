@@ -145,6 +145,11 @@ pub const MAX_RECORDED_FAILURES: usize = 256;
 /// Multi-part tickets tracked as broken without heap allocation, so OOM cannot drop a failure mark.
 const MAX_BROKEN_TICKETS: usize = 64;
 
+const BrokenTicket = struct {
+    ticket: u64,
+    aborted: bool = false,
+};
+
 pub const Writer = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -201,7 +206,8 @@ pub const Writer = struct {
     broken_tickets: [MAX_BROKEN_TICKETS]u64 = @splat(0),
     broken_used: [MAX_BROKEN_TICKETS]bool = @splat(false),
     broken_aborted: [MAX_BROKEN_TICKETS]bool = @splat(false),
-    broken_next: usize = 0,
+    /// Spill list used once all `MAX_BROKEN_TICKETS` inline slots hold active broken tickets.
+    broken_overflow: std.ArrayList(BrokenTicket) = .empty,
     /// Serializes the pack and journal appends of the writer thread with `landNow` and synchronous VFS mutations.
     land_mutex: std.Io.Mutex = .init,
     /// Test-only opt-in: record per-ticket landed bytes into `landings` for `takeLanding`. Off in production so
@@ -273,6 +279,8 @@ pub const Writer = struct {
         self.fail_substr = null;
         self.broken_used = @splat(false);
         self.broken_aborted = @splat(false);
+        self.broken_overflow.deinit(self.allocator);
+        self.broken_overflow = .empty;
         self.inflight_ticket = null;
         self.abort_inflight_ticket = null;
         self.abort_published_ticket = null;
@@ -476,16 +484,17 @@ pub const Writer = struct {
                 return;
             }
         }
-        const slot = self.broken_next % MAX_BROKEN_TICKETS;
-        self.broken_tickets[slot] = ticket;
-        self.broken_used[slot] = true;
-        self.broken_aborted[slot] = false;
-        self.broken_next +%= 1;
+        self.broken_overflow.append(self.allocator, .{ .ticket = ticket }) catch {
+            log.warn("  [disk-cache] failed to record overflow broken ticket {d}\n", .{ticket});
+        };
     }
 
     fn isBrokenTicketLocked(self: *const Writer, ticket: u64) bool {
         for (self.broken_used, self.broken_tickets) |used, t| {
             if (used and t == ticket) return true;
+        }
+        for (self.broken_overflow.items) |entry| {
+            if (entry.ticket == ticket) return true;
         }
         return false;
     }
@@ -493,6 +502,9 @@ pub const Writer = struct {
     fn isBrokenAbortedLocked(self: *const Writer, ticket: u64) bool {
         for (self.broken_used, self.broken_tickets, self.broken_aborted) |used, t, ab| {
             if (used and t == ticket) return ab;
+        }
+        for (self.broken_overflow.items) |entry| {
+            if (entry.ticket == ticket) return entry.aborted;
         }
         return false;
     }
@@ -504,6 +516,12 @@ pub const Writer = struct {
                 return;
             }
         }
+        for (self.broken_overflow.items) |*entry| {
+            if (entry.ticket == ticket) {
+                entry.aborted = true;
+                return;
+            }
+        }
     }
 
     /// Caller holds the mutex: forget a broken multi-part ticket once its last part is gone.
@@ -512,6 +530,14 @@ pub const Writer = struct {
             if (used.* and t == ticket) {
                 used.* = false;
                 ab.* = false;
+            }
+        }
+        var i: usize = 0;
+        while (i < self.broken_overflow.items.len) {
+            if (self.broken_overflow.items[i].ticket == ticket) {
+                _ = self.broken_overflow.swapRemove(i);
+            } else {
+                i += 1;
             }
         }
     }
@@ -2319,5 +2345,32 @@ test "kv_disk_writer: lazy eviction-time staged write survives immediate caller 
         const got = try vfs.readBytes(a, paths[idx]);
         defer a.free(got);
         try testing.expectEqualSlices(u8, &expected[idx], got);
+    }
+}
+
+test "kv_disk_writer: broken tickets beyond MAX_BROKEN_TICKETS never un-poison earlier tickets" {
+    var w = Writer.init(testing.allocator, testing.io);
+    defer w.deinit();
+
+    w.mutex.lockUncancelable(testing.io);
+    defer w.mutex.unlock(testing.io);
+    const total = MAX_BROKEN_TICKETS + 16;
+    for (1..total + 1) |ticket| {
+        w.markBrokenTicketLocked(@intCast(ticket));
+    }
+    w.markBrokenAbortedLocked(1);
+    w.markBrokenAbortedLocked(total);
+    for (1..total + 1) |ticket| {
+        try testing.expect(w.isBrokenTicketLocked(@intCast(ticket)));
+    }
+    try testing.expect(w.isBrokenAbortedLocked(1));
+    try testing.expect(w.isBrokenAbortedLocked(total));
+
+    w.clearBrokenTicketLocked(1);
+    w.clearBrokenTicketLocked(total);
+    try testing.expect(!w.isBrokenTicketLocked(1));
+    try testing.expect(!w.isBrokenTicketLocked(total));
+    for (2..total) |ticket| {
+        try testing.expect(w.isBrokenTicketLocked(@intCast(ticket)));
     }
 }

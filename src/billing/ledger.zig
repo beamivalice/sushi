@@ -626,7 +626,11 @@ pub const Ledger = struct {
         std.debug.assert(prev_total >= prev);
         l.mut.by_line[idx].store(bytes, .seq_cst);
         l.storeTotal(prev_total - prev + bytes);
-        if (line == .state and bytes < prev) l.dropLiveSeenLocked(prev - bytes, bytes);
+        if (line == .state and bytes < prev) {
+            l.dropLiveSeenLocked(prev - bytes, bytes);
+        } else if (line == .parked and l.mut.held_whole.load(.monotonic)) {
+            l.setUnseenLocked(l.computeUnseenLocked());
+        }
         return true;
     }
 
@@ -637,6 +641,7 @@ pub const Ledger = struct {
         defer l.writeUnlock(odd);
         var vals: [lines]u64 = undefined;
         for (&vals, &l.mut.by_line) |*v, *line| v.* = line.load(.monotonic);
+        const parked_before = vals[@backingInt(Line.parked)];
         var tot = l.mut.total.load(.monotonic);
         var dropped_state: u64 = 0;
         for (from) |f| {
@@ -655,7 +660,9 @@ pub const Ledger = struct {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
         l.storeTotal(tot);
+        const parked_changed = vals[@backingInt(Line.parked)] != parked_before;
         if (dropped_state > 0) l.dropLiveSeenLocked(dropped_state, vals[@backingInt(Line.state)]);
+        if (parked_changed and l.mut.held_whole.load(.monotonic)) l.setUnseenLocked(l.computeUnseenLocked());
     }
 
     /// Atomically reads the current `Phase` via atomic words under the seqlock (zero torn-union UB).

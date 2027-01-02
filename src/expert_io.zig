@@ -1078,8 +1078,8 @@ pub const PageSlab = struct {
             switch (self.state) {
                 .free, .reclaimable => return self.startFillLocked(),
                 .filling => return error.SlabFilling,
-                .ready, .readers_complete => return error.SlabPublished,
-                .leased => {},
+                .ready => return error.SlabPublished,
+                .leased, .readers_complete => {},
             }
             const spent: i96 = deadline.untilNow(io, .awake).nanoseconds;
             if (spent >= @as(i96, @intCast(nanoseconds))) return error.SlabRefillTimeout;
@@ -3363,4 +3363,38 @@ test "expert io: checkedRoundUp avoids u64 intermediate overflow and effectiveCo
     try t.expectEqual(@as(u64, 16 * 1024 * 1024), effectiveCoalesceBound(&huge, 16 * 1024 * 1024));
     // Early return when requested <= window (256 KiB <= 512 KiB).
     try t.expectEqual(@as(u64, 256 * 1024), effectiveCoalesceBound(&huge, 256 * 1024));
+}
+
+test "PageSlab.beginFillTimeout waits on readers_complete until retire or timeout" {
+    const t = std.testing;
+    const slab = try PageSlab.create(t.allocator, @intCast(pageSize()));
+    defer slab.destroy();
+
+    _ = try slab.tryBeginFill();
+    _ = try slab.publish();
+    const held = try slab.lease();
+    try slab.release(held);
+    try expectError(error.SlabRefillTimeout, slab.beginFillTimeout(20 * std.time.ns_per_ms));
+
+    const Ctx = struct {
+        slab: *PageSlab,
+        epoch: u64 = 0,
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            ctx.epoch = ctx.slab.beginFillTimeout(500 * std.time.ns_per_ms) catch |e| {
+                ctx.err = e;
+                return;
+            };
+        }
+    };
+    var ctx: Ctx = .{ .slab = slab };
+    const th = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+    const pause: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+    _ = std.c.nanosleep(&pause, null);
+    try slab.retire();
+    th.join();
+    try t.expect(ctx.err == null);
+    try t.expectEqual(@as(u64, 2), ctx.epoch);
+    _ = try slab.publish();
 }
