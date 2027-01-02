@@ -1236,6 +1236,24 @@ inline fn tryBufferSlot(index: usize) ?BufferSlot {
     return @intCast(index);
 }
 
+pub const m4_max_wait_events = 16;
+
+/// Appends a Metal 4 queue-level wait for `ev >= val` into `events[0..count.*]`,
+/// deduplicating by `ev.raw` (keeping `@max(existing, val)`). Returns `false` if full
+/// with distinct events.
+pub fn recordWaitEvent(events: []EventPoint, count: *u8, ev: SharedEvent, val: u64) bool {
+    for (events[0..count.*]) |*entry| {
+        if (entry.ev.raw == ev.raw) {
+            entry.val = @max(entry.val, val);
+            return true;
+        }
+    }
+    if (count.* >= events.len) return false;
+    events[count.*] = .{ .ev = ev, .val = val };
+    count.* += 1;
+    return true;
+}
+
 const M4Slot = struct {
     const FeedbackState = union(enum) {
         none,
@@ -1281,7 +1299,7 @@ const M4Slot = struct {
     /// (weights, mappings), so the linear scan over `ext_bufs` was O(B*E) per pass. Cleared wherever
     /// `ext_bufs` is cleared, so the two always hold the same set.
     ext_seen: std.AutoHashMapUnmanaged(usize, void) = .empty,
-    wait_events: [16]EventPoint = undefined,
+    wait_events: [m4_max_wait_events]EventPoint = undefined,
     wait_event_n: u8 = 0,
     cur_pipe: id = null,
     cur_pso_id: u32 = 0,
@@ -2502,7 +2520,8 @@ pub const Device = struct {
             .has_unretained = has_unretained,
             .m4 = m4,
         };
-        q.syncSets();
+        // `q` is not yet shared and will be returned by value: never touch `q.mu` here.
+        q.syncSetsLocked();
         return q;
     }
 
@@ -2916,16 +2935,30 @@ pub const Device = struct {
 /// workloads can submit and wait concurrently with the primary queue.
 pub const Queue = struct {
     raw_dev: id,
+    /// Protects `(m4, queue, has_unretained, sets_attached)` and prevents `old.retireState()`
+    /// from racing with concurrent `begin()` callers. Lock order: `q.mu -> sets_mu`.
+    mu: std.c.pthread_mutex_t = .{},
     queue: id = null,
     has_unretained: bool = false,
     m4: ?*M4State = null,
     sets_attached: std.atomic.Value(u8) = .init(0),
 
     fn syncSets(q: *Queue) void {
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        defer _ = std.c.pthread_mutex_unlock(&q.mu);
+        q.syncSetsLocked();
+    }
+
+    fn syncSetsLocked(q: *Queue) void {
         if (q.sets_attached.load(.acquire) >= n_sets_atomic.load(.acquire)) return;
         _ = std.c.pthread_mutex_lock(&sets_mu);
         defer _ = std.c.pthread_mutex_unlock(&sets_mu);
+        q.syncSetsWithSetsMuHeld();
+    }
+
+    fn syncSetsWithSetsMuHeld(q: *Queue) void {
         const target = if (q.m4) |m4| m4.queue else q.queue;
+        if (target == null) return;
         var attached = q.sets_attached.load(.monotonic);
         while (attached < n_sets) : (attached += 1) {
             send(void, target, "addResidencySet:", .{sets[attached].raw});
@@ -2933,12 +2966,32 @@ pub const Queue = struct {
         q.sets_attached.store(attached, .release);
     }
 
-    pub fn metal4Active(q: *const Queue) bool {
+    /// Atomically swaps `(m4, queue, has_unretained, sets_attached)` under `q.mu -> sets_mu`
+    /// and re-attaches residency sets before releasing either lock, if `q.m4 == expected_old`.
+    fn installReplacement(q: *Queue, expected_old: ?*M4State, next_m4: ?*M4State, next_q: id, next_unretained: bool) bool {
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        defer _ = std.c.pthread_mutex_unlock(&q.mu);
+        if (q.m4 != expected_old) return false;
+        _ = std.c.pthread_mutex_lock(&sets_mu);
+        q.m4 = next_m4;
+        q.queue = next_q;
+        q.has_unretained = next_unretained;
+        q.sets_attached.store(0, .release);
+        q.syncSetsWithSetsMuHeld();
+        _ = std.c.pthread_mutex_unlock(&sets_mu);
+        return true;
+    }
+
+    pub fn metal4Active(q: *Queue) bool {
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        defer _ = std.c.pthread_mutex_unlock(&q.mu);
         return q.m4 != null;
     }
 
-    pub fn isStalled(q: *const Queue) bool {
+    pub fn isStalled(q: *Queue) bool {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Queue_isStalled", @TypeOf(isStalled), .{q});
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        defer _ = std.c.pthread_mutex_unlock(&q.mu);
         const m4 = q.m4 orelse return false;
         return m4.stalled_val.load(.acquire) != 0;
     }
@@ -2947,15 +3000,20 @@ pub const Queue = struct {
     /// Returns true if the queue is healthy or recovered, false if both Metal 4 and Metal 3 failed.
     pub fn recoverAfterStall(q: *Queue) bool {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Queue_recoverAfterStall", @TypeOf(recoverAfterStall), .{q});
-        const old = q.m4 orelse return !gpu_unhealthy.load(.acquire);
-        const stalled = old.stalled_val.load(.acquire);
-        if (stalled == 0) return true;
-        if (old.done_event.signaledValue() >= old.lastSubmitted()) {
-            old.reclaimSignaled();
-            if (!old.hasQuarantined() and !old.feedbackHadError(stalled) and
-                old.stalled_val.cmpxchgStrong(stalled, 0, .acq_rel, .acquire) == null)
-                return true;
-        }
+        const old: *M4State = blk: {
+            _ = std.c.pthread_mutex_lock(&q.mu);
+            defer _ = std.c.pthread_mutex_unlock(&q.mu);
+            const cur = q.m4 orelse return !gpu_unhealthy.load(.acquire);
+            const stalled = cur.stalled_val.load(.acquire);
+            if (stalled == 0) return true;
+            if (cur.done_event.signaledValue() >= cur.lastSubmitted()) {
+                cur.reclaimSignaled();
+                if (!cur.hasQuarantined() and !cur.feedbackHadError(stalled) and
+                    cur.stalled_val.cmpxchgStrong(stalled, 0, .acq_rel, .acquire) == null)
+                    return true;
+            }
+            break :blk cur;
+        };
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         const next_m4 = probeMetal4(q.raw_dev);
@@ -2970,11 +3028,13 @@ pub const Queue = struct {
                 return false;
             }
         }
-        q.m4 = next_m4;
-        q.queue = next_q;
-        q.has_unretained = next_unretained;
-        q.sets_attached.store(0, .release);
-        q.syncSets();
+        if (!q.installReplacement(old, next_m4, next_q, next_unretained)) {
+            if (next_m4) |m4| m4.retireState();
+            if (next_q) |nq| send(void, nq, "release", .{});
+            _ = std.c.pthread_mutex_lock(&q.mu);
+            defer _ = std.c.pthread_mutex_unlock(&q.mu);
+            return q.m4 != null or q.queue != null;
+        }
         old.retireState();
         if (next_m4 != null) {
             log.info("[metal] recovered secondary Metal 4 command queue after timeout/fault\n", .{});
@@ -2991,7 +3051,9 @@ pub const Queue = struct {
         defer objc_autoreleasePoolPop(pool);
         if (has_retired.load(.acquire)) reapRetired();
         if (gpu_unhealthy.load(.acquire)) return .{ .cmd = null, .encoder = null };
-        q.syncSets();
+        _ = std.c.pthread_mutex_lock(&q.mu);
+        defer _ = std.c.pthread_mutex_unlock(&q.mu);
+        q.syncSetsLocked();
         if (q.m4) |m4| {
             if (m4.stalled_val.load(.acquire) != 0) return .{ .cmd = null, .encoder = null };
             const slot = m4.acquireSlot();
@@ -3015,17 +3077,26 @@ pub const Queue = struct {
 
     pub fn deinit(q: *Queue) void {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Queue_deinit", @TypeOf(deinit), .{q});
-        if (q.m4) |m4| {
+        var old_m4: ?*M4State = null;
+        var old_q: id = null;
+        {
+            _ = std.c.pthread_mutex_lock(&q.mu);
+            defer _ = std.c.pthread_mutex_unlock(&q.mu);
+            old_m4 = q.m4;
+            old_q = q.queue;
+            q.m4 = null;
+            q.queue = null;
+            q.has_unretained = false;
+            q.sets_attached.store(0, .release);
+        }
+        if (old_m4) |m4| {
             const done = m4.lastSubmitted();
             if (done > 0) _ = m4.waitEvent(done, null, m4_wait_timeout_ms);
             m4.retireState();
-            q.m4 = null;
         }
-        if (q.queue) |raw_q| {
+        if (old_q) |raw_q| {
             send(void, raw_q, "release", .{});
-            q.queue = null;
         }
-        q.sets_attached.store(0, .release);
     }
 };
 
@@ -4185,9 +4256,9 @@ pub const Pass = struct {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_waitSharedEvent", @TypeOf(waitSharedEvent), .{ p, ev, val });
         std.debug.assert(p.encoder == null);
         if (p.m4) |slot| {
-            if (slot.wait_event_n >= slot.wait_events.len) @panic("metal: too many shared event waits on one Metal 4 pass");
-            slot.wait_events[slot.wait_event_n] = .{ .ev = ev, .val = val };
-            slot.wait_event_n += 1;
+            if (!recordWaitEvent(&slot.wait_events, &slot.wait_event_n, ev, val)) {
+                @panic("metal: too many shared event waits on one Metal 4 pass");
+            }
             return;
         }
         send(void, p.cmd, "encodeWaitForEvent:value:", .{ ev.raw, val });
@@ -6747,4 +6818,110 @@ test "SH-08: M4Slot.hasOversizedStorage and shrinkOversized must free oversized 
     try t.expect(slot.hasOversizedStorage());
     slot.shrinkOversized();
     try t.expectEqual(@as(usize, 0), slot.bind_recs.capacity);
+}
+
+test "UBUG-132: recordWaitEvent deduplicates same SharedEvent keeping max value and rejects 17th distinct" {
+    const t = std.testing;
+    var events: [m4_max_wait_events]EventPoint = undefined;
+    var count: u8 = 0;
+    var dummy: [m4_max_wait_events + 1]u8 = @splat(0);
+
+    const ev0: SharedEvent = .{ .raw = @ptrCast(&dummy[0]) };
+    try t.expect(recordWaitEvent(&events, &count, ev0, 5));
+    try t.expect(recordWaitEvent(&events, &count, ev0, 3));
+    try t.expect(recordWaitEvent(&events, &count, ev0, 9));
+    try t.expectEqual(@as(u8, 1), count);
+    try t.expectEqual(@as(u64, 9), events[0].val);
+
+    for (1..m4_max_wait_events) |i| {
+        try t.expect(recordWaitEvent(&events, &count, .{ .raw = @ptrCast(&dummy[i]) }, @intCast(i + 1)));
+    }
+    try t.expectEqual(@as(u8, m4_max_wait_events), count);
+
+    // 17th distinct event is rejected without mutating existing entries.
+    try t.expect(!recordWaitEvent(&events, &count, .{ .raw = @ptrCast(&dummy[m4_max_wait_events]) }, 99));
+    try t.expectEqual(@as(u8, m4_max_wait_events), count);
+
+    // Existing event still updates in place to max value when full.
+    try t.expect(recordWaitEvent(&events, &count, ev0, 42));
+    try t.expectEqual(@as(u8, m4_max_wait_events), count);
+    try t.expectEqual(@as(u64, 42), events[0].val);
+}
+
+test "UBUG-131 + ZIG-A04-S2: Queue installReplacement swaps state atomically under q.mu without stale sets_attached" {
+    const t = std.testing;
+    var m4_a: M4State = .{
+        .dev_raw = null,
+        .queue = null,
+        .done_event = .{ .raw = null },
+        .touch_alloc = null,
+        .touch_cb = null,
+    };
+    var m4_b: M4State = .{
+        .dev_raw = null,
+        .queue = null,
+        .done_event = .{ .raw = null },
+        .touch_alloc = null,
+        .touch_cb = null,
+    };
+    var q: Queue = .{
+        .raw_dev = null,
+        .m4 = &m4_a,
+        .queue = null,
+        .has_unretained = false,
+        .sets_attached = .init(3),
+    };
+
+    // Stale expected_old is rejected without disturbing current state.
+    try t.expect(!q.installReplacement(&m4_b, null, null, true));
+    try t.expectEqual(@as(?*M4State, &m4_a), q.m4);
+    try t.expectEqual(@as(bool, false), q.has_unretained);
+    try t.expectEqual(@as(u8, 3), q.sets_attached.load(.acquire));
+
+    // Matching expected_old swaps all fields atomically and resets sets_attached.
+    var dummy_q: u8 = 0;
+    try t.expect(q.installReplacement(&m4_a, null, @ptrCast(&dummy_q), true));
+    try t.expectEqual(@as(?*M4State, null), q.m4);
+    try t.expectEqual(@as(id, @ptrCast(&dummy_q)), q.queue);
+    try t.expect(q.has_unretained);
+    try t.expect(!q.metal4Active());
+    try t.expect(!q.isStalled());
+    // When n_sets == 0 on CPU host tests, syncSetsWithSetsMuHeld leaves sets_attached at 0.
+    try t.expectEqual(@as(u8, 0), q.sets_attached.load(.acquire));
+
+    // Swap concurrently with readers calling syncSets/metal4Active/isStalled.
+    const Shared = struct {
+        q: *Queue,
+        stop: std.atomic.Value(bool) = .init(false),
+        torn: std.atomic.Value(bool) = .init(false),
+        fn reader(s: *@This()) void {
+            while (!s.stop.load(.acquire)) {
+                s.q.syncSets();
+                _ = s.q.isStalled();
+                // Verify (m4, queue, has_unretained) invariant under q.mu.
+                _ = std.c.pthread_mutex_lock(&s.q.mu);
+                const ok = if (s.q.m4 != null)
+                    (s.q.queue == null and !s.q.has_unretained)
+                else
+                    (s.q.queue != null and s.q.has_unretained);
+                _ = std.c.pthread_mutex_unlock(&s.q.mu);
+                if (!ok) s.torn.store(true, .release);
+            }
+        }
+    };
+    var shared_ctx: Shared = .{ .q = &q };
+    const th = try std.Thread.spawn(.{}, Shared.reader, .{&shared_ctx});
+    var cur_m4: ?*M4State = null;
+    for (0..200) |i| {
+        if (i % 2 == 0) {
+            try t.expect(q.installReplacement(cur_m4, &m4_b, null, false));
+            cur_m4 = &m4_b;
+        } else {
+            try t.expect(q.installReplacement(cur_m4, null, @ptrCast(&dummy_q), true));
+            cur_m4 = null;
+        }
+    }
+    shared_ctx.stop.store(true, .release);
+    th.join();
+    try t.expect(!shared_ctx.torn.load(.acquire));
 }

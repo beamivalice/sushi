@@ -242,6 +242,17 @@ pub const RdmaState = struct {
         self.* = .{};
     }
 
+    pub fn hasPendingRdma(self: *const RdmaState) bool {
+        if (self.pass_wait_rdma.gt(self.gpu_waited_rdma)) return true;
+        if (self.pass_rdma_ops > 0) return true;
+        if (self.rdma_seq_submitted.isSome()) return true;
+        if (self.rdma_pending_src_rdma_seq.isSome()) return true;
+        for (self.stage_slot_seq) |s| {
+            if (s.isSome()) return true;
+        }
+        return false;
+    }
+
     pub fn doneCached(cfg: ?RdmaSync) u64 {
         const rs = cfg orelse return std.math.maxInt(u64);
         if (rs.rdma_done_seq) |seq_ptr| return seq_ptr.load(.acquire);
@@ -332,6 +343,10 @@ pub const RdmaState = struct {
                     open_pass.dispatch(.{ .x = words }, .{ .x = @min(@as(usize, words), 1024) });
                     open_pass.memoryBarrier();
                 }
+            } else if (rs.stage_buf != null or rs.stage_copy != null) {
+                // Staging was configured but did not execute, and `use_input_coherent` is off:
+                // never emit `fence_update` for an unstaged / unflushed source tensor.
+                return;
             }
         }
         open_pass.pipeline(rs.fence_update);
@@ -1004,6 +1019,9 @@ pub const Scheduler = struct {
     ext_abort: ?ExternalEventAbort = null,
     /// True while the open pass carries an external `waitSharedEvent`.
     pass_has_ext_wait: bool = false,
+    /// Deduplicated raw `MTLSharedEvent` handles waiting on the open Metal 4 pass (matches `M4Slot.wait_events`).
+    pass_wait_events: [metal.m4_max_wait_events]usize = @splat(0),
+    pass_wait_event_n: u8 = 0,
     /// Highest pass sequence carrying an external shared-event signal or wait.
     ext_event_seq: PassSeq = .none,
     /// Metal 3 Two-Encoder Same-CB intra-pass fence separating Encoder 1 from Encoder 2.
@@ -1024,6 +1042,42 @@ pub const Scheduler = struct {
             if (h.inflight_fn) |f| return f(h.ctx);
         }
         return false;
+    }
+
+    /// True if the open Metal 4 pass can record a wait on `ev` (either `ev` is already present
+    /// and will deduplicate, or a slot remains below `metal.m4_max_wait_events`).
+    pub fn passHasWaitEventRoom(self: *const Scheduler, ev: metal.SharedEvent) bool {
+        const raw = @intFromPtr(ev.raw);
+        for (self.pass_wait_events[0..self.pass_wait_event_n]) |seen| {
+            if (seen == raw) return true;
+        }
+        return self.pass_wait_event_n < self.pass_wait_events.len;
+    }
+
+    fn notePassWaitEvent(self: *Scheduler, ev: metal.SharedEvent) void {
+        const raw = @intFromPtr(ev.raw);
+        for (self.pass_wait_events[0..self.pass_wait_event_n]) |seen| {
+            if (seen == raw) return;
+        }
+        if (self.pass_wait_event_n < self.pass_wait_events.len) {
+            self.pass_wait_events[self.pass_wait_event_n] = raw;
+            self.pass_wait_event_n += 1;
+        }
+    }
+
+    /// Flushes and drains pending passes/RDMA state before replacing or clearing `rdma_cfg`.
+    /// Returns true if everything drained cleanly, false if `syncState` failed (in which case
+    /// any still-open pass is discarded so no pending RDMA ops/waits are orphaned).
+    pub fn drainBeforeRdmaChange(self: *Scheduler, env: ExecEnv) bool {
+        if (self.pass == null and self.flying.items.len == 0 and !self.rdma.hasPendingRdma()) return true;
+        self.syncState(env) catch {
+            if (self.pass) |open| {
+                self.pass = null;
+                self.discardOpenPassInner(open, env.rdma_cfg, env.ext_abort);
+            }
+            return false;
+        };
+        return true;
     }
 
     fn retireMidFence(self: *Scheduler, fence: metal.Fence) void {
@@ -1513,6 +1567,7 @@ pub const Scheduler = struct {
             self.pass_mid_fence = null;
         }
         self.pass_has_ext_wait = false;
+        self.pass_wait_event_n = 0;
         if (self.ext_event_seq.ge(self.seq)) self.ext_event_seq = self.seq.prevSat();
 
         const ea = ext_abort orelse self.ext_abort;
@@ -1537,15 +1592,13 @@ pub const Scheduler = struct {
                         f.cmd.waitDone();
                         if (!flying_failed and f.cmd.failed()) {
                             flying_failed = true;
-                            rs.gpu_done_ptr.store(tok, .release);
                             rs.rdma_done_ptr.store(tok, .release);
                         }
                     }
                     waited_flying = true;
-                    // On the healthy path, advance ONLY `gpu_done_ptr` so queued RDMA jobs from this
-                    // discarded pass do not stall; leave `rdma_done_ptr` untouched so GPU `fence_wait`
-                    // still synchronizes against real RDMA worker completions.
-                    if (!flying_failed) rs.gpu_done_ptr.store(tok, .release);
+                    // Advance `gpu_done_ptr` only after all flying passes drain so no flying `fence_update`
+                    // regresses it; on healthy discards leave `rdma_done_ptr` to real RDMA completions.
+                    rs.gpu_done_ptr.store(tok, .release);
                 }
             }
             self.rdma.pass_rdma_ops = 0;
@@ -1694,6 +1747,7 @@ pub const Scheduler = struct {
             self.ext_event_seq = self.ext_event_seq.max(self.seq);
         }
         self.pass_has_ext_wait = false;
+        self.pass_wait_event_n = 0;
         env.stats.commit_ns += nowNs() - t0;
         env.stats.longest_pass = @max(env.stats.longest_pass, self.pass_dispatches);
         self.seq = self.seq.next();
@@ -1730,7 +1784,8 @@ pub const Scheduler = struct {
                     self.rec.cmds.items.len > 0 or
                     open.encoder != null or
                     self.rdma.pass_wait_rdma.gt(self.rdma.gpu_waited_rdma);
-                if (has_work) {
+                const full = !self.passHasWaitEventRoom(ev);
+                if (has_work or full) {
                     self.pass = null;
                     try self.commitPassWithSignal(open, env, null, .none, null);
                     env.stats.handovers += 1;
@@ -1738,6 +1793,7 @@ pub const Scheduler = struct {
             }
             const next = if (self.pass) |o| o else try self.openPass(env, kernel_prof_on);
             next.waitSharedEvent(ev, val);
+            self.notePassWaitEvent(ev);
             self.pass_has_ext_wait = true;
             self.ext_event_seq = self.ext_event_seq.max(self.seq);
             return;
@@ -1799,11 +1855,17 @@ pub const Scheduler = struct {
 
     /// Hands the open pass to the GPU signaling `gpu_done_buf` at `rdma_seq` after making `src` coherent,
     /// and records RDMA read/write watermarks so subsequent GPU passes and host reads synchronize without draining the host thread.
-    pub fn submitForRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: RdmaSeq, env: ExecEnv, kernel_prof_on: bool) Error!void {
+    pub fn submitForRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: RdmaSeq, env: ExecEnv, kernel_prof_on: bool, refusal: Refusal) Error!void {
         if (env.rdma_cfg == null) return self.submit(env);
         if (self.pass == null) _ = try self.openPass(env, kernel_prof_on);
         const open = self.pass.?;
         const staged = if (env.rdma_cfg) |rs| rs.stageSlice(src, rdma_seq) else null;
+        if (staged == null and !env.use_input_coherent) {
+            if (env.rdma_cfg) |rs| {
+                if (rs.stage_buf != null or rs.stage_copy != null)
+                    return refusal.refusing("submitForRdma without staging or input_coherent", error.TensorUnsupported);
+            }
+        }
         // `stage_copy` / `input_coherent` read `src` on the GPU from `encodeSignal`, bypassing `bindBuffer`: give that read the
         // same fence and buffer-lifetime tracking a bound operand gets. All fallible work runs BEFORE `self.pass = null`, so an
         // allocation failure leaves the open pass owned by the scheduler instead of orphaning it.
@@ -2111,17 +2173,26 @@ pub const Scheduler = struct {
             if (env.ext_abort orelse self.ext_abort) |ea| {
                 ea.abort_fn(ea.ctx, self.seq.raw());
             }
-            if (env.rdma_cfg) |rs| {
+            const rdma_tok: ?u32 = if (env.rdma_cfg) |rs| blk: {
                 // Latch RDMA cancellation BEFORE publishing completion fences so any queued job
                 // from an uncommitted open pass (e.g. under CB stride > 1) never transmits bytes.
                 if (rs.discard_fn) |dfn| dfn(rs.ctx, self.rdma.rdma_seq_submitted.raw());
                 if (self.rdma.rdma_seq_submitted.gt(rs.epochBase())) {
                     const tok = rs.fenceTokenSeq(self.rdma.rdma_seq_submitted);
-                    rs.gpu_done_ptr.store(tok, .release);
+                    // Unblock any flying GPU `fence_wait` spin-loop before draining `self.flying.items`
+                    // (the GPU never writes `rdma_done_ptr`).
                     rs.rdma_done_ptr.store(tok, .release);
+                    break :blk tok;
                 }
-            }
+                break :blk null;
+            } else null;
             for (self.flying.items) |f| f.cmd.waitDone();
+            // Advance `gpu_done_ptr` ONLY after all flying passes finish so a flying `fence_update`
+            // cannot overwrite `gpu_done_ptr` backwards and the RDMA worker never reads a buffer
+            // still being written on GPU.
+            if (rdma_tok) |tok| {
+                if (env.rdma_cfg) |rs| rs.gpu_done_ptr.store(tok, .release);
+            }
             if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted.isSome()) {
                 rs.wait(self.rdma.rdma_seq_submitted) catch {};
             };
@@ -3575,4 +3646,214 @@ test "pass Scheduler: active dispatch gate suppresses repeat dispatch accounting
     try std.testing.expectEqual(@as(u32, 1), sched.pass_level_hi);
     try std.testing.expectEqual(@as(u32, 1), sched.dispatchLevelOf(&.{&src}, &.{&dst}));
     try std.testing.expectEqual(@as(u32, 1), sched.pass_level_hi);
+}
+
+test "UBUG-071: RdmaState.hasPendingRdma, drainBeforeRdmaChange, and encodeSignal guard" {
+    const t = std.testing;
+    var rdma: RdmaState = .{};
+    try t.expect(!rdma.hasPendingRdma());
+    rdma.pass_wait_rdma = RdmaSeq.from(2);
+    try t.expect(rdma.hasPendingRdma());
+    rdma.gpu_waited_rdma = RdmaSeq.from(2);
+    try t.expect(!rdma.hasPendingRdma());
+    rdma.pass_rdma_ops = 1;
+    try t.expect(rdma.hasPendingRdma());
+    rdma.pass_rdma_ops = 0;
+    rdma.stage_slot_seq[0] = RdmaSeq.from(5);
+    try t.expect(rdma.hasPendingRdma());
+    rdma.reset();
+    try t.expect(!rdma.hasPendingRdma());
+
+    // drainBeforeRdmaChange returns false and discards an open pass when syncState fails.
+    const FailWait = struct {
+        calls: usize = 0,
+        discarded: u64 = 0,
+        fn waitFn(ctx: *anyopaque, _: u64) err_name.Result(void) {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .fail(error.MetalCommand);
+        }
+        fn discardFn(ctx: *anyopaque, seq: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.discarded = seq;
+        }
+    };
+    var fw: FailWait = .{};
+    var gpu_word = std.atomic.Value(u32).init(0);
+    var rdma_word = std.atomic.Value(u32).init(0);
+    const rs: RdmaSync = .{
+        .gpu_done_buf = .{ .raw = null },
+        .rdma_done_buf = .{ .raw = null },
+        .gpu_done_ptr = &gpu_word,
+        .rdma_done_ptr = &rdma_word,
+        .fence_wait = .{ .raw = null, .max_threads = 1 },
+        .input_coherent = .{ .raw = null, .max_threads = 1 },
+        .fence_update = .{ .raw = null, .max_threads = 1 },
+        .stage_buf = .{ .raw = null },
+        .wait_fn = FailWait.waitFn,
+        .discard_fn = FailWait.discardFn,
+        .ctx = &fw,
+    };
+    var dev: metal.Device = .{ .raw = null, .queue = null };
+    var stats: Stats = .{};
+    var refused_fill: RefusedFill = .{};
+    var profiler: KernelProfiler = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    defer retired.deinit(gpa);
+    var mapped_counters: storage.MappedCounters = .{};
+    const env: ExecEnv = .{
+        .dev = &dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = rs,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+    };
+    var sched: Scheduler = .{};
+    defer sched.writers.deinit(gpa);
+    defer sched.pass_binds.deinit(gpa);
+    defer sched.pass_writes.deinit(gpa);
+    // Case A: rs.wait fails with no open pass -> returns false after invoking wait_fn.
+    sched.rdma.rdma_seq_submitted = RdmaSeq.from(3);
+    try t.expect(!sched.drainBeforeRdmaChange(env));
+    try t.expectEqual(@as(usize, 1), fw.calls);
+
+    // Case B: open pass fails commit/wait during drainBeforeRdmaChange -> discards & cancels RDMA.
+    sched.pass = .{ .cmd = null, .encoder = null };
+    sched.rdma.pass_rdma_ops = 1;
+    sched.rdma.rdma_seq_submitted = RdmaSeq.from(3);
+    try t.expect(!sched.drainBeforeRdmaChange(env));
+    try t.expectEqual(@as(u64, 3), fw.discarded);
+    try t.expect(sched.pass == null);
+    try t.expectEqual(@as(u32, 0), sched.rdma.pass_rdma_ops);
+    sched.flying.deinit(gpa);
+    sched.flying = .empty;
+    sched.untimed.deinit(gpa);
+    sched.untimed = .empty;
+
+    // submitForRdma refuses un-staged / un-flushed source when staging is configured and !use_input_coherent.
+    var src_store = makeTestStore(1, .held);
+    var dst_store = makeTestStore(2, .held);
+    var src_t: Tensor = .{ .store = &src_store, .offset = 0, .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
+    var dst_t: Tensor = .{ .store = &dst_store, .offset = 0, .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
+    sched.pass = .{ .cmd = null, .encoder = null };
+    var why: ?[]const u8 = null;
+    if (sched.submitForRdma(&src_t, &dst_t, RdmaSeq.from(4), env, false, .{ .why = &why })) |_|
+        return error.TestExpectedError
+    else |e|
+        try t.expectEqual(error.TensorUnsupported, e);
+    try t.expect(sched.pass != null);
+    sched.discardOpenPass(sched.pass.?, rs);
+    sched.pass = null;
+
+    // encodeSignal skips fence_update (does not call ensureEncoder/pipeline on null encoder/rec) when stage_buf is set and !use_input_coherent.
+    var rec: metal.Recorder = .{};
+    var open_pass: metal.Pass = .{ .cmd = null, .encoder = null, .rec = &rec };
+    RdmaState.encodeSignal(&open_pass, rs, false, &src_t, RdmaSeq.from(4), false);
+    try t.expectEqual(@as(usize, 0), rec.cmds.items.len);
+}
+
+test "UBUG-132: Scheduler wait-event tracking deduplicates same handle and caps at metal.m4_max_wait_events" {
+    const t = std.testing;
+    var sched: Scheduler = .{};
+    var dummy: [metal.m4_max_wait_events + 1]u8 = @splat(0);
+    for (0..metal.m4_max_wait_events) |i| {
+        const ev: metal.SharedEvent = .{ .raw = @ptrCast(&dummy[i]) };
+        try t.expect(sched.passHasWaitEventRoom(ev));
+        sched.notePassWaitEvent(ev);
+        // Re-waiting the same event deduplicates and still fits even when at capacity.
+        try t.expect(sched.passHasWaitEventRoom(ev));
+        sched.notePassWaitEvent(ev);
+        try t.expectEqual(@as(u8, @intCast(i + 1)), sched.pass_wait_event_n);
+    }
+    const extra: metal.SharedEvent = .{ .raw = @ptrCast(&dummy[metal.m4_max_wait_events]) };
+    try t.expect(!sched.passHasWaitEventRoom(extra));
+    // Existing event still fits.
+    try t.expect(sched.passHasWaitEventRoom(.{ .raw = @ptrCast(&dummy[0]) }));
+}
+
+test "ZIG-A04-S3: Scheduler.waitUpto waits on flying passes before advancing gpu_done_ptr" {
+    const t = std.testing;
+    var gpu_word = std.atomic.Value(u32).init(0);
+    var rdma_word = std.atomic.Value(u32).init(0);
+    const Hooks = struct {
+        gpu_ptr: *std.atomic.Value(u32),
+        rdma_ptr: *std.atomic.Value(u32),
+        discard_saw_gpu: u32 = 999,
+        wait_saw_gpu: u32 = 0,
+        wait_saw_rdma: u32 = 0,
+        fn discardFn(ctx: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.discard_saw_gpu = self.gpu_ptr.load(.acquire);
+        }
+        fn waitFn(ctx: *anyopaque, _: u64) err_name.Result(void) {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.wait_saw_gpu = self.gpu_ptr.load(.acquire);
+            self.wait_saw_rdma = self.rdma_ptr.load(.acquire);
+            return .of({});
+        }
+    };
+    var hooks: Hooks = .{ .gpu_ptr = &gpu_word, .rdma_ptr = &rdma_word };
+    const rs: RdmaSync = .{
+        .gpu_done_buf = .{ .raw = null },
+        .rdma_done_buf = .{ .raw = null },
+        .gpu_done_ptr = &gpu_word,
+        .rdma_done_ptr = &rdma_word,
+        .fence_wait = .{ .raw = null, .max_threads = 1 },
+        .input_coherent = .{ .raw = null, .max_threads = 1 },
+        .fence_update = .{ .raw = null, .max_threads = 1 },
+        .wait_fn = Hooks.waitFn,
+        .discard_fn = Hooks.discardFn,
+        .ctx = &hooks,
+    };
+    var dev: metal.Device = .{ .raw = null, .queue = null };
+    var stats: Stats = .{};
+    var refused_fill: RefusedFill = .{};
+    var profiler: KernelProfiler = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    defer retired.deinit(gpa);
+    var mapped_counters: storage.MappedCounters = .{};
+    const env: ExecEnv = .{
+        .dev = &dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = rs,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+    };
+    var sched: Scheduler = .{};
+    defer sched.flying.deinit(gpa);
+    defer sched.writers.deinit(gpa);
+    defer sched.untimed.deinit(gpa);
+    sched.seq = PassSeq.from(2);
+    sched.done = .none;
+    sched.rdma.rdma_seq_submitted = RdmaSeq.from(7);
+    try sched.flying.append(gpa, .{
+        .cmd = .{ .cmd = null, .m4 = null },
+        .fence = .{ .raw = null },
+        .seq = PassSeq.from(1),
+    });
+    if (sched.waitUpto(PassSeq.from(1), env, false)) |_|
+        return error.TestExpectedError
+    else |e|
+        try t.expectEqual(error.MetalCommand, e);
+    try t.expectEqual(@as(u32, 0), hooks.discard_saw_gpu);
+    try t.expectEqual(@as(u32, 7), hooks.wait_saw_gpu);
+    try t.expectEqual(@as(u32, 7), hooks.wait_saw_rdma);
+    try t.expectEqual(@as(u32, 7), gpu_word.load(.acquire));
+    try t.expectEqual(@as(u32, 7), rdma_word.load(.acquire));
 }

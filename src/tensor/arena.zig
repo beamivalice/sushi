@@ -482,7 +482,7 @@ pub const Manager = struct {
         if (self.suspended_depth > 0) return refusal.refusing("a narrow arena dropped while an execution is suspended", error.TensorUnsupported);
         if (self.active_arena == na) return refusal.refusing("a narrow arena dropped inside its execution", error.TensorUnsupported);
         if (na.live.items.len > 0 or na.escaped > 0) return refusal.refusing("a narrow arena dropped while a store of it is alive", error.TensorUnsupported);
-        sched.syncState(env) catch {};
+        try sched.syncState(env);
         if (comptime build_options.test_seams) guards.purge(na);
         const bytes = na.buffer.allocatedSize();
         for (self.failed_narrow.items, 0..) |item, idx| {
@@ -546,7 +546,7 @@ pub const Manager = struct {
             metal.commitResident();
             if (mapped_slice) |m| std.posix.munmap(m);
         }
-        if (self.arena != null) self.arenaDrop(sched, env, guards);
+        if (self.arena != null) try self.arenaDrop(sched, env, guards);
         const buf_bytes = buffer.bytes();
         const alloc_sz = buffer.allocatedSize();
         const pin_len: usize = if (mapped_slice) |m| m.len else if (alloc_sz > 0) alloc_sz else buf_bytes.len;
@@ -586,7 +586,7 @@ pub const Manager = struct {
             return;
         }
         try self.arenaDroppable(ar, arena_active, refusal);
-        self.arenaDrop(sched, env, guards);
+        try self.arenaDrop(sched, env, guards);
     }
 
     fn arenaDroppable(self: *const Manager, ar: *const Arena, arena_active: bool, refusal: Refusal) Error!void {
@@ -598,11 +598,12 @@ pub const Manager = struct {
         if (ar.live.items.len > 0 or ar.escaped > 0) return refusal.refusing("the arena dropped while a store of it is alive", error.TensorUnsupported);
     }
 
-    fn arenaDrop(self: *Manager, sched: *Scheduler, env: ExecEnv, guards: *GuardCheck) void {
+    fn arenaDrop(self: *Manager, sched: *Scheduler, env: ExecEnv, guards: *GuardCheck) Error!void {
         const ar = &self.arena.?;
         std.debug.assert(ar.tail.borrowCount() == 0);
-        // The passes that bind it run before it goes; a pass that failed still ran.
-        sched.syncState(env) catch {};
+        // Never unpin, release, or munmap a GPU-live mapping if `syncState` fails
+        // (e.g. Metal 4 timeout with `timeout_done_cap` latched).
+        try sched.syncState(env);
         if (comptime build_options.test_seams) guards.purge(ar);
         wired_pin.unpin(ar.base, ar.pin_len, &ar.pin_state);
         ar.buffer.release();
@@ -1727,4 +1728,127 @@ test "issue #790: narrowArenaCreate/Destroy unlinks failed narrow arena and pins
     try mgr.narrowArenaDestroy(na_live, &sched, env, &guards, ref);
     try t.expectEqual(pin0, wired_pin.pinnedBytes());
     try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+}
+
+test "ZIG-A04-S1: arenaDrop and narrowArenaDestroy keep GPU-live mappings intact when syncState fails" {
+    const t = std.testing;
+    const FailSync = struct {
+        calls: usize = 0,
+        fn waitFn(ctx: *anyopaque, _: u64) @import("../err_name.zig").Result(void) {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .fail(error.MetalCommand);
+        }
+    };
+    var fail_sync: FailSync = .{};
+    var gpu_word = std.atomic.Value(u32).init(0);
+    var rdma_word = std.atomic.Value(u32).init(0);
+    const rdma_cfg: pass_mod.RdmaSync = .{
+        .gpu_done_buf = .{ .raw = null },
+        .rdma_done_buf = .{ .raw = null },
+        .gpu_done_ptr = &gpu_word,
+        .rdma_done_ptr = &rdma_word,
+        .fence_wait = .{ .raw = null, .max_threads = 1 },
+        .input_coherent = .{ .raw = null, .max_threads = 1 },
+        .fence_update = .{ .raw = null, .max_threads = 1 },
+        .wait_fn = FailSync.waitFn,
+        .ctx = &fail_sync,
+    };
+
+    var dev: metal.Device = .{ .raw = null, .queue = null };
+    var stats: Stats = .{};
+    var refused_fill: pass_mod.RefusedFill = .{};
+    var profiler: pass_mod.KernelProfiler = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    defer retired.deinit(gpa);
+    var mapped_counters: storage.MappedCounters = .{};
+    const env: ExecEnv = .{
+        .dev = &dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = rdma_cfg,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+    };
+    var sched: Scheduler = .{};
+    sched.rdma.rdma_seq_submitted = RdmaSeq.from(1);
+    var guards: GuardCheck = .{};
+    defer guards.guards.deinit(gpa);
+    var why: ?[]const u8 = null;
+    const ref: Refusal = .{ .why = &why };
+    var mgr: Manager = .{};
+    defer mgr.failed_narrow.deinit(gpa);
+
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    const wide_map = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(wide_map);
+    wide_map[0] = 0x5A;
+    const wide_aligned: []align(std.heap.page_size_max) u8 = @alignCast(wide_map);
+    mgr.arena = .{
+        .buffer = .{ .raw = null },
+        .base = wide_aligned.ptr,
+        .pin_state = .failed,
+        .pin_len = page,
+        .mapped = wide_aligned,
+        .layout = .{ .g = page, .h = 0, .replicas = ring_replicas, .alignment = 256, .guard = 0, .keep = 0 },
+        .holders = 1,
+    };
+    mgr.wide_arena_bytes = page;
+    defer {
+        if (mgr.arena) |*ar| {
+            ar.spare.deinit(gpa);
+            ar.live.deinit(gpa);
+            mgr.arena = null;
+        }
+    }
+
+    // Wide arenaRelease must propagate syncState failure without unmapping or clearing mgr.arena.
+    if (mgr.arenaRelease(false, &sched, env, &guards, ref)) |_|
+        return error.TestExpectedError
+    else |e|
+        try t.expectEqual(error.MetalCommand, e);
+    try t.expectEqual(@as(usize, 1), fail_sync.calls);
+    try t.expect(mgr.arena != null);
+    try t.expectEqual(wired_pin.PinState.failed, mgr.arena.?.pin_state);
+    try t.expectEqual(page, mgr.wide_arena_bytes);
+    try t.expectEqual(@as(u8, 0x5A), wide_map[0]);
+
+    // Narrow arenaDestroy must propagate syncState failure without unmapping or removing from failed_narrow.
+    const narrow_map = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(narrow_map);
+    narrow_map[0] = 0xA5;
+    const narrow_aligned: []align(std.heap.page_size_max) u8 = @alignCast(narrow_map);
+    const na = try gpa.create(NarrowArena);
+    defer {
+        na.spare.deinit(gpa);
+        na.live.deinit(gpa);
+        gpa.destroy(na);
+    }
+    na.* = .{
+        .buffer = .{ .raw = null },
+        .base = narrow_aligned.ptr,
+        .pin_state = .failed,
+        .pin_len = page,
+        .mapped = narrow_aligned,
+        .layout = .{ .g = page, .h = 0, .replicas = ring_replicas, .alignment = 256, .guard = 0 },
+        .holders = 1,
+    };
+    try mgr.failed_narrow.append(gpa, na);
+    mgr.narrow_arena_bytes = page;
+    if (mgr.narrowArenaDestroy(na, &sched, env, &guards, ref)) |_|
+        return error.TestExpectedError
+    else |e|
+        try t.expectEqual(error.MetalCommand, e);
+    try t.expectEqual(@as(usize, 2), fail_sync.calls);
+    try t.expectEqual(@as(usize, 1), mgr.failed_narrow.items.len);
+    try t.expectEqual(wired_pin.PinState.failed, na.pin_state);
+    try t.expectEqual(page, mgr.narrow_arena_bytes);
+    try t.expectEqual(@as(u8, 0xA5), narrow_map[0]);
 }
