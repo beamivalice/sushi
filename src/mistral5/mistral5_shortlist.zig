@@ -17,6 +17,7 @@ const buckets = 1024;
 
 // Limit collisions to two rows per bucket on small heads. Rerank uses four SIMD groups.
 fn candidateCount(v: c_int) c_int {
+    if (v <= 0) return 0;
     if (v > 4 * buckets) return buckets;
     return @min(buckets, 4 * @divTrunc(v + 7, 8));
 }
@@ -336,6 +337,8 @@ pub fn checkPacking() !void {
 }
 
 pub fn checkConfidence() !void {
+    try std.testing.expectEqual(@as(c_int, 0), candidateCount(-16));
+    try std.testing.expectEqual(@as(c_int, 0), candidateCount(0));
     try std.testing.expectEqual(@as(c_int, 512), candidateCount(1024));
     try std.testing.expectEqual(@as(c_int, 1024), candidateCount(2048));
     try std.testing.expectEqual(@as(c_int, 1024), candidateCount(4096));

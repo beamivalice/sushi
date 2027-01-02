@@ -649,8 +649,9 @@ pub fn greedyRows(s: mlx.mlx_stream, mk: mlx.mlx_fast_metal_kernel, x: mlx.mlx_a
     defer _ = mlx.mlx_array_free(scc);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const grid_x = std.math.mul(c_int, tiles, 128) catch return error.ShapeOverflow;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, tiles, 2 }, 3, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tiles * 128, rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, rows, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     var pairs = [_]mlx.mlx_array{mlx.mlx_array_new()};
     const mask = if (suppress) |m| blk: {

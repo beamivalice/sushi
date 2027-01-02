@@ -469,7 +469,7 @@ pub const greedy_source =
     \\const int row_base = int(threadgroup_position_in_grid.y);
     \\const device T* x_g = x;
     \\float4 scores = float4(-INFINITY);
-    \\if (n_base + int(NR) <= N) {
+    \\if ((N & (int(NR) - 1)) == 0 && n_base + int(NR) <= N) {
     \\  const device int8_t* w_base = w + int64_t(n_base) * K;
     \\  const device half* sc_g = sc;
 ++ "\n" ++ four_dot ++ "\n" ++
@@ -589,7 +589,7 @@ pub const greedy_rows_source =
     \\const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
     \\const int n_base = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
     \\threadgroup uint2 local[BM_V][4];
-    \\if (n_base + NR <= N) {
+    \\if ((N & (NR - 1)) == 0 && n_base + NR <= N) {
     \\  const device int8_t* w0 = w + int64_t(n_base) * K;
     \\  const device int8_t* w1 = w0 + int64_t(K);
     \\  if constexpr (BM_V <= 2) {
