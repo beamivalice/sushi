@@ -88,7 +88,7 @@ pub const StreamState = struct {
         var pkt: [packet_words]u32 = undefined;
         const overflow = if (total_body > inline_words) try std.heap.c_allocator.alloc(u32, total_body - inline_words) else null;
         defer if (overflow) |ov| std.heap.c_allocator.free(ov);
-        packPacket(head, self.book.items, payload, &pkt, overflow);
+        try packPacket(head, self.book.items, payload, &pkt, overflow);
         try send_fn(&pkt);
         if (overflow) |ov| try send_fn(ov);
         self.seq = next_seq;
@@ -122,7 +122,7 @@ pub const StreamState = struct {
     }
 };
 
-fn writeBodySlice(dst_inline: []u32, dst_over: ?[]u32, offset: usize, src: []const u32) usize {
+fn writeBodySlice(dst_inline: []u32, dst_over: ?[]u32, offset: usize, src: []const u32) error{OverflowTooSmall}!usize {
     var pos = offset;
     var rem = src;
     if (pos < dst_inline.len and rem.len > 0) {
@@ -132,20 +132,21 @@ fn writeBodySlice(dst_inline: []u32, dst_over: ?[]u32, offset: usize, src: []con
         rem = rem[take..];
     }
     if (rem.len > 0) {
-        const over = dst_over.?;
+        const over = dst_over orelse return error.OverflowTooSmall;
         const over_off = pos - dst_inline.len;
+        if (over.len < over_off or over.len - over_off < rem.len) return error.OverflowTooSmall;
         @memcpy(over[over_off..][0..rem.len], rem);
         pos += rem.len;
     }
     return pos;
 }
 
-pub fn packPacket(head: Header, book_records: []const BookRecord, payload: []const u32, pkt: *[packet_words]u32, overflow: ?[]u32) void {
+pub fn packPacket(head: Header, book_records: []const BookRecord, payload: []const u32, pkt: *[packet_words]u32, overflow: ?[]u32) error{OverflowTooSmall}!void {
     pkt[0..Header.words].* = @bitCast(std.mem.toBytes(head));
     @memset(pkt[Header.words..], 0);
     const book_items = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(book_records));
-    const after_book = writeBodySlice(pkt[Header.words..], overflow, 0, book_items);
-    _ = writeBodySlice(pkt[Header.words..], overflow, after_book, payload);
+    const after_book = try writeBodySlice(pkt[Header.words..], overflow, 0, book_items);
+    _ = try writeBodySlice(pkt[Header.words..], overflow, after_book, payload);
 }
 
 pub fn unpackHeader(pkt: *const [packet_words]u32) Header {
@@ -340,7 +341,7 @@ test "rpc: followWith rejects invalid op, invalid book tags, misaligned book_wor
     for ([_]u32{ 0, 999, std.math.maxInt(u32) }) |bad_op| {
         st.seq = 0;
         try expectError(error.SushiTpInvalidOp, decodeOp(bad_op));
-        packPacket(.{ .seq = 1, .op = bad_op }, &.{}, &.{}, &BadWire.pkt, null);
+        try packPacket(.{ .seq = 1, .op = bad_op }, &.{}, &.{}, &BadWire.pkt, null);
         try expectError(error.SushiTpInvalidOp, st.followWith(BadWire.recv));
     }
 
@@ -352,18 +353,18 @@ test "rpc: followWith rejects invalid op, invalid book tags, misaligned book_wor
 
     // Misaligned book_words (not multiple of record_words=5) must fail cleanly.
     st.seq = 0;
-    packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .book_words = 3 }, &.{}, &.{}, &BadWire.pkt, null);
+    try packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .book_words = 3 }, &.{}, &.{}, &BadWire.pkt, null);
     try expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
 
     // Unknown Book tag inside inline bookkeeping record must fail cleanly without leaking body.
     st.seq = 0;
     const bad_book = [_]BookRecord{.{ .kind = 99, .args = .{ 1, 2, 3, 4 } }};
-    packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .book_words = record_words }, &bad_book, &.{}, &BadWire.pkt, null);
+    try packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .book_words = record_words }, &bad_book, &.{}, &BadWire.pkt, null);
     try expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
 
     // Oversized body claim must fail before allocating multi-GiB buffers.
     st.seq = 0;
-    packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .payload_words = @intCast(max_body_words + 1) }, &.{}, &.{}, &BadWire.pkt, null);
+    try packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .payload_words = @intCast(max_body_words + 1) }, &.{}, &.{}, &BadWire.pkt, null);
     try expectError(error.SushiTpPayloadTooLarge, st.followWith(BadWire.recv));
 }
 
@@ -705,4 +706,25 @@ test "rpc: packU64/unpackU64, TpRpcMsg, and SnapRestoreMsg EpochedSnapId round-t
     try t.expect(ok.cp_snap.eql(.{ .epoch = e1, .id = 11 }));
     try t.expect(ok.rows_snap.eql(.{ .epoch = e1, .id = 22 }));
     try expectError(error.TpStaleSnapshot, decodeSnapRestoreMsg(&raw, .invalid));
+}
+
+test "rpc: packPacket returns OverflowTooSmall when overflow is missing or too short" {
+    const t = std.testing;
+    var pkt: [packet_words]u32 = undefined;
+    const wide_payload: [inline_words + 3]u32 = @splat(7);
+    try expectError(error.OverflowTooSmall, packPacket(.{}, &.{}, &wide_payload, &pkt, null));
+    var short_over: [2]u32 = undefined;
+    try expectError(error.OverflowTooSmall, packPacket(.{}, &.{}, &wide_payload, &pkt, &short_over));
+    var exact_over: [3]u32 = undefined;
+    try packPacket(.{}, &.{}, &wide_payload, &pkt, &exact_over);
+    try t.expectEqualSlices(u32, wide_payload[inline_words..], &exact_over);
+
+    // Book records filling inline_words + payload spilling into overflow.
+    const book: [(inline_words / record_words) + 1]BookRecord = @splat(BookRecord.init(.arm, .{ 1, 2, 3, 4 }));
+    const needed = book.len * record_words + 1 - inline_words;
+    try expectError(error.OverflowTooSmall, packPacket(.{}, &book, &.{9}, &pkt, null));
+    var book_over: [16]u32 = undefined;
+    try expectError(error.OverflowTooSmall, packPacket(.{}, &book, &.{9}, &pkt, book_over[0 .. needed - 1]));
+    try packPacket(.{}, &book, &.{9}, &pkt, book_over[0..needed]);
+    try t.expectEqual(@as(u32, 9), book_over[needed - 1]);
 }

@@ -1270,3 +1270,263 @@ test "cache_rdma: offer allocation failure closes a newly opened sender" {
     try t.expectEqual(0, sender.activeQpCount(t.io));
     try t.expectEqual(0, cache.reserved);
 }
+
+test "cache_rdma: observers do not stall while quiesce or sweepExpired joins a blocked offer worker" {
+    const Hook = struct {
+        var entered: std.Io.Event = .unset;
+        var resume_ev: std.Io.Event = .unset;
+
+        fn serve(_: *anyopaque, _: *anyopaque, _: [*]const u8, _: usize, _: *const [16]u8, _: *std.atomic.Value(c_int), _: u64, _: [*]u8, _: usize) callconv(.c) rdma.ServeStatus {
+            entered.set(t.io);
+            resume_ev.waitUncancelable(t.io);
+            return .cancelled;
+        }
+    };
+    const Run = struct {
+        fn check(use_sweep: bool) !void {
+            var fabric = rdma.LoopbackFabric.init(a);
+            defer fabric.deinit();
+            var tr = fabric.transport();
+            tr.serve_offer = Hook.serve;
+            var src: Cache = .{};
+            var dst: Cache = .{};
+            const source = src.service();
+            const dest = dst.service();
+            var sender = rdma.Manager.init(a, tr);
+            defer sender.deinit(t.io);
+            var receiver = rdma.Manager.init(a, fabric.transport());
+            defer receiver.deinit(t.io);
+            clock_ms = 0;
+            sender.clock_fn = clock;
+            Hook.entered = .unset;
+            Hook.resume_ev = .unset;
+
+            const reply = try api(&sender, &source, "POST", "/v1/cache/rdma/offer", offer_request);
+            defer reply.deinit(a);
+            const parsed = try readReply(Offer, reply);
+            defer parsed.deinit();
+            try connectOffer(&sender, &source, &receiver, &dest, parsed.value);
+            try Hook.entered.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+            if (use_sweep) clock_ms = @intCast(offer_request.expires_ms + 1);
+
+            const Op = struct {
+                removed: usize = 0,
+                sweep: bool,
+                fn run(self: *@This(), mgr: *rdma.Manager) void {
+                    if (self.sweep) {
+                        self.removed = mgr.sweepExpired(t.io);
+                    } else {
+                        _ = mgr.quiesce(t.io);
+                    }
+                }
+            };
+            var op: Op = .{ .sweep = use_sweep };
+            const th = try std.Thread.spawn(.{}, Op.run, .{ &op, &sender });
+            var joined = false;
+            defer if (!joined) th.join();
+            defer Hook.resume_ev.set(t.io);
+
+            const limit = std.Io.Clock.awake.now(t.io).toMilliseconds() + 3000;
+            while (true) {
+                sender.mu.lockUncancelable(t.io);
+                const joining = sender.offers.items.len > 0 and sender.offers.items[0].joining;
+                sender.mu.unlock(t.io);
+                if (joining) break;
+                if (std.Io.Clock.awake.now(t.io).toMilliseconds() >= limit) return error.JoinDidNotStart;
+                try std.Thread.yield();
+            }
+            try t.expectEqual(@as(usize, 1), sender.activeOfferCount(t.io));
+            try t.expectEqual(@as(usize, 1), sender.activeQpCount(t.io));
+            Hook.resume_ev.set(t.io);
+            th.join();
+            joined = true;
+            if (use_sweep) try t.expectEqual(@as(usize, 1), op.removed);
+            try t.expectEqual(@as(usize, 0), sender.activeOfferCount(t.io));
+            try t.expectEqual(@as(usize, 0), sender.activeQpCount(t.io));
+        }
+    };
+    try Run.check(true);
+    try Run.check(false);
+}
+
+test "cache_rdma: quarantine blocks reset reattach and concurrent delete reports already_released" {
+    const Hook = struct {
+        var entered: std.Io.Event = .unset;
+        var resume_ev: std.Io.Event = .unset;
+
+        fn serve(_: *anyopaque, _: *anyopaque, _: [*]const u8, _: usize, _: *const [16]u8, _: *std.atomic.Value(c_int), _: u64, _: [*]u8, _: usize) callconv(.c) rdma.ServeStatus {
+            entered.set(t.io);
+            resume_ev.waitUncancelable(t.io);
+            return .cancelled;
+        }
+    };
+    const DeleteOp = struct {
+        path: []const u8,
+        status: ?[]const u8 = null,
+        err: ?anyerror = null,
+        fn run(self: *@This(), mgr: *rdma.Manager, svc: *const transfer.Service) void {
+            const resp = api(mgr, svc, "DELETE", self.path, .{}) catch |err| {
+                self.err = err;
+                return;
+            };
+            defer resp.deinit(a);
+            const parsed = readReply(struct { status: []const u8 }, resp) catch |err| {
+                self.err = err;
+                return;
+            };
+            defer parsed.deinit();
+            self.status = a.dupe(u8, parsed.value.status) catch |err| {
+                self.err = err;
+                return;
+            };
+        }
+    };
+    const ResetOp = struct {
+        rdma_dev: []const u8,
+        http_status: u16 = 0,
+        err: ?anyerror = null,
+        fn run(self: *@This(), mgr: *rdma.Manager, svc: *const transfer.Service) void {
+            const resp = api(mgr, svc, "POST", "/v1/cache/rdma/accept", .{
+                .peer_id = offer_request.peer_id,
+                .rdma_dev = self.rdma_dev,
+                .reset = true,
+            }) catch |err| {
+                self.err = err;
+                return;
+            };
+            defer resp.deinit(a);
+            self.http_status = resp.status;
+        }
+    };
+    const Run = struct {
+        fn setup(fabric: *rdma.LoopbackFabric, src: *Cache, dst: *Cache) !struct {
+            sender: rdma.Manager,
+            receiver: rdma.Manager,
+            source: transfer.Service,
+            dest: transfer.Service,
+            reply: transfer.Response,
+            offer: std.json.Parsed(Offer),
+        } {
+            var tr = fabric.transport();
+            tr.serve_offer = Hook.serve;
+            const source = src.service();
+            const dest = dst.service();
+            var sender = rdma.Manager.init(a, tr);
+            errdefer sender.deinit(t.io);
+            var receiver = rdma.Manager.init(a, fabric.transport());
+            errdefer receiver.deinit(t.io);
+            clock_ms = 0;
+            sender.clock_fn = clock;
+            Hook.entered = .unset;
+            Hook.resume_ev = .unset;
+            const reply = try api(&sender, &source, "POST", "/v1/cache/rdma/offer", offer_request);
+            errdefer reply.deinit(a);
+            const parsed = try readReply(Offer, reply);
+            errdefer parsed.deinit();
+            try connectOffer(&sender, &source, &receiver, &dest, parsed.value);
+            try Hook.entered.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+            return .{ .sender = sender, .receiver = receiver, .source = source, .dest = dest, .reply = reply, .offer = parsed };
+        }
+        fn waitJoining(mgr: *rdma.Manager) !void {
+            const limit = std.Io.Clock.awake.now(t.io).toMilliseconds() + 3000;
+            while (true) {
+                mgr.mu.lockUncancelable(t.io);
+                const joining = mgr.offers.items.len > 0 and mgr.offers.items[0].joining;
+                mgr.mu.unlock(t.io);
+                if (joining) return;
+                if (std.Io.Clock.awake.now(t.io).toMilliseconds() >= limit) return error.JoinDidNotStart;
+                try std.Thread.yield();
+            }
+        }
+    };
+
+    // Case 1: quarantine winning join must not be reattached by a concurrent reset accept.
+    {
+        var fabric = rdma.LoopbackFabric.init(a);
+        defer fabric.deinit();
+        var src: Cache = .{};
+        var dst: Cache = .{};
+        var s = try Run.setup(&fabric, &src, &dst);
+        defer s.reply.deinit(a);
+        defer s.offer.deinit();
+        defer s.receiver.deinit(t.io);
+        defer s.sender.deinit(t.io);
+        const del_path = try std.fmt.allocPrint(a, "/v1/cache/rdma/offer/{s}?clean=0", .{s.offer.value.transfer_id});
+        defer a.free(del_path);
+
+        var del_op: DeleteOp = .{ .path = del_path };
+        var reset_op: ResetOp = .{ .rdma_dev = s.offer.value.rdma_dev };
+        const th1 = try std.Thread.spawn(.{}, DeleteOp.run, .{ &del_op, &s.sender, &s.source });
+        var th1_joined = false;
+        defer if (!th1_joined) th1.join();
+        defer Hook.resume_ev.set(t.io);
+        try Run.waitJoining(&s.sender);
+
+        const th2 = try std.Thread.spawn(.{}, ResetOp.run, .{ &reset_op, &s.sender, &s.source });
+        var th2_joined = false;
+        defer if (!th2_joined) th2.join();
+        try std.Io.sleep(t.io, .fromMilliseconds(30), .awake);
+        Hook.resume_ev.set(t.io);
+        th1.join();
+        th1_joined = true;
+        th2.join();
+        th2_joined = true;
+        defer if (del_op.status) |st| a.free(st);
+
+        try t.expectEqual(@as(?anyerror, null), del_op.err);
+        try t.expectEqual(@as(?anyerror, null), reset_op.err);
+        try t.expectEqualStrings("quarantined", del_op.status.?);
+        try t.expectEqual(@as(u16, 200), reset_op.http_status);
+        s.sender.mu.lockUncancelable(t.io);
+        try t.expectEqual(@as(usize, 1), s.sender.offers.items.len);
+        try t.expect(s.sender.offers.items[0].quarantined);
+        try t.expect(s.sender.offers.items[0].link == null);
+        s.sender.mu.unlock(t.io);
+        const next_offer = try api(&s.sender, &s.source, "POST", "/v1/cache/rdma/offer", offer_request);
+        defer next_offer.deinit(a);
+        try t.expectEqual(@as(u16, 200), next_offer.status);
+    }
+
+    // Case 2: concurrent clean=1 and clean=0 deletes report already_released to the loser.
+    {
+        var fabric = rdma.LoopbackFabric.init(a);
+        defer fabric.deinit();
+        var src: Cache = .{};
+        var dst: Cache = .{};
+        var s = try Run.setup(&fabric, &src, &dst);
+        defer s.reply.deinit(a);
+        defer s.offer.deinit();
+        defer s.receiver.deinit(t.io);
+        defer s.sender.deinit(t.io);
+        const clean_path = try std.fmt.allocPrint(a, "/v1/cache/rdma/offer/{s}?clean=1", .{s.offer.value.transfer_id});
+        defer a.free(clean_path);
+        const quar_path = try std.fmt.allocPrint(a, "/v1/cache/rdma/offer/{s}?clean=0", .{s.offer.value.transfer_id});
+        defer a.free(quar_path);
+
+        var op1: DeleteOp = .{ .path = clean_path };
+        var op2: DeleteOp = .{ .path = quar_path };
+        const th1 = try std.Thread.spawn(.{}, DeleteOp.run, .{ &op1, &s.sender, &s.source });
+        var th1_joined = false;
+        defer if (!th1_joined) th1.join();
+        defer Hook.resume_ev.set(t.io);
+        try Run.waitJoining(&s.sender);
+
+        const th2 = try std.Thread.spawn(.{}, DeleteOp.run, .{ &op2, &s.sender, &s.source });
+        var th2_joined = false;
+        defer if (!th2_joined) th2.join();
+        try std.Io.sleep(t.io, .fromMilliseconds(30), .awake);
+        Hook.resume_ev.set(t.io);
+        th1.join();
+        th1_joined = true;
+        th2.join();
+        th2_joined = true;
+        defer if (op1.status) |st| a.free(st);
+        defer if (op2.status) |st| a.free(st);
+
+        try t.expectEqual(@as(?anyerror, null), op1.err);
+        try t.expectEqual(@as(?anyerror, null), op2.err);
+        try t.expectEqualStrings("released", op1.status.?);
+        try t.expectEqualStrings("already_released", op2.status.?);
+        try t.expectEqual(@as(usize, 0), s.sender.activeOfferCount(t.io));
+    }
+}
