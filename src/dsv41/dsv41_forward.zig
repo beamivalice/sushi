@@ -70,6 +70,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     var total_rows: usize = 0;
     for (segs, 0..) |sg, i| {
         if (sg.ids.len == 0 or sg.ids.len > m.verifySlack()) return error.Dsv41RowsWidth;
+        try types.validateTokenIds(sg.ids, m.cfg.vocab);
         total_rows += sg.ids.len;
         if (sg.request.state == null) return error.Dsv41NoLiveState;
         variants[i] = .{ .active = sg.request.ablation, .rows = sg.ids.len };
@@ -1420,6 +1421,9 @@ fn draftPass(
     const st = try dsv41_model.ensureState(m);
     const n = st.n;
     const ds = &(m.dspark orelse return error.Dsv41NoDspark);
+    const t1_i32 = try types.validateTokenId(t1, c.vocab);
+    var in: [cfg_mod.max_block]i32 = undefined;
+    for (in[0..B], 0..) |*v, k| v.* = if (k == 0) t1_i32 else try types.validateTokenId(c.dspark.noise_id, c.vocab);
     if (warm_engram and saved_profile == null) {
         dsv41_model.warmDraftEngram(m, st, t1);
     } else {
@@ -1429,8 +1433,6 @@ fn draftPass(
     var sc = m.scope();
     defer sc.deinit();
     const hc = c.hc_mult;
-    var in: [cfg_mod.max_block]i32 = undefined;
-    for (in[0..B], 0..) |*v, k| v.* = try types.validateTokenId(if (k == 0) t1 else c.dspark.noise_id, c.vocab);
     const emb = try m.embed.rows(&sc, try sc.ints(in[0..B], &.{ci(B)}), m.act);
     var x = try draftStart(&sc, m, emb, B, st.ablation);
     var pre = try draftPreMatrix(&sc, B, hc);
@@ -1467,7 +1469,7 @@ fn draftPass(
         if (timing.fence_draft) try evalAll(&.{logits});
         timing.mark(.head);
     }
-    var cur = try sc.reshape(try sc.i(@intCast(t1)), &.{1});
+    var cur = try sc.reshape(try sc.i(t1_i32), &.{1});
     var picks: [cfg_mod.max_block]A = undefined;
     var rows: [cfg_mod.max_block]A = undefined;
     var confs: [cfg_mod.max_block]A = undefined;
@@ -2391,6 +2393,7 @@ pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows
     defer m.dropDraftEngramWarm();
     const st = try dsv41_model.ensureState(m);
     if (st.verify != null or ids.len <= m.cfg.window) return error.Dsv41NoCedSplit;
+    try types.validateTokenIds(ids, m.cfg.vocab);
     transient_peak.begin();
     defer transient_peak.end(.prefill_chunk, ids.len, null);
     const early = prefetchStateEngram(m, st, ids) catch null;

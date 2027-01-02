@@ -224,6 +224,7 @@ fn prefetch(m: *model.Model, ps: []const model.Pass, total: usize) !?*engram.Pre
 }
 
 fn run(m: *model.Model, segs: []forward.Seg, ids: []const u32, layout: *const Layout, outputs: ?[]const *PrefilledRow) !void {
+    try types.validateTokenIds(ids, m.cfg.vocab);
     const ps = try m.gpa.alloc(model.Pass, segs.len);
     defer m.gpa.free(ps);
     var made: usize = 0;
@@ -244,7 +245,6 @@ fn run(m: *model.Model, segs: []forward.Seg, ids: []const u32, layout: *const La
     {
         var sc = m.scope();
         defer sc.deinit();
-        try types.validateTokenIds(ids, m.cfg.vocab);
         const flat = try sc.ints(@ptrCast(ids), &.{ci(ids.len)});
         const emb = try m.embed.rows(&sc, flat, m.act);
         const x, const pre = try model.startStreams(&sc, m, emb, ids.len, null);

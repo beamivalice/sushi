@@ -741,6 +741,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
     if (sub_max == 0 or N <= sub_max or N <= c.window) return error.Dsv41NoCedSplit;
     const rem = N % sub_max;
     if (rem != 0 and rem <= minTailRows(c.window)) return error.Dsv41NoCedSplit;
+    try types.validateTokenIds(ids, c.vocab);
     const K = (N + sub_max - 1) / sub_max;
     const s = m.s;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -911,7 +912,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
             defer gscope.end();
             var sc = m.scope();
             defer sc.deinit();
-            try types.validateTokenIdsToI32(ids[sb.off .. sb.off + sb.len], host_id_scratch[0..sb.len], m.cfg.vocab);
+            for (ids[sb.off .. sb.off + sb.len], host_id_scratch[0..sb.len]) |t, *dst| dst.* = @intCast(t);
             const id_arr = try sc.ints(host_id_scratch[0..sb.len], &.{ci(sb.len)});
             var emb = try m.embed.rows(&sc, id_arr, m.act);
             var img: A = none;
