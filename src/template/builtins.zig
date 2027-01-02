@@ -2138,8 +2138,8 @@ fn callMethod(r: *Renderer, recv: Value, m: value.Method, args: []const Value, k
     }
 }
 
-/// jinja.cpp's `str.indent(width, first, blank)`: lines split at `\n`, a trailing newline kept (indented when
-/// `blank`), and an empty first line leaves the next one counted as first.
+/// `str.indent(width, first, blank)`: lines split at `\n`, a trailing newline kept (indented when `blank`),
+/// and leading empty lines counted by index to match the `indent` filter.
 fn cppIndent(r: *Renderer, s: []const u8, width: ?Value, first_v: ?Value, blank_v: ?Value) Failure![]const u8 {
     @setRuntimeSafety(true);
     const pad: []const u8 = if (width) |w| switch (w) {
@@ -2157,10 +2157,11 @@ fn cppIndent(r: *Renderer, s: []const u8, width: ?Value, first_v: ?Value, blank_
     const blank = if (blank_v) |v| value.truthy(v) else false;
     var out = std.ArrayList(u8).empty;
     var lines = std.mem.splitScalar(u8, s, '\n');
-    while (lines.next()) |line| {
+    var line_idx: usize = 0;
+    while (lines.next()) |line| : (line_idx += 1) {
         if (lines.index == null and line.len == 0) break;
-        if (out.items.len > 0) try out.append(r.arena, '\n');
-        if (if (out.items.len == 0) first else line.len > 0 or blank) try out.appendSlice(r.arena, pad);
+        if (line_idx > 0) try out.append(r.arena, '\n');
+        if (if (line_idx == 0) first else line.len > 0 or blank) try out.appendSlice(r.arena, pad);
         try out.appendSlice(r.arena, line);
         try r.charge(out.items.len);
     }
@@ -2873,9 +2874,9 @@ test "template builtins: SIMD splitLinesBuf matches scalar reference across leng
 
     // Every line break (ASCII, CRLF, Unicode) and non-break control/UTF-8 at every lane 0..16 and chunk 1.
     const breaks = [_][]const u8{
-        "\n",     "\r",     "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e",
-        "\xc2\x85", "\xe2\x80\xa8", "\xe2\x80\xa9",
-        "\x00",   "\t",     "\x1f", "\x7f", "\xc3\xa9", "\xe4\xb8\xad", "\x80", "\xff",
+        "\n",           "\r",           "\r\n",         "\x0b", "\x0c", "\x1c", "\x1d", "\x1e",
+        "\xc2\x85",     "\xe2\x80\xa8", "\xe2\x80\xa9", "\x00", "\t",   "\x1f", "\x7f", "\xc3\xa9",
+        "\xe4\xb8\xad", "\x80",         "\xff",
     };
     for (breaks) |brk| {
         for (0..18) |lane| {
@@ -2884,5 +2885,23 @@ test "template builtins: SIMD splitLinesBuf matches scalar reference across leng
             try expectLines(buf[0 .. lane + brk.len]);
             try expectLines(buf[0..40]);
         }
+    }
+}
+
+test "str.indent matches indent filter on leading empty lines" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var diag = template.Diagnostic{};
+
+    const cases = [_]struct { tpl: []const u8, want: []const u8 }{
+        .{ .tpl = "{{ '\\na'.indent(2) }}|{{ '\\na'|indent(2) }}", .want = "\n  a|\n  a" },
+        .{ .tpl = "{{ '\\n\\nb'.indent(2) }}|{{ '\\n\\nb'|indent(2) }}", .want = "\n\n  b|\n\n  b" },
+        .{ .tpl = "{{ '\\n\\n'.indent(2) }}|{{ '\\n\\n'|indent(2) }}", .want = "\n\n|\n\n" },
+        .{ .tpl = "{{ '\\na'.indent(2, true) }}|{{ '\\na'|indent(2, true) }}", .want = "  \n  a|  \n  a" },
+        .{ .tpl = "{{ '\\na'.indent('', true) }}|{{ '\\na'|indent('', true) }}", .want = "\na|\na" },
+    };
+    for (cases) |c| {
+        try testing.expectEqualStrings(c.want, try renderForTest(a, c.tpl, "[]", null, "{}", false, &diag));
     }
 }

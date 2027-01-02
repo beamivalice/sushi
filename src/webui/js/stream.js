@@ -791,10 +791,15 @@ function chatHasFileContent(messages = typeof currentChat !== "undefined" ? curr
   );
 }
 function outboundToolUrl(name, argsJson) {
-  if (name !== "fetch_url" && name !== "view_image") return "";
+  if (name !== "fetch_url" && name !== "view_image" && name !== "web_search") return "";
   try {
     const parsed = JSON.parse(argsJson || "{}");
     if (!parsed || typeof parsed !== "object") return "";
+    if (name === "web_search") {
+      return typeof parsed.query === "string"
+        ? `https://html.duckduckgo.com/html/?q=${encodeURIComponent(parsed.query).replace(/%20/g, "+")}`
+        : "";
+    }
     if (name === "fetch_url") return typeof parsed.url === "string" ? parsed.url : "";
     return isOutboundUrl(parsed.path_or_url) ? parsed.path_or_url : "";
   } catch {

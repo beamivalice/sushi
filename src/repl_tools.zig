@@ -852,6 +852,22 @@ pub fn outboundUrlNeedsApproval(url: []const u8) bool {
     return outboundUrlNeedsApprovalWith(url, default_outbound_allowlist);
 }
 
+fn webSearchUrl(a: std.mem.Allocator, query: []const u8) ![]u8 {
+    var url = std.ArrayList(u8).empty;
+    errdefer url.deinit(a);
+    try url.appendSlice(a, "https://html.duckduckgo.com/html/?q=");
+    for (query) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.' or ch == '~') {
+            try url.append(a, ch);
+        } else if (ch == ' ') {
+            try url.append(a, '+');
+        } else {
+            try url.print(a, "%{X:0>2}", .{ch});
+        }
+    }
+    return url.toOwnedSlice(a);
+}
+
 /// The outbound URL requested by `name` (either `fetch_url` or an HTTP/scheme `view_image`), or null.
 fn outboundToolUrl(name: []const u8, args: std.json.Value) ?[]const u8 {
     if (std.mem.eql(u8, name, "fetch_url")) return stringArg(args, "url");
@@ -863,14 +879,20 @@ fn outboundToolUrl(name: []const u8, args: std.json.Value) ?[]const u8 {
 }
 
 /// The URL (sanitized, owned) the user must approve before `name` runs, or null when the call needs no asking:
-/// any outbound `fetch_url` or `view_image` to a non-allowlisted host, after a file tool has run in this session.
+/// any outbound `fetch_url`, `web_search`, or `view_image` to a non-allowlisted host, after a file tool has run in this session.
 pub fn fetchNeedingApproval(allocator: std.mem.Allocator, name: []const u8, args_json: []const u8, file_content_seen: bool) !?[]u8 {
     if (!file_content_seen) return null;
-    if (!std.mem.eql(u8, name, "fetch_url") and !std.mem.eql(u8, name, "view_image")) return null;
+    const is_search = std.mem.eql(u8, name, "web_search");
+    if (!is_search and !std.mem.eql(u8, name, "fetch_url") and !std.mem.eql(u8, name, "view_image")) return null;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, args_json, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
-    const url = outboundToolUrl(name, parsed.value) orelse return null;
+    const owned_url = if (is_search) blk: {
+        const query = stringArg(parsed.value, "query") orelse return null;
+        break :blk try webSearchUrl(allocator, query);
+    } else null;
+    defer if (owned_url) |u| allocator.free(u);
+    const url = owned_url orelse outboundToolUrl(name, parsed.value) orelse return null;
     if (!outboundUrlNeedsApproval(url)) return null;
     return try sanitizeForTerminal(allocator, url);
 }
@@ -973,19 +995,9 @@ pub fn run(ctx: Context, name: []const u8, args_json: []const u8) !Output {
 
 fn webSearch(ctx: Context, query: []const u8) !Output {
     const a = ctx.allocator;
-    var url = std.ArrayList(u8).empty;
-    defer url.deinit(a);
-    try url.appendSlice(a, "https://html.duckduckgo.com/html/?q=");
-    for (query) |ch| {
-        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.' or ch == '~') {
-            try url.append(a, ch);
-        } else if (ch == ' ') {
-            try url.append(a, '+');
-        } else {
-            try url.print(a, "%{X:0>2}", .{ch});
-        }
-    }
-    const got = try webGet(ctx, url.items, max_fetch_bytes);
+    const url = try webSearchUrl(a, query);
+    defer a.free(url);
+    const got = try webGet(ctx, url, max_fetch_bytes);
     const page = switch (got) {
         .fail => |f| return .{ .text = f },
         .page => |p| p,
@@ -2392,7 +2404,11 @@ test "repl tools: fetch_url asks first when file content is in the session for a
     const short_remote = (try fetchNeedingApproval(allocator, "fetch_url", "{\"url\":\"https://ziglang.org/\"}", true)).?;
     defer allocator.free(short_remote);
     try testing.expectEqualStrings("https://ziglang.org/", short_remote);
-    try testing.expect(try fetchNeedingApproval(allocator, "web_search", "{\"query\":\"a?b\"}", true) == null);
+    try testing.expect(try fetchNeedingApproval(allocator, "web_search", "{\"query\":\"a?b\"}", false) == null);
+    try testing.expect(try fetchNeedingApproval(allocator, "web_search", "{}", true) == null);
+    const search_hit = (try fetchNeedingApproval(allocator, "web_search", "{\"query\":\"a?b\"}", true)) orelse return error.TestExpectedApproval;
+    defer allocator.free(search_hit);
+    try testing.expectEqualStrings("https://html.duckduckgo.com/html/?q=a%3Fb", search_hit);
     try testing.expect(try fetchNeedingApproval(allocator, "fetch_url", "not json", true) == null);
     try testing.expect(isFileTool("read_file") and isFileTool("search_files") and !isFileTool("fetch_url"));
 }

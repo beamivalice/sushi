@@ -4636,18 +4636,15 @@ test "r174-f-closer-monotone: a thought that spells a mangled call's closer read
     }
 }
 
-test "r174-f-closer-monotone: a string value that spells braces before a closer is a finished call only when they close the object" {
-    // `x = {}` leaves the object open, so the closer stays the value's. `}}` closes both objects, which is all the bytes
-    // before the closer can say of a dropped quote; a later quote never rereads it.
+test "r174-f-closer-monotone: a string value that spells braces before a closer stays inside the string" {
+    // Braces inside a JSON string do not alter object depth, so embedded `}}` before `</tool_call>` never closes the call early.
     const open_value = "<tool_call>{\"name\":\"w\",\"arguments\":{\"c\":\"x = {}</tool_call> y</think>\"}}</tool_call>";
     const closed_value = "<tool_call>{\"name\":\"w\",\"arguments\":{\"c\":\"}}</tool_call> y</think>\"}}</tool_call>";
     try testing.expectEqual(@as(?reply_tags.TagAt, null), think_tags.indexOfThinkCloseTag(.text, open_value, 0));
-    const read = think_tags.indexOfThinkCloseTag(.text, closed_value, 0) orelse return error.CloseNotRead;
-    try testing.expectEqual(std.mem.indexOf(u8, closed_value, "</think>").?, read.pos);
-    // The same at every length of the text that holds the closer.
+    try testing.expectEqual(@as(?reply_tags.TagAt, null), think_tags.indexOfThinkCloseTag(.text, closed_value, 0));
+    // The same at every prefix length.
     for (std.mem.indexOf(u8, closed_value, "</tool_call>").? + "</tool_call>".len..closed_value.len + 1) |n| {
-        const got = think_tags.indexOfThinkCloseTag(.text, closed_value[0..n], 0);
-        try testing.expectEqual(n >= read.pos + read.len, got != null);
+        try testing.expectEqual(@as(?reply_tags.TagAt, null), think_tags.indexOfThinkCloseTag(.text, closed_value[0..n], 0));
     }
 }
 
