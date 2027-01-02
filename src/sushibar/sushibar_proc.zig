@@ -211,10 +211,27 @@ fn commMatches(comm_field: []const u8, want: []const u8) bool {
     return std.mem.eql(u8, comm, want[0..@min(want.len, kinfo_comm_len)]);
 }
 
-fn scanPidListeners(pid: i32, out: []logic.Listener, n: *usize, fds: *[2048]FdInfo) void {
-    const got = proc_pidinfo(pid, proc_pidlistfds, 0, fds, @sizeOf(@TypeOf(fds.*)));
-    if (got <= 0) return;
-    for (fds[0 .. @as(usize, @intCast(got)) / @sizeOf(FdInfo)]) |f| {
+fn scanPidListeners(pid: i32, out: []logic.Listener, n: *usize, stack: []FdInfo, heap: *?[]FdInfo) void {
+    const max_fds: usize = 1 << 20;
+    var cur: []FdInfo = heap.* orelse stack;
+    var fds: []const FdInfo = &.{};
+    for (0..6) |_| {
+        const cap_bytes: c_int = @intCast(cur.len * @sizeOf(FdInfo));
+        const got = proc_pidinfo(pid, proc_pidlistfds, 0, cur.ptr, cap_bytes);
+        if (got <= 0) return;
+        const got_usize: usize = @intCast(got);
+        fds = cur[0 .. got_usize / @sizeOf(FdInfo)];
+        if (got_usize < @as(usize, @intCast(cap_bytes)) or cur.len >= max_fds) break;
+        const est = proc_pidinfo(pid, proc_pidlistfds, 0, null, 0);
+        const est_fds: usize = if (est > 0) (@as(usize, @intCast(est)) + @sizeOf(FdInfo) - 1) / @sizeOf(FdInfo) else 0;
+        const next_len = @min(@max(cur.len * 2, est_fds + est_fds / 4 + 64), max_fds);
+        if (next_len <= cur.len) break;
+        const grown = std.heap.page_allocator.alloc(FdInfo, next_len) catch break;
+        if (heap.*) |old| std.heap.page_allocator.free(old);
+        heap.* = grown;
+        cur = grown;
+    }
+    for (fds) |f| {
         if (f.fd_type != prox_fdtype_socket) continue;
         const bound = listeningSocket(pid, f.fd) orelse continue;
         if (n.* == out.len) return;
@@ -277,6 +294,8 @@ pub fn listeners(out: []logic.Listener, only_exe: ?[]const u8) []logic.Listener 
     var n: usize = 0;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     var fds: [2048]FdInfo = undefined;
+    var fds_heap: ?[]FdInfo = null;
+    defer if (fds_heap) |buf| std.heap.page_allocator.free(buf);
 
     if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
         var got: usize = 0;
@@ -292,7 +311,7 @@ pub fn listeners(out: []logic.Listener, only_exe: ?[]const u8) []logic.Listener 
                     const exe = exeOfPid(pid, &exe_buf) orelse continue;
                     if (!std.mem.eql(u8, std.fs.path.basename(exe), want)) continue;
                 }
-                scanPidListeners(pid, out, &n, &fds);
+                scanPidListeners(pid, out, &n, &fds, &fds_heap);
                 if (n == out.len) return out[0..n];
             }
             return out[0..n];
@@ -308,7 +327,7 @@ pub fn listeners(out: []logic.Listener, only_exe: ?[]const u8) []logic.Listener 
             const exe = exeOfPid(pid, &exe_buf) orelse continue;
             if (!std.mem.eql(u8, std.fs.path.basename(exe), want)) continue;
         }
-        scanPidListeners(pid, out, &n, &fds);
+        scanPidListeners(pid, out, &n, &fds, &fds_heap);
         if (n == out.len) return out[0..n];
     }
     return out[0..n];
@@ -428,6 +447,54 @@ test "listeners: one listener is listed once, and portInUse sees it" {
         if (x.port == l.port and x.pid == selfPid()) hits += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), hits);
+}
+
+test "listeners: finds a loopback listener past 2048 open FDs" {
+    const rlimit_nofile: c_int = 8;
+    const Rlimit = extern struct { cur: u64, max: u64 };
+    const RL = struct {
+        extern "c" fn getrlimit(resource: c_int, rlp: *Rlimit) c_int;
+        extern "c" fn setrlimit(resource: c_int, rlp: *const Rlimit) c_int;
+    };
+    const need_fds = 2060;
+    const want_cur: u64 = 2200;
+    var orig: Rlimit = undefined;
+    const raised = if (RL.getrlimit(rlimit_nofile, &orig) == 0 and orig.cur < want_cur) blk: {
+        const next: Rlimit = .{ .cur = @min(want_cur, orig.max), .max = orig.max };
+        if (next.cur < want_cur or RL.setrlimit(rlimit_nofile, &next) != 0) break :blk false;
+        break :blk true;
+    } else false;
+    defer if (raised) {
+        _ = RL.setrlimit(rlimit_nofile, &orig);
+    };
+
+    const devnull = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (devnull < 0) return error.OpenFailed;
+    defer _ = std.c.close(devnull);
+
+    var extra_fds: [need_fds]c_int = undefined;
+    var opened: usize = 0;
+    defer for (extra_fds[0..opened]) |fd| {
+        _ = std.c.close(fd);
+    };
+    while (opened < need_fds) : (opened += 1) {
+        const fd = std.c.dup(devnull);
+        if (fd < 0) return error.SkipZigTest;
+        extra_fds[opened] = fd;
+    }
+
+    const l = try testListener();
+    defer _ = std.c.close(l.fd);
+    try std.testing.expect(l.fd > 2048);
+
+    var exe: [std.fs.max_path_bytes]u8 = undefined;
+    const me = std.fs.path.basename(exeOfPid(selfPid(), &exe).?);
+    var buf: [64]logic.Listener = undefined;
+    var seen = false;
+    for (listeners(&buf, me)) |x| {
+        if (x.port == l.port and x.pid == selfPid()) seen = true;
+    }
+    try std.testing.expect(seen);
 }
 
 test "listeners: carry the address the socket is bound to" {

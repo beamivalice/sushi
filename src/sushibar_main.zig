@@ -554,11 +554,43 @@ fn quitStop() void {
     quit();
 }
 
-fn quit() void {
+extern "c" var _dispatch_main_q: anyopaque;
+extern "c" var _dispatch_source_type_signal: anyopaque;
+extern "c" fn dispatch_source_create(source_type: *const anyopaque, handle: usize, mask: usize, queue: *anyopaque) ?*anyopaque;
+extern "c" fn dispatch_source_set_event_handler_f(source: *anyopaque, handler: *const fn (?*anyopaque) callconv(.c) void) void;
+extern "c" fn dispatch_resume(object: *anyopaque) void;
+
+var g_sigterm_src: ?*anyopaque = null;
+var g_sigint_src: ?*anyopaque = null;
+
+fn cleanupOnExit(bar_exe: []const u8) void {
     presets_view.flushPendingSave();
-    if (proc.verifiedPid(g_io, g_bar_pid_path, poller.bar_exe, false)) |e| {
+    if (g_bar_pid_path.len == 0) return;
+    if (proc.verifiedPid(g_io, g_bar_pid_path, bar_exe, false)) |e| {
         if (e.pid == proc.selfPid()) proc.removePid(g_io, g_bar_pid_path);
     }
+}
+
+fn onTermSignal(_: ?*anyopaque) callconv(.c) void {
+    quit();
+}
+
+/// Delivers SIGTERM/SIGINT on the main dispatch queue so AppKit and preset saves clean up safely.
+fn installSignalSource(sig: std.posix.SIG) ?*anyopaque {
+    const src = dispatch_source_create(&_dispatch_source_type_signal, @intCast(@backingInt(sig)), 0, &_dispatch_main_q) orelse return null;
+    const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(sig, &ign, null);
+    dispatch_source_set_event_handler_f(src, &onTermSignal);
+    dispatch_resume(src);
+    return src;
+}
+
+fn appWillTerminate(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
+    cleanupOnExit(poller.bar_exe);
+}
+
+fn quit() void {
+    cleanupOnExit(poller.bar_exe);
     objc.msg(void, objc.msg(objc.id, objc.class("NSApplication"), "sharedApplication", .{}), "terminate:", .{@as(objc.id, null)});
 }
 
@@ -1485,8 +1517,12 @@ fn runMenuBar() noreturn {
         .{ .selector = "screensChanged:", .imp = @ptrCast(&screensChanged), .types = "v@:@" },
         .{ .selector = "spaceChanged:", .imp = @ptrCast(&spaceChanged), .types = "v@:@" },
         .{ .selector = "accessibilityChanged:", .imp = @ptrCast(&accessibilityChanged), .types = "v@:@" },
+        .{ .selector = "applicationWillTerminate:", .imp = @ptrCast(&appWillTerminate), .types = "v@:@" },
     });
     menu_target = objc.new(cls);
+    objc.msg(void, app, "setDelegate:", .{menu_target});
+    g_sigterm_src = installSignalSource(std.posix.SIG.TERM);
+    g_sigint_src = installSignalSource(std.posix.SIG.INT);
     setMainMenu(app);
     const menu = objc.new(objc.class("NSMenu"));
     top_menu = menu;
@@ -2063,6 +2099,54 @@ test "issue 1366 hardening: ESC closes from editors, paste clamps stay synced, v
         "Port 12345: error: unknown flag --bogus-tail",
         logic.startedFailureNote(&fail_note_buf, .{ .pid = 99, .port = 12345, .answered = false }, .{ .code = 2 }, tail),
     );
+}
+
+test "applicationWillTerminate flushes pending preset save and removes sushibar.pid" {
+    const app = objc.msg(objc.id, objc.class("NSApplication"), "sharedApplication", .{});
+    objc.msg(void, app, "setActivationPolicy:", .{@as(isize, 1)});
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = home_buf[0..try tmp.dir.realPath(io, &home_buf)];
+    var pid_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pid_path = proc.pidFilePath(&pid_buf, home, "sushibar.pid").?;
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const self_exe = proc.exeOfPid(proc.selfPid(), &exe_buf).?;
+
+    const prev_io = g_io;
+    const prev_pid_path = g_bar_pid_path;
+    defer {
+        g_io = prev_io;
+        g_bar_pid_path = prev_pid_path;
+    }
+    g_io = io;
+    g_bar_pid_path = pid_path;
+    try proc.writePid(io, home, pid_path, .{ .pid = proc.selfPid(), .port = 12345 });
+
+    const Rec = struct {
+        var changes: usize = 0;
+        fn onChange(_: logic.PresetStore, _: logic.ActiveSource) void {
+            changes += 1;
+        }
+    };
+    Rec.changes = 0;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    presets_view.openForTest(.{}, .default, &.{}, 12345, false, .{ .on_change = &Rec.onChange });
+    defer presets_view.teardownForTest();
+    presets_view.expandSlotForTest(0);
+    presets_view.simulateEditorPasteForTest(0, "TerminateFlush", "--no-vision");
+    try std.testing.expect(presets_view.savePendingForTest());
+
+    cleanupOnExit(std.fs.path.basename(self_exe));
+    try std.testing.expect(!presets_view.savePendingForTest());
+    try std.testing.expectEqual(@as(usize, 1), Rec.changes);
+    if (std.Io.Dir.cwd().openFile(io, pid_path, .{})) |f| {
+        f.close(io);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.FileNotFound, err);
 }
 
 test "objc: comptime sel and class caches stay distinct across names" {
