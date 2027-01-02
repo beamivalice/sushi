@@ -137,7 +137,6 @@ pub fn scoreRow(teacher: []const f32, model: []const f32, token: u32) !RowScore 
     };
 }
 
-
 /// 4-lane f64 `exp(x)` for finite `x <= 0`: Cody-Waite range reduction (`ln2_hi` exact for `|k| <= 1024`)
 /// plus degree-13 Estrin polynomial (< 1 ULP on `[-708, 0]`, exact `1.0` at `0.0`). Values `<= -708.0`
 /// flush cleanly to `0.0` (their true magnitude `< 3.3e-308` adds zero bits to any softmax sum `>= 1.0`).
@@ -224,7 +223,6 @@ fn topKMass(row: []const f32, comptime k: usize, row_max: f64, sum: f64) f64 {
     var top: f64 = 0;
     for (heap) |v| top += @exp(@as(f64, v) - row_max);
     return @min(1.0, top / sum);
-
 }
 
 /// Fused first pass for `scoreRow`: checks finiteness, computes both row maxima and candidate's lowest-index
@@ -825,6 +823,16 @@ fn parseUsizeField(obj: std.json.ObjectMap, key: []const u8) error{BadBaselineJs
     return std.math.cast(usize, try parseU64Field(obj, key)) orelse return error.BadBaselineJson;
 }
 
+fn isSafeRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/') return false;
+    if (std.mem.indexOfAny(u8, path, "\\\x00") != null) return false;
+    var segs = std.mem.splitScalar(u8, path, '/');
+    while (segs.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 pub fn readBaseline(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !Baseline {
     const path = try std.fmt.allocPrint(allocator, "{s}/baseline.json", .{dir});
     defer allocator.free(path);
@@ -870,7 +878,7 @@ pub fn readBaseline(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !
         errdefer allocator.free(id);
         const sub = try dupStringField(allocator, obj, "dir");
         errdefer allocator.free(sub);
-        if (sub.len == 0) return error.BadBaselineJson;
+        if (!isSafeRelativePath(sub)) return error.BadBaselineJson;
         try prompts.append(allocator, .{
             .id = id,
             .dir = sub,
@@ -1177,6 +1185,7 @@ pub const PromptTokens = struct {
 };
 
 pub fn readPromptTokens(allocator: std.mem.Allocator, io: std.Io, fixture: []const u8, prompt_dir: []const u8) !PromptTokens {
+    if (!isSafeRelativePath(prompt_dir)) return error.BadBaselineJson;
     const prompt_path = try std.fmt.allocPrint(allocator, "{s}/{s}/prompt_tokens.txt", .{ fixture, prompt_dir });
     defer allocator.free(prompt_path);
     const prompt = try readIdList(allocator, io, prompt_path);
@@ -1201,6 +1210,7 @@ pub const TeacherLogits = struct {
 
     /// The vocabulary is the file size over `rows` rows of f32.
     pub fn open(allocator: std.mem.Allocator, fixture: []const u8, prompt_dir: []const u8, rows: usize) !TeacherLogits {
+        if (!isSafeRelativePath(prompt_dir)) return error.BadBaselineJson;
         const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}/logits.f32", .{ fixture, prompt_dir }, 0);
         defer allocator.free(path);
         const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
@@ -2197,10 +2207,10 @@ test "kld_fixture: expNegF64x4, scoreRow, and rowNllAndEntropy match scalar acro
     // 1. Direct ULP / relative-error sweep of expNegF64x4 across [-707.5, 0] and underflow <= -708.
     {
         const probes = [_]f64{
-            0.0,         -0.0,       -1e-16,     -1e-8,
-            -0.34657359, -0.5,       -1.0,       -2.718281828,
-            -10.0,       -37.0,      -100.0,     -350.25,
-            -700.0,      -707.5,     -708.0,     -1000.0,
+            0.0,         -0.0,   -1e-16, -1e-8,
+            -0.34657359, -0.5,   -1.0,   -2.718281828,
+            -10.0,       -37.0,  -100.0, -350.25,
+            -700.0,      -707.5, -708.0, -1000.0,
         };
         var k: usize = 0;
         while (k < probes.len) : (k += 4) {
@@ -2367,5 +2377,61 @@ test "kld_fixture: readBaseline rejects overflowing ints/floats, round-trips max
         try t.expectApproxEqRel(@log(@as(f64, 4.0)), s4.nll, 1e-12);
         const r4 = rowNllAndEntropy(&unif4, 3);
         try t.expectApproxEqRel(@log(@as(f64, 4.0)), r4.nll, 1e-12);
+    }
+}
+
+test "kld_fixture: prompt dir rejects traversal and accepts safe relative paths" {
+    const t = testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "fixture");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/prompt_tokens.txt", .data = "1,2" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/generated_tokens.txt", .data = "3" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/logits.f32", .data = std.mem.sliceAsBytes(&[_]f32{ 1.0, 2.0 }) });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const fixture_dir = try std.fmt.allocPrint(t.allocator, "{s}/fixture", .{root});
+    defer t.allocator.free(fixture_dir);
+
+    const bad_dirs = [_][]const u8{
+        "",
+        "../outside",
+        "a/../../b",
+        "/abs",
+        "a\\b",
+        "a\x00b",
+        ".",
+        "..",
+        "a/./b",
+        "a//b",
+        "prompts/001/",
+    };
+    for (bad_dirs) |bad| {
+        var json_buf: [256]u8 = undefined;
+        var jw: std.Io.Writer = .fixed(&json_buf);
+        try jw.writeAll("{\"prompts\":[{\"id\":\"x\",\"dir\":");
+        try writeJsonString(&jw, bad);
+        try jw.writeAll("}]}");
+        try tmp.dir.writeFile(io, .{ .sub_path = "fixture/baseline.json", .data = jw.buffered() });
+        try expectError(error.BadBaselineJson, readBaseline(t.allocator, io, fixture_dir));
+        try expectError(error.BadBaselineJson, readPromptTokens(t.allocator, io, fixture_dir, bad));
+        try expectError(error.BadBaselineJson, TeacherLogits.open(t.allocator, fixture_dir, bad, 1));
+    }
+
+    const good_dirs = [_][]const u8{ "prompts/001", "p0" };
+    for (good_dirs) |good| {
+        var json_buf: [256]u8 = undefined;
+        var jw: std.Io.Writer = .fixed(&json_buf);
+        try jw.writeAll("{\"prompts\":[{\"id\":\"x\",\"dir\":");
+        try writeJsonString(&jw, good);
+        try jw.writeAll("}]}");
+        try tmp.dir.writeFile(io, .{ .sub_path = "fixture/baseline.json", .data = jw.buffered() });
+        var base = try readBaseline(t.allocator, io, fixture_dir);
+        defer base.deinit();
+        try t.expectEqual(@as(usize, 1), base.prompts.len);
+        try t.expectEqualStrings(good, base.prompts[0].dir);
     }
 }
