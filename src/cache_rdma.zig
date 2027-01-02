@@ -249,6 +249,8 @@ const Link = struct {
     stop: Stop = .init(0),
 };
 
+const ReleaseResult = enum { missing, released, quarantined };
+
 const Offer = struct {
     id: [16]u8,
     text: [32]u8,
@@ -257,6 +259,7 @@ const Offer = struct {
     expires: i64,
     worker: ?std.Thread = null,
     joining: bool = false,
+    quarantined: bool = false,
     stop: Stop = .init(0),
     result: ?ServeStatus = null,
 
@@ -409,8 +412,8 @@ pub const Manager = struct {
         return null;
     }
 
-    fn releaseById(m: *Manager, io: std.Io, id: [16]u8, quarantine: bool) bool {
-        const o = m.joinOfferLocked(io, id) orelse return false;
+    fn releaseById(m: *Manager, io: std.Io, id: [16]u8, quarantine: bool) ReleaseResult {
+        const o = m.joinOfferLocked(io, id) orelse return .missing;
         const maybe_link = o.link;
         const close_link = if (maybe_link) |l|
             quarantine or l.remote == null or (o.result != null and o.result.? != .ok)
@@ -418,15 +421,16 @@ pub const Manager = struct {
             false;
         o.link = null;
         if (quarantine) {
+            o.quarantined = true;
             if (close_link) m.close(io, maybe_link.?);
-            return false;
+            return .quarantined;
         }
         const idx = std.mem.findScalar(*Offer, m.offers.items, o).?;
         _ = m.offers.swapRemove(idx);
         o.envelope.deinit(m.allocator);
         m.allocator.destroy(o);
         if (close_link) m.close(io, maybe_link.?);
-        return true;
+        return .released;
     }
 
     fn sweep(m: *Manager, io: std.Io) usize {
@@ -436,8 +440,12 @@ pub const Manager = struct {
         while (i < m.offers.items.len) {
             const o = m.offers.items[i];
             if (o.expires <= now and !o.joining) {
-                if (m.releaseById(io, o.id, false)) removed += 1;
-                i = 0;
+                if (m.releaseById(io, o.id, false) == .released) {
+                    removed += 1;
+                    i = 0;
+                } else {
+                    i += 1;
+                }
             } else {
                 i += 1;
             }
@@ -628,7 +636,7 @@ fn handleAccept(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req:
             return err;
         };
         if (offer_id) |id| if (m.offerById(id)) |o| {
-            if (o.link == null and m.pinned(l) == null) o.link = l;
+            if (!o.quarantined and o.link == null and m.pinned(l) == null) o.link = l;
         };
         return endpointReply(a, l);
     }
@@ -851,9 +859,11 @@ fn dispatch(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: Req
             _ = m.sweep(io);
             for (m.offers.items) |o| if (std.mem.eql(u8, tid, &o.text)) {
                 const left = @max(0, o.expires - m.clock_fn(&io));
-                _ = m.releaseById(io, o.id, !clean);
-                if (clean) return transfer.json(a, 200, .{ .status = "released" });
-                return transfer.json(a, 200, .{ .status = "quarantined", .remaining_ms = left });
+                return switch (m.releaseById(io, o.id, !clean)) {
+                    .released => transfer.json(a, 200, .{ .status = "released" }),
+                    .quarantined => transfer.json(a, 200, .{ .status = "quarantined", .remaining_ms = left }),
+                    .missing => transfer.json(a, 200, .{ .status = "already_released" }),
+                };
             };
             return transfer.json(a, 200, .{ .status = "already_released" });
         },
