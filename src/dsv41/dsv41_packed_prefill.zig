@@ -224,6 +224,7 @@ fn prefetch(m: *model.Model, ps: []const model.Pass, total: usize) !?*engram.Pre
 }
 
 fn run(m: *model.Model, segs: []forward.Seg, ids: []const u32, layout: *const Layout, outputs: ?[]const *PrefilledRow) !void {
+    try types.validateTokenIds(ids, m.cfg.vocab);
     const ps = try m.gpa.alloc(model.Pass, segs.len);
     defer m.gpa.free(ps);
     var made: usize = 0;

@@ -741,6 +741,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
     if (sub_max == 0 or N <= sub_max or N <= c.window) return error.Dsv41NoCedSplit;
     const rem = N % sub_max;
     if (rem != 0 and rem <= minTailRows(c.window)) return error.Dsv41NoCedSplit;
+    try types.validateTokenIds(ids, c.vocab);
     const K = (N + sub_max - 1) / sub_max;
     const s = m.s;
     const io = std.Io.Threaded.global_single_threaded.io();

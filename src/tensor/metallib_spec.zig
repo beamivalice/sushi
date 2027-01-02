@@ -793,6 +793,54 @@ comptime {
     std.debug.assert(fc_g3 >= fc_bool_base + 3 and fc_g3 < fc_bool_base + fc_bool_count);
 }
 
+pub fn formatTakeKernel(out: *std.ArrayList(u8), a: std.mem.Allocator, fn_name: []const u8, bw: ByteWidth) !void {
+    const t = bw.metalType();
+    try out.print(a,
+        \\[[kernel]] void {s}(
+        \\  const device {s}* table [[buffer(0)]],
+        \\  const constant long* st [[buffer(1)]],
+        \\  const device uchar* index [[buffer(2)]],
+        \\  const constant long* si [[buffer(3)]],
+        \\  device {s}* out [[buffer(4)]],
+        \\  const constant int* shape [[buffer(5)]],
+        \\  const constant int& ndim [[buffer(6)]],
+        \\  const constant long& axis_stride [[buffer(7)]],
+        \\  const constant int& axis_len [[buffer(8)]],
+        \\  uint3 at [[thread_position_in_grid]],
+        \\  uint3 grid [[threads_per_grid]]) {{
+        \\  long pick = sushi_read_index(index, sushi_loc(at, shape, si, ndim), FC_OP, axis_len);
+        \\  out[sushi_flat(at, grid)] = (pick >= 0 && pick < long(axis_len))
+        \\    ? table[sushi_loc(at, shape, st, ndim) + pick * axis_stride]
+        \\    : {s}(0);
+        \\}}
+        \\
+    , .{ fn_name, t, t, t });
+}
+
+pub fn formatPutAlongKernel(out: *std.ArrayList(u8), a: std.mem.Allocator, fn_name: []const u8, bw: ByteWidth) !void {
+    const t = bw.metalType();
+    try out.print(a,
+        \\[[kernel]] void {s}(
+        \\  const device {s}* upd [[buffer(0)]],
+        \\  const constant long* su [[buffer(1)]],
+        \\  const device uchar* index [[buffer(2)]],
+        \\  const constant long* si [[buffer(3)]],
+        \\  device {s}* out [[buffer(4)]],
+        \\  const constant long* so [[buffer(5)]],
+        \\  const constant int* shape [[buffer(6)]],
+        \\  const constant int& ndim [[buffer(7)]],
+        \\  const constant long& axis_stride [[buffer(8)]],
+        \\  const constant int& axis_len [[buffer(9)]],
+        \\  uint3 at [[thread_position_in_grid]]) {{
+        \\  long pick = sushi_read_index(index, sushi_loc(at, shape, si, ndim), FC_OP, axis_len);
+        \\  if (pick >= 0 && pick < long(axis_len)) {{
+        \\    out[sushi_loc(at, shape, so, ndim) + pick * axis_stride] = upd[sushi_loc(at, shape, su, ndim)];
+        \\  }}
+        \\}}
+        \\
+    , .{ fn_name, t, t });
+}
+
 /// Metal helper header shared by all `sushi_ops_*.metal` units.
 /// Matches `ops.zig`'s exact arithmetic (`sushi_sigmoid`, `sushi_maximum`, `sushi_minimum`, `sushi_true`).
 pub const ops_metal_helpers =
@@ -829,16 +877,17 @@ pub const ops_metal_helpers =
     \\  return long(at.x) + long(grid.x) * (long(at.y) + long(grid.y) * long(at.z));
     \\}
     \\inline long sushi_read_index(const device uchar* index, long loc, int idx_dtype, int axis_len) {
+    \\  if (axis_len <= 0) return -1;
     \\  switch (idx_dtype) {
     \\    case 1: return long(reinterpret_cast<const device uint8_t*>(index)[loc]);
     \\    case 2: return long(reinterpret_cast<const device uint16_t*>(index)[loc]);
     \\    case 3: return long(reinterpret_cast<const device uint32_t*>(index)[loc]);
-    \\    case 4: return long(reinterpret_cast<const device uint64_t*>(index)[loc]);
+    \\    case 4: { uint64_t u = reinterpret_cast<const device uint64_t*>(index)[loc]; return u < uint64_t(axis_len) ? long(u) : -1; }
     \\    case 5: { long p = long(reinterpret_cast<const device int8_t*>(index)[loc]); return p < 0 ? p + axis_len : p; }
     \\    case 6: { long p = long(reinterpret_cast<const device int16_t*>(index)[loc]); return p < 0 ? p + axis_len : p; }
     \\    case 7: { long p = long(reinterpret_cast<const device int32_t*>(index)[loc]); return p < 0 ? p + axis_len : p; }
     \\    case 8: { long p = long(reinterpret_cast<const device int64_t*>(index)[loc]); return p < 0 ? p + axis_len : p; }
-    \\    default: return 0;
+    \\    default: return -1;
     \\  }
     \\}
     \\// MLX's `cast_to<bool, T>` (mlx/backend/metal/kernels/utils.h): any bit under the sign, so a denormal is true.

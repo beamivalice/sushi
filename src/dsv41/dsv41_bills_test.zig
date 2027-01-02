@@ -4024,3 +4024,47 @@ test "dsv41 retention clears idle workspace and preserves continuation metadata 
     try rows.trim(.{});
     try t.expectEqual(0, rows.cap);
 }
+
+test "dsv41 token bounds: validateTokenId* and extendSpan/beginSegment reject OOB token IDs" {
+    const t = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const types = @import("dsv41_types.zig");
+    const vocab: usize = 16;
+
+    try t.expectEqual(@as(i32, 0), try types.validateTokenId(0, vocab));
+    try t.expectEqual(@as(i32, 15), try types.validateTokenId(15, vocab));
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenId(16, vocab));
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenId(0x8000_0000, vocab));
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenId(std.math.maxInt(u32), vocab));
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenId(0, 0));
+
+    try types.validateTokenIds(&.{}, 0);
+    try types.validateTokenIds(&.{ 0, 7, 15 }, vocab);
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenIds(&.{ 0, 16 }, vocab));
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenIds(&.{0x8000_0000}, vocab));
+
+    // Even if vocab exceeds i32::MAX, u32 -> i32 cast must never wrap negative.
+    const huge_vocab: usize = @as(usize, std.math.maxInt(i32)) + 10;
+    try t.expectEqual(std.math.maxInt(i32), try types.validateTokenId(std.math.maxInt(i32), huge_vocab));
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenId(@as(u32, std.math.maxInt(i32)) + 1, huge_vocab));
+
+    var out: [3]i32 = undefined;
+    try types.validateTokenIdsToI32(&.{ 1, 5, 15 }, &out, vocab);
+    try t.expectEqualSlices(i32, &.{ 1, 5, 15 }, &out);
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenIdsToI32(&.{ 1, 16, 2 }, &out, vocab));
+
+    try types.validateTokenIdsI32(&.{ 0, 15 }, vocab);
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenIdsI32(&.{-1}, vocab));
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenIdsI32(&.{std.math.minInt(i32)}, vocab));
+    try expectError(error.Dsv41TokenOutOfRange, types.validateTokenIdsI32(&.{16}, vocab));
+
+    var m = stateModel(t.allocator);
+    m.cfg.vocab = 16;
+    var st = try dsv41_model.newState(&m);
+    defer st.deinit();
+    try expectError(error.Dsv41TokenOutOfRange, dsv41_model.beginSegment(&m, &st, &.{ 0, 16 }, 0, 16, null, false));
+    try expectError(error.Dsv41TokenOutOfRange, dsv41_model.beginSegment(&m, &st, &.{0x8000_0000}, 0, 16, null, false));
+    try t.expectEqual(@as(usize, 0), st.hist.items.len);
+    try expectError(error.Dsv41TokenOutOfRange, dsv41_model.extendSpan(&m, &.{16}, .last, 16));
+    try expectError(error.Dsv41TokenOutOfRange, dsv41_model.extendSpan(&m, &.{std.math.maxInt(u32)}, .last, 16));
+}

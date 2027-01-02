@@ -924,6 +924,7 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
 }
 
 pub fn beginSegment(m: *Model, st: *State, ids: []const u32, p0: usize, span: usize, vision: ?VisionRows, joined: bool) !Pass {
+    try types.validateTokenIds(ids, m.cfg.vocab);
     const gpa = m.gpa;
     const L = ids.len;
 
@@ -4595,6 +4596,7 @@ pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision:
     defer if (exact_f32) |ex| ex.end();
     errdefer m.dropAhead();
     defer m.dropDraftEngramWarm();
+    try types.validateTokenIds(ids, m.cfg.vocab);
     const st = try ensureState(m);
     transient_peak.begin();
     defer transient_peak.end(if (st.verify != null) .verify else if (ids.len > NARROW_ROWS) .prefill_chunk else .decode, ids.len, null);
@@ -4932,7 +4934,7 @@ pub fn dsparkCalibrate(m: *Model, ids: []const u32, main_rows: A, anchors: []con
         if (p == 0 or p >= T) return error.Dsv41CalibShape;
         for (0..B) |k| {
             const r = a * B + k;
-            block_ids[r] = @intCast(if (k == 0) ids[p] else c.dspark.noise_id);
+            block_ids[r] = try types.validateTokenId(if (k == 0) ids[p] else c.dspark.noise_id, c.vocab);
             block_pos[r] = @intCast(p + k);
             const lo = p -| c.window;
             @memset(sees[r * width + lo ..][0 .. p - lo], 1);
