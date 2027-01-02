@@ -8,7 +8,8 @@
 //! anything about the worker's provider/model backend: the worker merely
 //! reports its display `model` string in telemetry.
 //!
-//! Lock order: `ExternalWorkerRegistry.mu` is a leaf lock. Registry rows are
+//! Lock order: `ExternalWorkerRegistry.mu` sits below `WorkerPool.mu` (and only
+//! calls `WorkerPool`'s `Telemetry.mu` leaf check during `heartbeatWithNameCheck`). Registry rows are
 //! rendered with exactly the same JSON shape as `WorkerPool` status rows
 //! (with `"flavor":"external"`), and the log renderer mirrors
 //! `WorkerLog.queryJsonWithLive`, so the WebUI board renders external rows
@@ -56,6 +57,8 @@ pub const Errors = error{
     EmptyMessage,
     CommandQueueFull,
     InvalidTurnBudget,
+    InvalidMaxTurns,
+    InvalidCompactThreshold,
     InvalidTtl,
 };
 
@@ -151,7 +154,7 @@ pub const RegisterInput = struct {
     /// Optional client-proposed id; must look like `ext-<suffix>` when set.
     worker_id: ?[]const u8 = null,
     model: []const u8 = "",
-    access_mode: []const u8 = "full_access",
+    access_mode: []const u8 = "read_only",
     cwd: []const u8 = "",
     cwd_rel: []const u8 = "",
     /// Alias for `cwd_rel` used by some external harnesses (e.g. Python workers
@@ -241,7 +244,7 @@ pub const ExternalWorker = struct {
     id: []u8,
     name: []u8,
     model: []u8,
-    access_mode: AccessMode = .full_access,
+    access_mode: AccessMode = .read_only,
     cwd: []u8,
     cwd_rel: []u8,
     state: WorkerState = .running,
@@ -474,7 +477,8 @@ pub const ExternalWorkerRegistry = struct {
         if (input.ttl_ms) |t| if (t < 0) return error.InvalidTtl;
         const ttl_ms: i64 = if (input.ttl_ms) |t| clampTtlMs(t) else clampTtlMs(self.default_ttl_ms);
         const init_state: WorkerState = if (input.state) |s| (parseStateName(s) orelse return error.InvalidWorkerState) else .running;
-        if (input.max_turns == 0 or input.max_turns > worker_types.MAX_TURNS_TOPUP_LIMIT) return error.InvalidTurnBudget;
+        if (input.max_turns == 0 or input.max_turns > worker_types.MAX_TURNS_LIMIT) return error.InvalidMaxTurns;
+        if (!worker_types.isValidCompactThresholdPct(input.compact_threshold_pct)) return error.InvalidCompactThreshold;
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -573,8 +577,23 @@ pub const ExternalWorkerRegistry = struct {
     /// Applies a heartbeat and drains queued commands into the returned JSON.
     /// `events` must already be validated single-line JSON objects.
     pub fn heartbeat(self: *ExternalWorkerRegistry, target: []const u8, input: HeartbeatInput) anyerror![]u8 {
+        return self.heartbeatWithNameCheck(target, input, null, null);
+    }
+
+    /// Like `heartbeat`, additionally consulting `name_taken_fn` before reviving a
+    /// TTL-expired worker so cross-namespace uniqueness holds under `pool.mu -> ext_workers.mu`.
+    pub fn heartbeatWithNameCheck(
+        self: *ExternalWorkerRegistry,
+        target: []const u8,
+        input: HeartbeatInput,
+        name_ctx: ?*anyopaque,
+        name_taken_fn: ?*const fn (ctx: *anyopaque, name: []const u8) bool,
+    ) anyerror![]u8 {
         const a = self.allocator;
         if (input.ttl_ms) |t| if (t < 0) return error.InvalidTtl;
+        if (input.compact_threshold_pct) |v| {
+            if (!worker_types.isValidCompactThresholdPct(v)) return error.InvalidCompactThreshold;
+        }
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const now_ms = self.nowMs();
@@ -589,7 +608,8 @@ pub const ExternalWorkerRegistry = struct {
             if (req_state == .exited) {
                 w.exit_reason = .unregistered;
             } else {
-                if (self.isNameTakenLocked(w.name, w)) return error.DuplicateWorkerName;
+                const taken_ext = if (name_taken_fn) |f| f(name_ctx.?, w.name) else false;
+                if (self.isNameTakenLocked(w.name, w) or taken_ext) return error.DuplicateWorkerName;
                 w.exit_reason = .none;
                 w.state = .running;
                 w.active_started_ms = now_ms;
@@ -736,7 +756,7 @@ pub const ExternalWorkerRegistry = struct {
                 .summary = if (inp.summary) |s| (if (s.len > 0) dupeCapOrEmpty(a, s, worker_log.MAX_SUMMARY_BYTES) else null) else null,
                 .text = if (inp.text) |t| (if (t.len > 0) dupeCapOrEmpty(a, t, worker_log.MAX_MEM_TEXT_BYTES) else null) else null,
             };
-            w.counts[@intFromEnum(inp.category)] += 1;
+            w.counts[@backingInt(inp.category)] += 1;
             if (std.mem.eql(u8, entry.kind, worker_log.KIND_COMPACTION)) w.compaction_count += 1;
             if (w.logs.items.len >= worker_log.MAX_LOG_ENTRIES) {
                 var old = w.logs.items[w.log_ring_start];
@@ -751,7 +771,6 @@ pub const ExternalWorkerRegistry = struct {
             }
         }
     }
-
 
     /// Marks a worker `exited` (graceful unregister); the row stays listed
     /// until `deleteWorker`. Late heartbeats do not revive it (reason stays set).
@@ -998,6 +1017,99 @@ pub const ExternalWorkerRegistry = struct {
         return false;
     }
 
+    /// True when `target` matches any stored external worker `id` or any live
+    /// external worker `name` (after TTL expiry).
+    pub fn hasLiveNameOrId(self: *ExternalWorkerRegistry, target: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.expireLocked(self.nowMs());
+        for (self.workers.items) |*w| {
+            if (std.mem.eql(u8, w.id, target)) return true;
+            if (w.state != .exited and std.mem.eql(u8, w.name, target)) return true;
+        }
+        return false;
+    }
+
+    /// Delivers a centralized board notification to matching live external workers
+    /// by queuing a `.steer` command drained on each worker's next heartbeat.
+    pub fn deliverBoardNotificationWithMode(
+        self: *ExternalWorkerRegistry,
+        sender: []const u8,
+        seq: u64,
+        text: []const u8,
+        targets: []const []const u8,
+        mention_all: bool,
+        mention_only_actives: bool,
+        mention_only_idlers: bool,
+        mode: worker_types.DeliveryMode,
+    ) worker_types.DeliverySummary {
+        var summary: worker_types.DeliverySummary = .{};
+        if (mode == .none) return summary;
+
+        const a = self.allocator;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.expireLocked(self.nowMs());
+
+        var msg_owned: ?[]u8 = null;
+        defer if (msg_owned) |m| a.free(m);
+
+        for (self.workers.items) |*w| {
+            if (w.state == .exited) continue;
+            if (std.mem.eql(u8, w.name, sender) or std.mem.eql(u8, w.id, sender)) continue;
+
+            var explicit_target = false;
+            for (targets) |t| {
+                if (std.mem.eql(u8, t, w.name) or std.mem.eql(u8, t, w.id)) {
+                    explicit_target = true;
+                    break;
+                }
+            }
+            const matched = explicit_target or mention_all or
+                (mention_only_actives and mention_only_idlers and w.state != .paused) or
+                (mention_only_actives and w.state == .running) or
+                (mention_only_idlers and (w.state == .idle or w.state == .@"error"));
+            if (!matched) continue;
+
+            if (w.commands.items.len >= MAX_PENDING_COMMANDS) {
+                summary.failed += 1;
+                continue;
+            }
+            if (msg_owned == null) {
+                msg_owned = std.fmt.allocPrint(a, "[Board #{d} from @{s}]\n{s}", .{ seq, sender, text }) catch {
+                    summary.failed += 1;
+                    continue;
+                };
+            }
+            const copy = dupeCapAlloc(a, msg_owned.?, worker_log.MAX_MEM_TEXT_BYTES) catch {
+                summary.failed += 1;
+                continue;
+            };
+            w.next_cmd_seq += 1;
+            w.commands.append(a, .{
+                .seq = w.next_cmd_seq,
+                .kind = .steer,
+                .text = copy,
+            }) catch {
+                a.free(copy);
+                summary.failed += 1;
+                continue;
+            };
+            if (w.state == .running) {
+                if (mode == .follow_up) {
+                    summary.queued += 1;
+                } else {
+                    summary.steered += 1;
+                }
+            } else if (w.state == .paused) {
+                summary.queued += 1;
+            } else {
+                summary.woken += 1;
+            }
+        }
+        return summary;
+    }
+
     pub fn count(self: *ExternalWorkerRegistry) usize {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -1125,12 +1237,12 @@ pub const ExternalWorkerRegistry = struct {
         }
         try out.print(a, ",\"head\":{d},\"counts\":{{\"lifecycle\":{d},\"thinking\":{d},\"assistant\":{d},\"tool\":{d},\"board\":{d},\"usage\":{d},\"compaction\":{d}}}", .{
             w.next_log_seq,
-            w.counts[@intFromEnum(LogCategory.lifecycle)],
-            w.counts[@intFromEnum(LogCategory.thinking)],
-            w.counts[@intFromEnum(LogCategory.assistant)],
-            w.counts[@intFromEnum(LogCategory.tool)],
-            w.counts[@intFromEnum(LogCategory.board)],
-            w.counts[@intFromEnum(LogCategory.usage)],
+            w.counts[@backingInt(LogCategory.lifecycle)],
+            w.counts[@backingInt(LogCategory.thinking)],
+            w.counts[@backingInt(LogCategory.assistant)],
+            w.counts[@backingInt(LogCategory.tool)],
+            w.counts[@backingInt(LogCategory.board)],
+            w.counts[@backingInt(LogCategory.usage)],
             w.compaction_count,
         });
         try out.print(a, ",\"live\":{{\"turn\":{d},\"thinking_text\":{f},\"thinking_chars\":{d},\"assistant_text\":{f},\"streaming_chars\":{d}", .{
@@ -1823,4 +1935,57 @@ test "external_workers: TTL revival via running or bare keepalive clears stale l
     defer a.free(j_rev3);
     try expectContains(j_rev3, "\"state\":\"error\"");
     try expectContains(j_rev3, "\"last_error\":\"persistent crash\"");
+}
+
+test "external_workers: read_only default, compact_threshold_pct validation, max_turns cap, and board mention delivery" {
+    const a = std.testing.allocator;
+    var reg = ExternalWorkerRegistry.init(a, std.testing.io);
+    defer reg.deinit();
+
+    // Omitted access_mode defaults to read_only.
+    const r_ro = try reg.register(.{ .name = "ext-ro" });
+    defer a.free(r_ro);
+    try expectContains(r_ro, "\"access_mode\":\"read_only\"");
+
+    // compact_threshold_pct must be 0 or 50..98.
+    try expectError(error.InvalidCompactThreshold, reg.register(.{ .name = "ext-bad-pct", .compact_threshold_pct = 200 }));
+    try expectError(error.InvalidCompactThreshold, reg.register(.{ .name = "ext-low-pct", .compact_threshold_pct = 49 }));
+    try expectError(error.InvalidCompactThreshold, reg.heartbeat("ext-ro", .{ .compact_threshold_pct = 99 }));
+
+    // Registration enforces MAX_TURNS_LIMIT (256), while updateTurnBudget allows MAX_TURNS_TOPUP_LIMIT (512).
+    try expectError(error.InvalidMaxTurns, reg.register(.{ .name = "ext-big-mt", .max_turns = 257 }));
+    const up = try reg.updateTurnBudget("ext-ro", null, 512, false);
+    defer a.free(up);
+    try expectContains(up, "\"max_turns\":512");
+
+    // Board mention/broadcast delivery routes into queued heartbeat commands.
+    const r_idle = try reg.register(.{ .name = "ext-idle", .state = "idle" });
+    defer a.free(r_idle);
+    const d_none = reg.deliverBoardNotificationWithMode("coordinator", 1, "@all silent", &.{}, true, false, false, .none);
+    try std.testing.expectEqual(@as(usize, 0), d_none.steered + d_none.woken + d_none.queued);
+
+    const d_mention = reg.deliverBoardNotificationWithMode("coordinator", 2, "@ext-ro hello", &.{"ext-ro"}, false, false, false, .auto);
+    try std.testing.expectEqual(@as(usize, 1), d_mention.steered);
+    const d_idle = reg.deliverBoardNotificationWithMode("coordinator", 3, "@only-idlers wake", &.{}, false, false, true, .auto);
+    try std.testing.expectEqual(@as(usize, 1), d_idle.woken);
+    const d_self = reg.deliverBoardNotificationWithMode("ext-ro", 4, "@all self", &.{}, true, false, false, .follow_up);
+    try std.testing.expectEqual(@as(usize, 1), d_self.woken); // only ext-idle, sender ext-ro skipped
+
+    // Paused external worker counts explicit mention as queued (matching native_worker), not woken.
+    const r_paused = try reg.register(.{ .name = "ext-paused", .state = "paused" });
+    defer a.free(r_paused);
+    const d_paused = reg.deliverBoardNotificationWithMode("coordinator", 5, "@ext-paused hold", &.{"ext-paused"}, false, false, false, .auto);
+    try std.testing.expectEqual(@as(usize, 1), d_paused.queued);
+    try std.testing.expectEqual(@as(usize, 0), d_paused.woken);
+
+    const hb_ro = try reg.heartbeat("ext-ro", .{});
+    defer a.free(hb_ro);
+    try expectContains(hb_ro, "[Board #2 from @coordinator]");
+    try expectContains(hb_ro, "@ext-ro hello");
+    try std.testing.expect(std.mem.indexOf(u8, hb_ro, "@only-idlers wake") == null);
+
+    const hb_idle = try reg.heartbeat("ext-idle", .{});
+    defer a.free(hb_idle);
+    try expectContains(hb_idle, "@only-idlers wake");
+    try expectContains(hb_idle, "@all self");
 }

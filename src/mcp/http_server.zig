@@ -160,8 +160,16 @@ pub const HttpMcpServer = struct {
         errdefer self.ext_workers.deinit();
         errdefer self.ctx.deinit();
 
-        // Attach in-process board hooks and fast-model compaction resolver for native Sushi workers.
+        // Attach in-process board hooks, external delivery/name bridges, and fast-model compaction resolver.
         self.ctx.attachBoardHooks();
+        self.ctx.setExtBoardDeliverHook(.{
+            .ctx = self,
+            .deliverFn = extBoardDeliverBridge,
+        });
+        self.ctx.pool.setExternalNameCheck(.{
+            .ctx = self,
+            .isTakenFn = extNameCheckBridge,
+        });
         self.ctx.pool.setFastModelResolver(.{
             .ctx = self,
             .resolveFn = fastModelResolverBridge,
@@ -184,6 +192,42 @@ pub const HttpMcpServer = struct {
         self.hooks_mu.lockUncancelable(self.io);
         self.server_hooks = .{};
         self.hooks_mu.unlock(self.io);
+    }
+
+    fn extBoardDeliverBridge(
+        raw_ctx: *anyopaque,
+        sender: []const u8,
+        seq: u64,
+        text: []const u8,
+        targets: []const []const u8,
+        mention_all: bool,
+        mention_only_actives: bool,
+        mention_only_idlers: bool,
+        mode: worker_pool.DeliveryMode,
+    ) worker_pool.DeliverySummary {
+        const self: *HttpMcpServer = @ptrCast(@alignCast(raw_ctx));
+        if (!self.ext_workers_inited) return .{};
+        return self.ext_workers.deliverBoardNotificationWithMode(
+            sender,
+            seq,
+            text,
+            targets,
+            mention_all,
+            mention_only_actives,
+            mention_only_idlers,
+            mode,
+        );
+    }
+
+    fn extNameCheckBridge(raw_ctx: *anyopaque, name: []const u8) bool {
+        const self: *HttpMcpServer = @ptrCast(@alignCast(raw_ctx));
+        if (!self.ext_workers_inited) return false;
+        return self.ext_workers.hasLiveNameOrId(name);
+    }
+
+    fn poolHasLiveNameOrIdLocked(raw_ctx: *anyopaque, name: []const u8) bool {
+        const pool: *worker_pool.WorkerPool = @ptrCast(@alignCast(raw_ctx));
+        return pool.hasLiveNameOrIdLocked(name);
     }
 
     fn fastModelResolverBridge(raw_ctx: *anyopaque, primary_model: []const u8, out_buf: []u8) ?[]const u8 {
@@ -1107,7 +1151,7 @@ pub const HttpMcpServer = struct {
             error.InvalidWorkerState => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'state' must be one of: running, idle, waiting, paused, exited, error"),
             error.InvalidTtl => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'ttl_ms' must be a non-negative integer (0 disables expiry)"),
             error.InvalidAccessMode => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'access_mode' must be 'read_only' or 'full_access'"),
-            error.DuplicateWorkerName => boardError(allocator, 409, "409 Conflict", "conflict_error", "a live external worker with that name already exists"),
+            error.DuplicateWorkerName => boardError(allocator, 409, "409 Conflict", "conflict_error", "a live worker with that name already exists"),
             error.DuplicateWorkerId => boardError(allocator, 409, "409 Conflict", "conflict_error", "a worker with that id already exists"),
             error.TooManyWorkers => boardError(allocator, 409, "409 Conflict", "conflict_error", "external worker registry is at capacity"),
             error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
@@ -1117,6 +1161,8 @@ pub const HttpMcpServer = struct {
             error.EmptyMessage => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'text' must be a non-empty string for steer commands"),
             error.CommandQueueFull => boardError(allocator, 409, "409 Conflict", "conflict_error", "external worker command queue is full"),
             error.InvalidTurnBudget => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'max_turns' must be an integer in 1..512"),
+            error.InvalidMaxTurns => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'max_turns' must be an integer in 1..256"),
+            error.InvalidCompactThreshold => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be 0 or an integer in 50..98"),
             error.OutOfMemory => boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"),
             else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"),
         };
@@ -1201,24 +1247,42 @@ pub const HttpMcpServer = struct {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be a non-negative integer");
         };
         const max_turns_opt = getOptBoardU64(req.obj, "max_turns") catch {
-            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'max_turns' must be an integer in 1..512");
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'max_turns' must be an integer in 1..256");
         };
         const ttl_ms_opt = getOptBoardI64(req.obj, "ttl_ms") catch {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'ttl_ms' must be an integer");
         };
+        const compact_pct: u8 = if (compact_pct_opt) |v| blk: {
+            const pct = std.math.cast(u8, v) orelse {
+                return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be 0 or an integer in 50..98");
+            };
+            if (!worker_types.isValidCompactThresholdPct(pct)) {
+                return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be 0 or an integer in 50..98");
+            }
+            break :blk pct;
+        } else worker_types.DEFAULT_COMPACT_THRESHOLD_PCT;
+
+        // Lock order: `pool.mu` -> `ext_workers.mu` (leaf) for race-free cross-namespace uniqueness.
+        self.ctx.pool.mu.lockUncancelable(self.io);
+        defer self.ctx.pool.mu.unlock(self.io);
+        if (self.ctx.pool.hasLiveNameOrIdLocked(name_v.string)) {
+            return boardError(allocator, 409, "409 Conflict", "conflict_error", "a live worker with that name already exists");
+        }
+        if (worker_id_opt) |wid| {
+            if (self.ctx.pool.hasLiveNameOrIdLocked(wid)) {
+                return boardError(allocator, 409, "409 Conflict", "conflict_error", "a worker with that id already exists");
+            }
+        }
         const json = self.ensureExtRegistry().register(.{
             .name = name_v.string,
             .worker_id = worker_id_opt,
             .model = model_opt orelse "",
-            .access_mode = access_opt orelse "full_access",
+            .access_mode = access_opt orelse "read_only",
             .cwd = cwd_opt orelse "",
             .cwd_rel = cwd_rel_opt orelse "",
             .subdir = subdir_opt orelse "",
             .max_context_tokens = max_ctx_opt orelse worker_types.DEFAULT_MAX_CONTEXT_TOKENS,
-            .compact_threshold_pct = blk: {
-                const v = compact_pct_opt orelse worker_types.DEFAULT_COMPACT_THRESHOLD_PCT;
-                break :blk @as(u8, @intCast(@min(v, 255)));
-            },
+            .compact_threshold_pct = compact_pct,
             .max_turns = max_turns_opt orelse worker_types.MAX_TURNS_PER_BURST,
             .ttl_ms = ttl_ms_opt,
             .state = state_opt,
@@ -1263,8 +1327,17 @@ pub const HttpMcpServer = struct {
                 break :blk @as(u8, @intCast(@min(v, 255)));
             },
             .compact_threshold_pct = blk: {
-                const v = extOptU64(obj, "compact_threshold_pct") orelse break :blk null;
-                break :blk @as(u8, @intCast(@min(v, 255)));
+                const v_opt = getOptBoardU64(obj, "compact_threshold_pct") catch {
+                    return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be 0 or an integer in 50..98");
+                };
+                const v = v_opt orelse break :blk null;
+                const pct = std.math.cast(u8, v) orelse {
+                    return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be 0 or an integer in 50..98");
+                };
+                if (!worker_types.isValidCompactThresholdPct(pct)) {
+                    return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'compact_threshold_pct' must be 0 or an integer in 50..98");
+                }
+                break :blk pct;
             },
             .thinking_text = extOptStr(obj, "thinking_text"),
             .thinking_chars = extOptU64(obj, "thinking_chars"),
@@ -1342,7 +1415,10 @@ pub const HttpMcpServer = struct {
                 input.logs = logs_buf[0..logs_n];
             }
         }
-        const json = self.ensureExtRegistry().heartbeat(worker_id, input) catch |err| return extErrorResponse(allocator, err);
+        // Lock order: `pool.mu` -> `ext_workers.mu` so TTL revival cannot collide with a live native name.
+        self.ctx.pool.mu.lockUncancelable(self.io);
+        defer self.ctx.pool.mu.unlock(self.io);
+        const json = self.ensureExtRegistry().heartbeatWithNameCheck(worker_id, input, &self.ctx.pool, poolHasLiveNameOrIdLocked) catch |err| return extErrorResponse(allocator, err);
         return self.forwardSelfOwnedJson(allocator, json);
     }
 

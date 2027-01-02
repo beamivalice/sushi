@@ -1101,12 +1101,24 @@ pub fn execBash(ctx: *const BashExecCtx, args: std.json.ObjectMap) !ToolExecResu
                 break;
             }
         }
+        const max_drain_per_poll: usize = 64 * 1024;
         if (out_slot) |si| {
             if (fds[si].revents != 0) {
-                while (true) {
+                var drained: usize = 0;
+                while (drained < max_drain_per_poll) {
+                    if (ctx.isAborted()) {
+                        aborted_run = true;
+                        break;
+                    }
+                    if (std.Io.Timestamp.now(ctx.io, .awake).toNanoseconds() >= deadline_ns) {
+                        timed_out = true;
+                        break;
+                    }
                     const n = std.c.read(out_f.handle, &rbuf, rbuf.len);
                     if (n > 0) {
-                        capture.append(rbuf[0..@intCast(n)]);
+                        const nu: usize = @intCast(n);
+                        capture.append(rbuf[0..nu]);
+                        drained += nu;
                     } else if (n == 0) {
                         out_f.close(ctx.io);
                         out_open = false;
@@ -1122,12 +1134,24 @@ pub fn execBash(ctx: *const BashExecCtx, args: std.json.ObjectMap) !ToolExecResu
                 }
             }
         }
+        if (timed_out or aborted_run) break;
         if (err_slot) |si| {
             if (fds[si].revents != 0) {
-                while (true) {
+                var drained: usize = 0;
+                while (drained < max_drain_per_poll) {
+                    if (ctx.isAborted()) {
+                        aborted_run = true;
+                        break;
+                    }
+                    if (std.Io.Timestamp.now(ctx.io, .awake).toNanoseconds() >= deadline_ns) {
+                        timed_out = true;
+                        break;
+                    }
                     const n = std.c.read(err_f.handle, &rbuf, rbuf.len);
                     if (n > 0) {
-                        capture.append(rbuf[0..@intCast(n)]);
+                        const nu: usize = @intCast(n);
+                        capture.append(rbuf[0..nu]);
+                        drained += nu;
                     } else if (n == 0) {
                         err_f.close(ctx.io);
                         err_open = false;
@@ -1143,6 +1167,7 @@ pub fn execBash(ctx: *const BashExecCtx, args: std.json.ObjectMap) !ToolExecResu
                 }
             }
         }
+        if (timed_out or aborted_run) break;
     }
 
     // If child closed stdout/stderr early (e.g. `exec >/dev/null 2>&1; sleep 30`), wait with
@@ -1204,17 +1229,28 @@ pub fn execBash(ctx: *const BashExecCtx, args: std.json.ObjectMap) !ToolExecResu
         std.Io.sleep(ctx.io, .fromMilliseconds(5), .awake) catch {};
     }
 
-    // Drain any final buffered bytes from pipes before closing.
+    // Drain a bounded tail of buffered bytes from pipes before closing (guards against surviving grandchildren).
+    const max_final_drain: usize = 64 * 1024;
     if (out_open) {
-        while (true) {
+        var drained: usize = 0;
+        while (drained < max_final_drain) {
             const n = std.c.read(out_f.handle, &rbuf, rbuf.len);
-            if (n > 0) capture.append(rbuf[0..@intCast(n)]) else break;
+            if (n > 0) {
+                const nu: usize = @intCast(n);
+                capture.append(rbuf[0..nu]);
+                drained += nu;
+            } else break;
         }
     }
     if (err_open) {
-        while (true) {
+        var drained: usize = 0;
+        while (drained < max_final_drain) {
             const n = std.c.read(err_f.handle, &rbuf, rbuf.len);
-            if (n > 0) capture.append(rbuf[0..@intCast(n)]) else break;
+            if (n > 0) {
+                const nu: usize = @intCast(n);
+                capture.append(rbuf[0..nu]);
+                drained += nu;
+            } else break;
         }
     }
 
@@ -1521,4 +1557,56 @@ fn checkGrepMatch(a: std.mem.Allocator, root: []const u8, args: std.json.ObjectM
     defer a.free(result.output);
     try std.testing.expect(!result.is_error);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "hit.txt:1: needle on line 1") != null);
+}
+
+test "execBash times out promptly on continuous stdout and stderr floods" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var abort_pipe: [2]posix.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+    defer {
+        _ = std.c.close(abort_pipe[0]);
+        _ = std.c.close(abort_pipe[1]);
+    }
+    var proc_mu: std.Io.Mutex = .init;
+    var pgid: posix.pid_t = 0;
+    var aborted = std.atomic.Value(bool).init(false);
+    const AbortCheck = struct {
+        fn check(raw: *anyopaque) bool {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+            return flag.load(.acquire);
+        }
+    };
+    const ctx: BashExecCtx = .{
+        .allocator = t.allocator,
+        .io = io,
+        .cwd = root,
+        .worker_name = "test-bash",
+        .sushi_url = "http://127.0.0.1:12345",
+        .api_key = null,
+        .abort_pipe = abort_pipe,
+        .proc_mu = &proc_mu,
+        .active_bash_pgid = &pgid,
+        .abort_ctx = &aborted,
+        .isAbortedFn = AbortCheck.check,
+    };
+
+    for ([_][]const u8{
+        "{\"command\":\"yes\",\"timeout_ms\":200}",
+        "{\"command\":\"yes >&2\",\"timeout_ms\":200}",
+    }) |json_args| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json_args, .{});
+        defer parsed.deinit();
+        const start_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        const res = try execBash(&ctx, parsed.value.object);
+        defer t.allocator.free(res.output);
+        const elapsed_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - start_ms;
+        try t.expect(std.mem.indexOf(u8, res.output, "[command timed out after ") != null);
+        try t.expect(elapsed_ms < 3000);
+    }
 }

@@ -118,6 +118,13 @@ pub const DeliverOutcome = enum { steered, woken, queued, exited, skipped };
 /// wake an idle worker on `@only-actives` or steer a running worker on `@only-idlers`.
 pub const StateFilter = enum { any, only_running, only_idle };
 
+pub const DeliverySummary = struct {
+    steered: usize = 0,
+    woken: usize = 0,
+    queued: usize = 0,
+    failed: usize = 0,
+};
+
 // ── Turn Budget Policy ──────────────────────────────────────────────────
 
 /// Turn number (1-based, within the burst) at which the one-shot soft wrap-up nudge fires,
