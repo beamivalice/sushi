@@ -1003,13 +1003,16 @@ fn verifySignature(arena: Allocator, io: std.Io, inst: Install, incoming_dir: []
         try verifyOneSignature(arena, io, inst, running, path, extra, false);
     }
     const lib_dir_path = try std.fmt.allocPrint(arena, "{s}/lib", .{incoming_dir});
-    if (std.Io.Dir.cwd().openDir(io, lib_dir_path, .{ .iterate = true })) |d_val| {
+    if (std.Io.Dir.cwd().openDir(io, lib_dir_path, .{ .iterate = true, .follow_symlinks = false })) |d_val| {
         var d = d_val;
         defer d.close(io);
         var it = d.iterate();
         while (try it.next(io)) |e| {
-            if (e.kind == .directory) continue;
             if (!std.mem.endsWith(u8, e.name, ".dylib")) continue;
+            const st = d.statFile(io, e.name, .{ .follow_symlinks = false }) catch |err|
+                return fail("cannot stat lib/{s}: {t}", .{ e.name, err });
+            if (st.kind == .directory) continue;
+            if (st.kind != .file) return fail("lib/{s}: not a regular file", .{e.name});
             const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ lib_dir_path, e.name });
             const label = try std.fmt.allocPrint(arena, "lib/{s}", .{e.name});
             try verifyOneSignature(arena, io, inst, running, path, label, false);
@@ -1842,5 +1845,31 @@ test "update: verifySignature verifies lib/libsushi_engine.dylib and any *.dylib
 
     // 4) Re-signing lib/libextra.dylib passes again.
     try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/cp", running_exe, extra_dylib }, null));
+    try verifySignature(arena, io, inst, incoming);
+
+    // 5) Directory ending in .dylib is skipped cleanly.
+    try tmp.dir.createDirPath(io, "incoming/lib/subdir.dylib");
+    try verifySignature(arena, io, inst, incoming);
+
+    // 6) Symlink ending in .dylib (even pointing to a validly signed file) is rejected.
+    const link_dylib = try std.fmt.allocPrint(arena, "{s}/lib/liblink.dylib", .{incoming});
+    try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/ln", "-s", running_exe, link_dylib }, null));
+    fail_msg = "";
+    try expectError(error.UpdateFailed, verifySignature(arena, io, inst, incoming));
+    try testing.expect(std.mem.indexOf(u8, fail_msg, "lib/liblink.dylib: not a regular file") != null);
+    try std.Io.Dir.cwd().deleteFile(io, link_dylib);
+
+    // 7) Symlinked incoming/lib directory fails closed (cannot list).
+    const lib_dir = try std.fmt.allocPrint(arena, "{s}/lib", .{incoming});
+    const real_lib = try std.fmt.allocPrint(arena, "{s}/real_lib", .{work});
+    try tmp.dir.createDirPath(io, "work/real_lib");
+    try std.Io.Dir.cwd().deleteTree(io, lib_dir);
+    try testing.expectEqual(@as(u8, 0), try runTool(arena, &.{ "/bin/ln", "-s", real_lib, lib_dir }, null));
+    fail_msg = "";
+    try expectError(error.UpdateFailed, verifySignature(arena, io, inst, incoming));
+    try testing.expect(std.mem.indexOf(u8, fail_msg, "cannot list") != null);
+
+    // 8) Missing incoming/lib directory passes.
+    try std.Io.Dir.cwd().deleteFile(io, lib_dir);
     try verifySignature(arena, io, inst, incoming);
 }

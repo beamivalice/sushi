@@ -150,7 +150,11 @@ pub const MultiGzipReader = struct {
             return self.flate.reader.stream(w, limit) catch |err| switch (err) {
                 error.EndOfStream => {
                     const magic = self.input.peek(2) catch |pe| switch (pe) {
-                        error.EndOfStream => return error.EndOfStream,
+                        error.EndOfStream => {
+                            const rem = self.input.buffered();
+                            if (rem.len == 1 and rem[0] == 0x1f) return error.ReadFailed;
+                            return error.EndOfStream;
+                        },
                         error.ReadFailed => return error.ReadFailed,
                     };
                     if (magic[0] != 0x1f or magic[1] != 0x8b) return error.EndOfStream;
