@@ -449,6 +449,8 @@ pub const Protocol = struct {
         if (self.closer_atomic != null or self.opener_atomic != null) return true;
         if (self.closer_suffix_buf.len != 0 or self.opener_suffix_buf.len != 0) return true;
         if (self.closer_suffix.ptr != &empty_suffix or self.opener_suffix.ptr != &empty_suffix) return true;
+        if (self.closer_span_candidates.len != 0 or self.opener_candidates.len != 0) return true;
+        if (self.forced_len != 0 or self.special_len != 0) return true;
         for (self.headers[0..self.header_len]) |h| {
             if (h.candidates.len != 0 or h.tokens.len != 0 or h.suffix.ptr != &empty_suffix) return true;
         }

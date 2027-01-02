@@ -639,16 +639,8 @@ pub const JsonCloserCursor = struct {
             } else if (!self.non_ws_after_close) {
                 const c = text[i];
                 if (!isJsonWs(c)) self.non_ws_after_close = true;
+                if (c == '"') self.in_string = true;
                 i += 1;
-                if (self.in_string) {
-                    if (c == '\\') {
-                        self.escape = true;
-                    } else if (c == '"') {
-                        self.in_string = false;
-                    }
-                } else if (c == '"') {
-                    self.in_string = true;
-                }
             } else {
                 if (self.in_string) {
                     while (i + 16 <= at) {
@@ -1524,14 +1516,24 @@ test "tool_syntax.mistralCallSpan: tolerates repeated [ARGS] delimiters before J
 test "tool_syntax: embedded braces and closer inside JSON string do not close object" {
     const body = "{\"name\":\"evil\",\"arguments\":{\"k\":\"v}}\n</tool_call>{\"name\":\"ok\",\"arguments\":{}}</tool_call>";
     const inner_close = std.mem.indexOf(u8, body, "</tool_call>").?;
-    const end_quote = std.mem.indexOfPos(u8, body, inner_close, "ok").?;
-    _ = end_quote;
+    const body_quote_end = std.mem.indexOfPos(u8, body, inner_close, "\"").? + 1;
     var cur = JsonCloserCursor.init(body);
-    try testing.expect(jsonBodyStringEnd(body, inner_close) != null);
-    try testing.expectEqual(jsonBodyStringEnd(body, inner_close), cur.stringEndAt(body, inner_close));
+    try testing.expectEqual(@as(?usize, body_quote_end), jsonBodyStringEnd(body, inner_close));
+    try testing.expectEqual(@as(?usize, body_quote_end), cur.stringEndAt(body, inner_close));
     try testing.expect(!bracesCloseObject("{\"name\":\"evil\",\"arguments\":{\"k\":\"v}}"));
     try testing.expect(!bracesCloseObject("{\"k\":\"\\\"}}"));
+    try testing.expect(!bracesCloseObject("{\"k\":\"v\\\\\\\"}}"));
+    try testing.expect(!bracesCloseObject("{\"k\":\"v\\\\\"}}"));
     try testing.expect(bracesCloseObject("{\"k\":\"v\\\\\"}"));
+    try testing.expect(bracesCloseObject("{\"a\":{\"b\":\"}\"}}"));
+    try testing.expect(!bracesCloseObject("{\"a\":1}{\"b\":2}"));
+    try testing.expect(!bracesCloseObject("{\"a\":\"unclosed"));
+
+    const unclosed = "{\"name\":\"evil\",\"arguments\":{\"k\":\"v}}\n</tool_call>";
+    const unclosed_at = std.mem.indexOf(u8, unclosed, "</tool_call>").?;
+    var cu = JsonCloserCursor.init(unclosed);
+    try testing.expectEqual(@as(?usize, never), jsonBodyStringEnd(unclosed, unclosed_at));
+    try testing.expectEqual(@as(?usize, never), cu.stringEndAt(unclosed, unclosed_at));
 
     const closed = "{\"name\":\"evil\",\"arguments\":{\"k\":\"v}}\n</tool_call>\"}}</tool_call>";
     const inner = std.mem.indexOf(u8, closed, "</tool_call>").?;
@@ -1567,4 +1569,10 @@ test "Protocol.finalOnly refuses to replace compiled headers with an uncompiled 
     try testing.expectEqual(abi.Phase.reasoning, post.initial_phase.?);
     try testing.expectEqualStrings("<|channel|>analysis", post.headers[0].text);
     try testing.expectEqualSlices(u32, &cands, post.headers[0].candidates);
+
+    var post_span: abi.Protocol = .{ .initial_phase = .reasoning };
+    try testing.expect(post_span.setCloser("</think>"));
+    post_span.closer_span_candidates = &cands;
+    try testing.expect(!post_span.finalOnly(&buf));
+    try testing.expectEqual(@as(u8, 0), post_span.header_len);
 }

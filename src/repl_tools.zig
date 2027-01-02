@@ -2406,6 +2406,11 @@ test "repl tools: fetch_url asks first when file content is in the session for a
     try testing.expectEqualStrings("https://ziglang.org/", short_remote);
     try testing.expect(try fetchNeedingApproval(allocator, "web_search", "{\"query\":\"a?b\"}", false) == null);
     try testing.expect(try fetchNeedingApproval(allocator, "web_search", "{}", true) == null);
+    try testing.expect(try fetchNeedingApproval(allocator, "web_search", "{\"query\":123}", true) == null);
+    try testing.expect(try fetchNeedingApproval(allocator, "web_search", "{\"query\":\"\\ud800secret\"}", true) == null);
+    const search_empty = (try fetchNeedingApproval(allocator, "web_search", "{\"query\":\"\"}", true)) orelse return error.TestExpectedApproval;
+    defer allocator.free(search_empty);
+    try testing.expectEqualStrings("https://html.duckduckgo.com/html/?q=", search_empty);
     const search_hit = (try fetchNeedingApproval(allocator, "web_search", "{\"query\":\"a?b\"}", true)) orelse return error.TestExpectedApproval;
     defer allocator.free(search_hit);
     try testing.expectEqualStrings("https://html.duckduckgo.com/html/?q=a%3Fb", search_hit);

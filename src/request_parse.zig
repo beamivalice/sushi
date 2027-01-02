@@ -1056,4 +1056,22 @@ test "toolsFault rejects omitted type on responses while allowing it on chat" {
     try testing.expectEqual(@as(?[]const u8, null), toolsFault(&buf, parsed.value, .chat));
     const why = toolsFault(&buf, parsed.value, .responses) orelse return error.ExpectedMissingTypeFault;
     try testing.expect(std.mem.indexOf(u8, why, "tools[0].type") != null);
+
+    var valid = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":"function","name":"f","parameters":{}},{"type":"namespace","name":"ns","tools":[{"type":"function","name":"m","parameters":{}}]}]
+    , .{});
+    defer valid.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), toolsFault(&buf, valid.value, .responses));
+
+    var non_str = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":123,"name":"foo","parameters":{}}]
+    , .{});
+    defer non_str.deinit();
+    try testing.expect(toolsFault(&buf, non_str.value, .responses) != null);
+
+    var ns_missing = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":"namespace","name":"ns","tools":[{"name":"m","parameters":{}}]}]
+    , .{});
+    defer ns_missing.deinit();
+    try testing.expect(toolsFault(&buf, ns_missing.value, .responses) != null);
 }
