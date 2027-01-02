@@ -1272,7 +1272,18 @@ pub const Pool = struct {
         const raw = id.raw();
         const s = &self.slabs[raw];
         std.debug.assert(s.state == .pinned_tail);
+        const prev = s.pin_count.fetchSub(1, .acq_rel);
+        std.debug.assert(prev > 0);
         s.state = .resident;
+        if (!s.in_hash) {
+            // Detached by a superseding tail key: drop instead of flushing stale bytes over the newer key.
+            if (prev == 1) {
+                self.freeSlab(raw);
+            } else {
+                self.dropLocked(raw);
+            }
+            return;
+        }
         s.dirty = true;
         s.hit_count = 0;
         s.prefetched = false;
@@ -1282,8 +1293,6 @@ pub const Pool = struct {
         }
         self.probPushHead(raw);
         self.dirtyPushTail(raw);
-        const prev = s.pin_count.fetchSub(1, .acq_rel);
-        std.debug.assert(prev > 0);
     }
 
     /// Re-keys a tail frame after a rollback moved the active page (the frame's bytes are rewritten by the caller).
@@ -2616,8 +2625,31 @@ test "pool: allocTail and retagTail never leave duplicate keys in the hash table
     try testing.expectEqual(@as(usize, 1), countKey(&p, k0));
     try testing.expectEqual(@as(usize, 0), countKey(&p, k1));
     try testing.expectEqual(d, p.lookupPin(k0).?);
+    // Sealing a tail detached by retagTail must drop it rather than enqueue stale dirty bytes.
+    p.sealTail(c);
+    var dirty: [4]SlabId = undefined;
+    try testing.expectEqual(@as(usize, 0), p.takeDirty(&dirty));
     p.unpinSlab(d);
     p.releaseTail(d);
-    p.releaseTail(c);
+    try p.verify();
+
+    // Same when the detached tail still carries an extra window pin: turn stale, not dirty.
+    const e = try p.allocTail(k0);
+    const ep = p.lookupPin(k0).?;
+    const f = try p.allocTail(k0);
+    p.sealTail(e);
+    try testing.expectEqual(@as(usize, 0), p.takeDirty(&dirty));
+    try testing.expect(p.isStale(ep));
+    p.unpinSlab(ep);
+    p.releaseTail(f);
+    try p.verify();
+
+    // Retagging a tail to its own current key stays uniquely hashed and linked.
+    const g = try p.allocTail(k1);
+    p.retagTail(g, k1);
+    try testing.expectEqual(@as(usize, 1), countKey(&p, k1));
+    try testing.expectEqual(g, p.lookupPin(k1).?);
+    p.unpinSlab(g);
+    p.releaseTail(g);
     try p.verify();
 }
