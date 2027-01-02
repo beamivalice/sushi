@@ -95,6 +95,16 @@ pub fn spawnDetached(argv: []const [*:0]const u8, keep_stderr: bool) SpawnError!
     return spawnDetachedWithStderr(argv, keep_stderr, null);
 }
 
+extern "c" fn posix_spawnattr_setsigdefault(attr: *std.c.posix_spawnattr_t, sigdefault: *const std.c.sigset_t) c_int;
+
+// sushibar ignores SIGTERM/SIGINT for GCD signal delivery; reset children so they stay interruptible.
+fn defaultTermSignals(attr: *std.c.posix_spawnattr_t) bool {
+    var sigs = std.posix.sigemptyset();
+    std.posix.sigaddset(&sigs, .TERM);
+    std.posix.sigaddset(&sigs, .INT);
+    return posix_spawnattr_setsigdefault(attr, &sigs) == 0;
+}
+
 /// Starts `argv` in a new session; when `stderr_path` is set, fd 2 writes to that file (truncated) so
 /// startup CLI-parse refusals can be surfaced to the user instead of disappearing into `/dev/null`.
 pub fn spawnDetachedWithStderr(argv: []const [*:0]const u8, keep_stderr: bool, stderr_path: ?[*:0]const u8) SpawnError!i32 {
@@ -108,7 +118,8 @@ pub fn spawnDetachedWithStderr(argv: []const [*:0]const u8, keep_stderr: bool, s
     defer _ = std.c.posix_spawnattr_destroy(&attr);
     if (std.c.posix_spawn_file_actions_init(&actions) != 0) return error.SpawnFailed;
     defer _ = std.c.posix_spawn_file_actions_destroy(&actions);
-    if (std.c.posix_spawnattr_setflags(&attr, .{ .SETSID = true, .CLOEXEC_DEFAULT = true }) != 0) return error.SpawnFailed;
+    if (!defaultTermSignals(&attr)) return error.SpawnFailed;
+    if (std.c.posix_spawnattr_setflags(&attr, .{ .SETSID = true, .CLOEXEC_DEFAULT = true, .SETSIGDEF = true }) != 0) return error.SpawnFailed;
 
     const o_rdwr: std.c.O = .{ .ACCMODE = .RDWR };
     const o_wr: std.c.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
@@ -211,10 +222,27 @@ fn commMatches(comm_field: []const u8, want: []const u8) bool {
     return std.mem.eql(u8, comm, want[0..@min(want.len, kinfo_comm_len)]);
 }
 
-fn scanPidListeners(pid: i32, out: []logic.Listener, n: *usize, fds: *[2048]FdInfo) void {
-    const got = proc_pidinfo(pid, proc_pidlistfds, 0, fds, @sizeOf(@TypeOf(fds.*)));
-    if (got <= 0) return;
-    for (fds[0 .. @as(usize, @intCast(got)) / @sizeOf(FdInfo)]) |f| {
+fn scanPidListeners(pid: i32, out: []logic.Listener, n: *usize, stack: []FdInfo, heap: *?[]FdInfo) void {
+    const max_fds: usize = 1 << 20;
+    var cur: []FdInfo = heap.* orelse stack;
+    var fds: []const FdInfo = &.{};
+    for (0..6) |attempt| {
+        const cap_bytes: c_int = @intCast(cur.len * @sizeOf(FdInfo));
+        const got = proc_pidinfo(pid, proc_pidlistfds, 0, cur.ptr, cap_bytes);
+        if (got <= 0) return;
+        const got_usize: usize = @intCast(got);
+        fds = cur[0 .. got_usize / @sizeOf(FdInfo)];
+        if (got_usize < @as(usize, @intCast(cap_bytes)) or cur.len >= max_fds or attempt == 5) break;
+        const est = proc_pidinfo(pid, proc_pidlistfds, 0, null, 0);
+        const est_fds: usize = if (est > 0) (@as(usize, @intCast(est)) + @sizeOf(FdInfo) - 1) / @sizeOf(FdInfo) else 0;
+        const next_len = @min(@max(cur.len * 2, est_fds + est_fds / 4 + 64), max_fds);
+        if (next_len <= cur.len) break;
+        const grown = std.heap.page_allocator.alloc(FdInfo, next_len) catch break;
+        if (heap.*) |old| std.heap.page_allocator.free(old);
+        heap.* = grown;
+        cur = grown;
+    }
+    for (fds) |f| {
         if (f.fd_type != prox_fdtype_socket) continue;
         const bound = listeningSocket(pid, f.fd) orelse continue;
         if (n.* == out.len) return;
@@ -277,6 +305,8 @@ pub fn listeners(out: []logic.Listener, only_exe: ?[]const u8) []logic.Listener 
     var n: usize = 0;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     var fds: [2048]FdInfo = undefined;
+    var fds_heap: ?[]FdInfo = null;
+    defer if (fds_heap) |buf| std.heap.page_allocator.free(buf);
 
     if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
         var got: usize = 0;
@@ -292,7 +322,7 @@ pub fn listeners(out: []logic.Listener, only_exe: ?[]const u8) []logic.Listener 
                     const exe = exeOfPid(pid, &exe_buf) orelse continue;
                     if (!std.mem.eql(u8, std.fs.path.basename(exe), want)) continue;
                 }
-                scanPidListeners(pid, out, &n, &fds);
+                scanPidListeners(pid, out, &n, &fds, &fds_heap);
                 if (n == out.len) return out[0..n];
             }
             return out[0..n];
@@ -308,7 +338,7 @@ pub fn listeners(out: []logic.Listener, only_exe: ?[]const u8) []logic.Listener 
             const exe = exeOfPid(pid, &exe_buf) orelse continue;
             if (!std.mem.eql(u8, std.fs.path.basename(exe), want)) continue;
         }
-        scanPidListeners(pid, out, &n, &fds);
+        scanPidListeners(pid, out, &n, &fds, &fds_heap);
         if (n == out.len) return out[0..n];
     }
     return out[0..n];
@@ -341,7 +371,8 @@ pub fn runCapture(argv: []const [*:0]const u8, out_path: [*:0]const u8) ?u8 {
     var attr: std.c.posix_spawnattr_t = undefined;
     if (std.c.posix_spawnattr_init(&attr) != 0) return null;
     defer _ = std.c.posix_spawnattr_destroy(&attr);
-    _ = std.c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true });
+    if (!defaultTermSignals(&attr)) return null;
+    if (std.c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true, .SETSIGDEF = true }) != 0) return null;
     var pid: std.c.pid_t = 0;
     if (std.c.posix_spawn(&pid, argv[0], &actions, &attr, &args, std.c.environ) != 0) return null;
     var status: c_int = 0;
@@ -373,7 +404,8 @@ pub fn execReplace(argv: []const [*:0]const u8) void {
     var attr: std.c.posix_spawnattr_t = undefined;
     if (std.c.posix_spawnattr_init(&attr) != 0) return;
     defer _ = std.c.posix_spawnattr_destroy(&attr);
-    _ = std.c.posix_spawnattr_setflags(&attr, .{ .SETEXEC = true, .CLOEXEC_DEFAULT = true });
+    if (!defaultTermSignals(&attr)) return;
+    if (std.c.posix_spawnattr_setflags(&attr, .{ .SETEXEC = true, .CLOEXEC_DEFAULT = true, .SETSIGDEF = true }) != 0) return;
     var pid: std.c.pid_t = 0;
     _ = std.c.posix_spawn(&pid, argv[0], &actions, &attr, &args, std.c.environ);
 }
@@ -428,6 +460,54 @@ test "listeners: one listener is listed once, and portInUse sees it" {
         if (x.port == l.port and x.pid == selfPid()) hits += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), hits);
+}
+
+test "listeners: finds a loopback listener past 2048 open FDs" {
+    const rlimit_nofile: c_int = 8;
+    const Rlimit = extern struct { cur: u64, max: u64 };
+    const RL = struct {
+        extern "c" fn getrlimit(resource: c_int, rlp: *Rlimit) c_int;
+        extern "c" fn setrlimit(resource: c_int, rlp: *const Rlimit) c_int;
+    };
+    const need_fds = 2060;
+    const want_cur: u64 = 2200;
+    var orig: Rlimit = undefined;
+    const raised = if (RL.getrlimit(rlimit_nofile, &orig) == 0 and orig.cur < want_cur) blk: {
+        const next: Rlimit = .{ .cur = @min(want_cur, orig.max), .max = orig.max };
+        if (next.cur < want_cur or RL.setrlimit(rlimit_nofile, &next) != 0) break :blk false;
+        break :blk true;
+    } else false;
+    defer if (raised) {
+        _ = RL.setrlimit(rlimit_nofile, &orig);
+    };
+
+    const devnull = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (devnull < 0) return error.OpenFailed;
+    defer _ = std.c.close(devnull);
+
+    var extra_fds: [need_fds]c_int = undefined;
+    var opened: usize = 0;
+    defer for (extra_fds[0..opened]) |fd| {
+        _ = std.c.close(fd);
+    };
+    while (opened < need_fds) : (opened += 1) {
+        const fd = std.c.dup(devnull);
+        if (fd < 0) return error.SkipZigTest;
+        extra_fds[opened] = fd;
+    }
+
+    const l = try testListener();
+    defer _ = std.c.close(l.fd);
+    try std.testing.expect(l.fd > 2048);
+
+    var exe: [std.fs.max_path_bytes]u8 = undefined;
+    const me = std.fs.path.basename(exeOfPid(selfPid(), &exe).?);
+    var buf: [64]logic.Listener = undefined;
+    var seen = false;
+    for (listeners(&buf, me)) |x| {
+        if (x.port == l.port and x.pid == selfPid()) seen = true;
+    }
+    try std.testing.expect(seen);
 }
 
 test "listeners: carry the address the socket is bound to" {
@@ -516,6 +596,44 @@ test "spawnDetached: the program leads a session of its own, with the arguments 
     var args: [args_cap]u8 = undefined;
     const got = argsOfPid(pid, &args).?;
     try std.testing.expect(std.mem.indexOf(u8, got, "/bin/sleep\x0030\x00") != null);
+}
+
+test "spawnDetached and runCapture: reset ignored SIGTERM and SIGINT to default" {
+    const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var old_term: std.posix.Sigaction = undefined;
+    var old_int: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.TERM, &ign, &old_term);
+    std.posix.sigaction(.INT, &ign, &old_int);
+    defer {
+        std.posix.sigaction(.TERM, &old_term, null);
+        std.posix.sigaction(.INT, &old_int, null);
+    }
+
+    try std.testing.expectEqual(@as(?u8, 0), runCapture(&.{
+        "/usr/bin/perl",
+        "-e",
+        "exit(($SIG{TERM} // '') eq 'IGNORE' || ($SIG{INT} // '') eq 'IGNORE' ? 1 : 0)",
+    }, "/dev/null"));
+
+    const pid = try spawnDetached(&.{ "/bin/sleep", "30" }, false);
+    var reaped = false;
+    defer if (!reaped) {
+        kill(pid);
+        _ = std.c.waitpid(pid, null, 0);
+    };
+    terminate(pid);
+    var status: c_int = 0;
+    for (0..200) |_| {
+        const got = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (got == pid) {
+            reaped = true;
+            break;
+        }
+        std.Io.sleep(std.testing.io, .fromMilliseconds(10), .real) catch {};
+    }
+    try std.testing.expect(reaped);
+    const bits: u32 = @bitCast(status);
+    try std.testing.expectEqual(@as(u32, @intCast(@backingInt(std.posix.SIG.TERM))), bits & 0x7f);
 }
 
 test "realPath: a Homebrew bin symlink resolves into the keg, where the sibling sushi and the Cellar check live" {

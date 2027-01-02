@@ -41,6 +41,7 @@ pub fn pressureLabel(p: Pressure) []const u8 {
 
 extern "c" fn notify_register_check(name: [*:0]const u8, token: *c_int) u32;
 extern "c" fn notify_get_state(token: c_int, state: *u64) u32;
+extern "c" fn notify_cancel(token: c_int) u32;
 
 /// `com.apple.system.thermalpressurelevel`: 0 Nominal, 1 Moderate, 2 Heavy (read on a box powermetrics called Heavy),
 /// then Trapping and Sleeping in powermetrics' order.
@@ -97,7 +98,7 @@ pub fn summarize(a: std.mem.Allocator, readings: []const Reading, from_ms: i64, 
         const overlap = @min(end, to) - @max(end - r.span_ms, from);
         if (overlap <= 0 or overlap * 2 < @min(r.span_ms, to - from)) continue;
         out.samples += 1;
-        if (out.pressure == null or @intFromEnum(r.pressure) > @intFromEnum(out.pressure.?)) out.pressure = r.pressure;
+        if (out.pressure == null or @backingInt(r.pressure) > @backingInt(out.pressure.?)) out.pressure = r.pressure;
         if (r.residency >= busy_residency) try busy.append(a, r.mhz);
     }
     out.mhz = try medianOf(a, busy.items);
@@ -128,7 +129,7 @@ pub fn summarizeRun(a: std.mem.Allocator, readings: []const Reading) !RunSummary
     defer busy.deinit(a);
     var out: RunSummary = .{ .monitored = true };
     for (readings) |r| {
-        out.seen |= @as(u8, 1) << @intFromEnum(r.pressure);
+        out.seen |= @as(u8, 1) << @backingInt(r.pressure);
         if (r.residency >= busy_residency) try busy.append(a, r.mhz);
     }
     out.busy_samples = busy.items.len;
@@ -145,7 +146,7 @@ pub fn writeRunHeader(w: *std.Io.Writer, s: RunSummary) !void {
     try w.print("GPU clock, sampled every {d} ms: median {d:.0} MHz, minimum {d:.0} MHz over {d} busy samples; thermal pressure seen:", .{ interval_ms, s.median_mhz, s.min_mhz, s.busy_samples });
     var first = true;
     for (std.enums.values(Pressure)) |tag| {
-        if (s.seen & (@as(u8, 1) << @intFromEnum(tag)) != 0) {
+        if (s.seen & (@as(u8, 1) << @backingInt(tag)) != 0) {
             try w.print("{s} {s}", .{ if (first) "" else ",", pressureLabel(tag) });
             first = false;
         }
@@ -223,6 +224,9 @@ pub const Sampler = struct {
     fn readMain(self: *Sampler) void {
         io_util.setBackgroundThreadQos();
         var token: ?c_int = null;
+        defer if (token) |t| {
+            _ = notify_cancel(t);
+        };
         var last = io_util.nowMsMonotonic(self.io);
         while (!self.stopping.load(.acquire)) {
             std.Io.sleep(self.io, .fromMilliseconds(self.every_ms), .real) catch {};
@@ -322,4 +326,34 @@ test "gpu_clock: a sampler delivers readings and stops" {
     try testing.expect(s.waitFirst(5000));
     const run = try s.summarizeAll(testing.allocator);
     try testing.expect(run.monitored and run.seen != 0);
+}
+
+test "gpu_clock: a sampler releases its notify token on stop" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const notify_test = struct {
+        extern "c" fn notify_is_valid_token(token: c_int) c_int;
+    };
+    // Warm IOReport/XPC once so its first-use notify tokens do not land between `before` and `after`.
+    const warm = Sampler.startEvery(testing.allocator, testing.io, 10) catch return;
+    const warm_ok = warm.waitFirst(5000);
+    warm.stop();
+    try testing.expect(warm_ok);
+
+    var before: c_int = 0;
+    try testing.expectEqual(@as(u32, 0), notify_register_check("com.apple.system.thermalpressurelevel", &before));
+    defer _ = notify_cancel(before);
+
+    const s = Sampler.startEvery(testing.allocator, testing.io, 10) catch return;
+    const got_first = s.waitFirst(5000);
+    s.stop();
+    try testing.expect(got_first);
+
+    var after: c_int = 0;
+    try testing.expectEqual(@as(u32, 0), notify_register_check("com.apple.system.thermalpressurelevel", &after));
+    defer _ = notify_cancel(after);
+    try testing.expect(after > before + 1);
+    var t: c_int = before + 1;
+    while (t < after) : (t += 1) {
+        try testing.expectEqual(@as(c_int, 0), notify_test.notify_is_valid_token(t));
+    }
 }
