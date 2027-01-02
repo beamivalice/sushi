@@ -358,10 +358,13 @@ pub fn setRdmaSync(cfg: ?RdmaSync) void {
             }
         }
     }
-    rdma_sync = resolved;
     if (state) |*s| {
+        _ = s.sched.drainBeforeRdmaChange(execEnv(s));
+        rdma_sync = resolved;
         s.sched.rdma.reset();
         s.sched.rdma_active = resolved != null;
+    } else {
+        rdma_sync = resolved;
     }
     storage.changeRdmaQueue();
 }
@@ -2631,7 +2634,7 @@ pub fn submit() Error!void {
 pub fn submitForRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) Error!void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_submitForRdma", @TypeOf(submitForRdma), .{ src, dst, rdma_seq });
     const s = try st();
-    return s.sched.submitForRdma(src, dst, RdmaSeq.from(rdma_seq), execEnv(s), kernelProfOn());
+    return s.sched.submitForRdma(src, dst, RdmaSeq.from(rdma_seq), execEnv(s), kernelProfOn(), refusal());
 }
 
 /// Returns the coherent RDMA staging pointer `submitForRdma` will copy `src` into for `rdma_seq`,
